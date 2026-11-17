@@ -11,14 +11,20 @@ pub struct Cell {
     pub bold: bool,
 }
 
-impl Default for Cell {
-    fn default() -> Self {
+impl Cell {
+    pub const fn empty(bg: Rgb) -> Self {
         Self {
             ch: ' ',
             fg: DEFAULT_FG,
-            bg: DEFAULT_BG,
+            bg,
             bold: false,
         }
+    }
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self::empty(DEFAULT_BG)
     }
 }
 
@@ -30,11 +36,11 @@ pub(crate) struct Pen {
     pub inverse: bool,
 }
 
-impl Default for Pen {
-    fn default() -> Self {
+impl Pen {
+    pub const fn with_bg(bg: Rgb) -> Self {
         Self {
             fg: DEFAULT_FG,
-            bg: DEFAULT_BG,
+            bg,
             bold: false,
             inverse: false,
         }
@@ -45,6 +51,7 @@ impl Default for Pen {
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
+    pub default_bg: Rgb,
     pub cells: Vec<Cell>,
     pub cursor_x: usize,
     pub cursor_y: usize,
@@ -63,13 +70,20 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    #[allow(dead_code)]
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with_bg(cols, rows, DEFAULT_BG)
+    }
+
+    pub fn with_bg(cols: usize, rows: usize, default_bg: Rgb) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
+        let init_pen = Pen::with_bg(default_bg);
         Self {
             cols,
             rows,
-            cells: vec![Cell::default(); cols * rows],
+            default_bg,
+            cells: vec![Cell::empty(default_bg); cols * rows],
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
@@ -78,8 +92,8 @@ impl Terminal {
             osc_title: None,
             pending_reply: Vec::new(),
             wrap_next: false,
-            pen: Pen::default(),
-            saved_cursor: (0, 0, Pen::default()),
+            pen: init_pen,
+            saved_cursor: (0, 0, init_pen),
             scroll_top: 0,
             scroll_bottom: rows - 1,
             alt_screen: None,
@@ -96,12 +110,7 @@ impl Terminal {
 
     pub(crate) fn blank_cell(&self) -> Cell {
         let (_, bg) = self.effective_colors();
-        Cell {
-            ch: ' ',
-            fg: DEFAULT_FG,
-            bg,
-            bold: false,
-        }
+        Cell::empty(bg)
     }
 
     /// Resizes the 2D grid while keeping the active cursor row visible on screen.
@@ -112,7 +121,8 @@ impl Terminal {
             return;
         }
 
-        let mut new_cells = vec![Cell::default(); new_cols * new_rows];
+        let empty = Cell::empty(self.default_bg);
+        let mut new_cells = vec![empty; new_cols * new_rows];
         let row_offset = if self.cursor_y >= new_rows {
             self.cursor_y + 1 - new_rows
         } else {
@@ -138,7 +148,7 @@ impl Terminal {
         self.scroll_bottom = new_rows - 1;
 
         if let Some((ref mut saved_cells, ref mut sx, ref mut sy, _)) = self.alt_screen {
-            saved_cells.resize(new_cols * new_rows, Cell::default());
+            saved_cells.resize(new_cols * new_rows, empty);
             *sx = (*sx).min(new_cols - 1);
             *sy = (*sy).min(new_rows - 1);
         }
@@ -200,7 +210,7 @@ impl Terminal {
         if self.alt_screen.is_none() {
             let saved = std::mem::replace(
                 &mut self.cells,
-                vec![Cell::default(); self.cols * self.rows],
+                vec![Cell::empty(self.default_bg); self.cols * self.rows],
             );
             self.alt_screen = Some((saved, self.cursor_x, self.cursor_y, self.pen));
             self.cursor_x = 0;
@@ -240,6 +250,18 @@ mod tests {
         assert_eq!(term.cursor_x, 2);
         assert_eq!(term.cursor_y, 0);
         assert_eq!(term.pending_reply, b"\x1b[1;3R");
+    }
+
+    #[test]
+    fn custom_background_persists_across_sgr_reset() {
+        let custom_bg = Rgb(0x00, 0x2b, 0x36);
+        let mut term = Terminal::with_bg(10, 4, custom_bg);
+        let mut parser = vte::Parser::new();
+
+        parser.advance(&mut term, b"\x1b[41mA\x1b[49mB\x1b[0mC");
+        assert_ne!(term.cells[0].bg, custom_bg);
+        assert_eq!(term.cells[1].bg, custom_bg);
+        assert_eq!(term.cells[2].bg, custom_bg);
     }
 
     #[test]

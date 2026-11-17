@@ -4,8 +4,10 @@ use vte::Params;
 pub const DEFAULT_FG: Rgb = Rgb(0xcd, 0xd6, 0xf4);
 /// Default terminal background surface color.
 pub const DEFAULT_BG: Rgb = Rgb(0x18, 0x18, 0x25);
-/// Terminal block/hollow cursor color.
+/// Terminal block/hollow cursor color on dark backgrounds.
 pub const CURSOR_COLOR: Rgb = Rgb(0xf5, 0xe0, 0xdc);
+/// Terminal block/hollow cursor color on light backgrounds.
+pub const CURSOR_COLOR_DARK: Rgb = Rgb(0x31, 0x32, 0x44);
 
 /// Flat top bar background color.
 pub const TOPBAR_BG: Rgb = Rgb(0x11, 0x11, 0x1b);
@@ -16,13 +18,73 @@ pub const TOPBAR_TEXT_IDLE: Rgb = Rgb(0xa6, 0xad, 0xc8);
 /// Top bar text color when a foreground command is running (e.g. `"nvim"`).
 pub const TOPBAR_TEXT_ACTIVE: Rgb = Rgb(0x89, 0xb4, 0xfa);
 
-/// 24-bit RGB color with Wayland `Argb8888` conversion.
+/// 24-bit RGB color with Wayland `Argb8888` conversion and CLI color parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
     pub const fn to_argb8888(self) -> u32 {
         0xFF00_0000 | ((self.0 as u32) << 16) | ((self.1 as u32) << 8) | (self.2 as u32)
+    }
+
+    /// Returns `true` if perceived luminance is bright (used to keep the cursor visible).
+    pub const fn is_light(self) -> bool {
+        let luma = (self.0 as u32 * 299 + self.1 as u32 * 587 + self.2 as u32 * 114) / 1000;
+        luma > 160
+    }
+
+    /// Parses a hex color (`#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`) or a named preset.
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("color value cannot be empty".to_string());
+        }
+
+        if let Some(named) = parse_named_color(trimmed) {
+            return Ok(named);
+        }
+
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        match hex.len() {
+            6 if hex.is_ascii() => {
+                let r = u8::from_str_radix(&hex[0..2], 16)
+                    .map_err(|_| format!("invalid hex color '{input}'"))?;
+                let g = u8::from_str_radix(&hex[2..4], 16)
+                    .map_err(|_| format!("invalid hex color '{input}'"))?;
+                let b = u8::from_str_radix(&hex[4..6], 16)
+                    .map_err(|_| format!("invalid hex color '{input}'"))?;
+                Ok(Self(r, g, b))
+            }
+            3 if hex.is_ascii() => {
+                let r = u8::from_str_radix(&hex[0..1], 16)
+                    .map_err(|_| format!("invalid short hex color '{input}'"))?;
+                let g = u8::from_str_radix(&hex[1..2], 16)
+                    .map_err(|_| format!("invalid short hex color '{input}'"))?;
+                let b = u8::from_str_radix(&hex[2..3], 16)
+                    .map_err(|_| format!("invalid short hex color '{input}'"))?;
+                Ok(Self(r * 17, g * 17, b * 17))
+            }
+            _ => Err(format!(
+                "invalid color '{input}' (expected #RRGGBB, #RGB, or preset name like 'black', 'dracula', 'nord')"
+            )),
+        }
+    }
+}
+
+fn parse_named_color(name: &str) -> Option<Rgb> {
+    match name.to_ascii_lowercase().as_str() {
+        "default" | "mocha" => Some(DEFAULT_BG),
+        "black" => Some(Rgb(0x00, 0x00, 0x00)),
+        "charcoal" => Some(Rgb(0x12, 0x12, 0x12)),
+        "slate" => Some(Rgb(0x1e, 0x29, 0x3b)),
+        "navy" => Some(Rgb(0x0a, 0x19, 0x2f)),
+        "dracula" => Some(Rgb(0x28, 0x2a, 0x36)),
+        "nord" => Some(Rgb(0x2e, 0x34, 0x40)),
+        "gruvbox" => Some(Rgb(0x28, 0x28, 0x28)),
+        "solarized-dark" => Some(Rgb(0x00, 0x2b, 0x36)),
+        "solarized-light" => Some(Rgb(0xfd, 0xf6, 0xe3)),
+        "white" => Some(Rgb(0xff, 0xff, 0xff)),
+        _ => None,
     }
 }
 
@@ -102,4 +164,19 @@ pub fn first_csi_param(params: &Params, default: usize) -> usize {
         .and_then(|p| p.first().copied())
         .map(|v| if v == 0 { default } else { v as usize })
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_and_named_colors() {
+        assert_eq!(Rgb::parse("#1e1e2e"), Ok(Rgb(0x1e, 0x1e, 0x2e)));
+        assert_eq!(Rgb::parse("002b36"), Ok(Rgb(0x00, 0x2b, 0x36)));
+        assert_eq!(Rgb::parse("#0f8"), Ok(Rgb(0x00, 0xff, 0x88)));
+        assert_eq!(Rgb::parse("dracula"), Ok(Rgb(0x28, 0x2a, 0x36)));
+        assert!(Rgb::parse("#zzzzzz").is_err());
+        assert!(Rgb::parse("").is_err());
+    }
 }

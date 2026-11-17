@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod cli;
 mod input;
 #[allow(unsafe_code)]
 mod pty;
@@ -40,6 +41,8 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn main() {
+    let cli_cfg = cli::parse_cli_or_exit();
+
     let conn = Connection::connect_to_env()
         .expect("Failed to connect to Wayland compositor (is WAYLAND_DISPLAY set?)");
 
@@ -135,7 +138,7 @@ fn main() {
         modifiers: Modifiers::default(),
         loop_handle,
         font,
-        term: Terminal::new(init_cols, init_rows),
+        term: Terminal::with_bg(init_cols, init_rows, cli_cfg.background),
         parser: vte::Parser::new(),
         pty,
         topbar: TopbarTracker::default(),

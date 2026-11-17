@@ -2,8 +2,9 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `fontdue`).
 
-## Features (v0.3)
+## Features (v0.4)
 
+- **CLI Options & Help (`-h` / `--help`):** Shows application name and version (`niri-term 0.4.0`) and supports setting a custom background color (`-b` / `--bg` / `--background <COLOR>` via `#RRGGBB`, `#RGB`, or theme presets).
 - **Native Wayland & Zero-Idle CPU:** Single-threaded `calloop` event loop polling Wayland events, `xkbcommon` keyboard repeat/compose, and the POSIX PTY file descriptor.
 - **Dynamic Flat Top Bar (>50ms Debounced):** Minimal 28px header displaying `"niri-term"` at the shell prompt and automatically switching to active foreground commands lasting ≥60ms (e.g., `nvim`, `htop`, `cargo`) via Linux PTY process-group inspection (`tcgetpgrp`).
 - **Custom VT/ANSI Grid:** Supports 16/256/TrueColor SGR, cursor motions, scroll regions, alternate screen (`?1049h`), and dynamic tiling resize reflow.
@@ -14,6 +15,7 @@ A clean, minimal, native Wayland terminal emulator written in Rust, tailored for
 ```text
 src/
 ├── main.rs              # Entry point & calloop event loop wiring
+├── cli.rs               # Command-line options (-h/--help, -V, -b/--bg)
 ├── input.rs             # Keyboard shortcuts & key-to-ANSI sequence translation
 ├── pty.rs               # POSIX PTY lifecycle & foreground process detection
 ├── term/
@@ -33,7 +35,10 @@ src/
 ## Build & Run
 
 ```sh
-cargo run --release
+cargo build --release
+./target/release/niri-term --help
+./target/release/niri-term --bg "#0f172a"
+./target/release/niri-term --bg dracula
 ```
 
 ### Shortcuts & Environment

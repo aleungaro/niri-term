@@ -3,7 +3,7 @@ use vte::{Params, Perform};
 use crate::pty::sanitize_label;
 
 use super::color::{
-    DEFAULT_BG, DEFAULT_FG, ansi_256_to_rgb, first_csi_param, parse_extended_color,
+    DEFAULT_FG, ansi_256_to_rgb, first_csi_param, parse_extended_color,
 };
 use super::{Cell, Pen, Terminal};
 
@@ -25,7 +25,7 @@ impl Terminal {
             saw_any = true;
             let code = sub.first().copied().unwrap_or(0);
             match code {
-                0 => self.pen = Pen::default(),
+                0 => self.pen = Pen::with_bg(self.default_bg),
                 1 => self.pen.bold = true,
                 22 => self.pen.bold = false,
                 7 => self.pen.inverse = true,
@@ -36,7 +36,7 @@ impl Terminal {
                 }
                 39 => self.pen.fg = DEFAULT_FG,
                 40..=47 => self.pen.bg = ansi_256_to_rgb((code - 40) as u8),
-                49 => self.pen.bg = DEFAULT_BG,
+                49 => self.pen.bg = self.default_bg,
                 90..=97 => self.pen.fg = ansi_256_to_rgb((code - 90 + 8) as u8),
                 100..=107 => self.pen.bg = ansi_256_to_rgb((code - 100 + 8) as u8),
                 38 | 48 => {
@@ -54,7 +54,7 @@ impl Terminal {
         }
 
         if !saw_any {
-            self.pen = Pen::default();
+            self.pen = Pen::with_bg(self.default_bg);
         }
     }
 
@@ -161,7 +161,7 @@ impl Perform for Terminal {
                 self.wrap_next = false;
                 self.reverse_index();
             }
-            b'c' => *self = Self::new(self.cols, self.rows),
+            b'c' => *self = Self::with_bg(self.cols, self.rows, self.default_bg),
             _ => {}
         }
     }

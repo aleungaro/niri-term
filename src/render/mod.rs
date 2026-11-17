@@ -3,7 +3,7 @@ pub mod font;
 pub mod topbar;
 
 use crate::term::Terminal;
-use crate::term::color::{CURSOR_COLOR, DEFAULT_BG};
+use crate::term::color::{CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG};
 
 use canvas::Canvas;
 use font::FontRenderer;
@@ -23,9 +23,11 @@ pub struct FrameParams<'a> {
 pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: FrameParams<'_>) {
     let scale = params.scale.max(1);
     let padding = params.padding_logical * scale;
+    let term = params.term;
+    let default_bg = term.default_bg;
 
-    // 1. Clear full window surface to terminal background.
-    canvas.clear(DEFAULT_BG);
+    // 1. Clear full window surface to the configured terminal background color.
+    canvas.clear(default_bg);
 
     // 2. Render flat top bar and obtain vertical offset for the terminal grid.
     let topbar_h = draw_topbar(
@@ -38,11 +40,10 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     let grid_origin_y = topbar_h + padding;
     let grid_origin_x = padding;
 
-    let term = params.term;
     let cell_w = font.cell_width;
     let cell_h = font.cell_height;
 
-    // 3. Pass 1: Non-default cell background rectangles.
+    // 3. Pass 1: Cell background rectangles that differ from `default_bg`.
     for row in 0..term.rows {
         let py = grid_origin_y + row * cell_h;
         if py >= canvas.height {
@@ -54,22 +55,28 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
                 break;
             }
             let cell = term.cells[row * term.cols + col];
-            if cell.bg != DEFAULT_BG {
+            if cell.bg != default_bg {
                 canvas.fill_rect(px, py, cell_w, cell_h, cell.bg);
             }
         }
     }
 
-    // 4. Cursor block (solid when focused, hollow outline when unfocused).
+    // 4. Contrast-aware cursor block (dark cursor on bright backgrounds, light cursor on dark).
+    let (cursor_bg, cursor_text_fg) = if default_bg.is_light() {
+        (CURSOR_COLOR_DARK, DEFAULT_FG)
+    } else {
+        (CURSOR_COLOR, DEFAULT_BG)
+    };
+
     let cursor_visible =
         term.cursor_visible && term.cursor_x < term.cols && term.cursor_y < term.rows;
     if cursor_visible {
         let cx = grid_origin_x + term.cursor_x * cell_w;
         let cy = grid_origin_y + term.cursor_y * cell_h;
         if params.focused {
-            canvas.fill_rect(cx, cy, cell_w, cell_h, CURSOR_COLOR);
+            canvas.fill_rect(cx, cy, cell_w, cell_h, cursor_bg);
         } else {
-            canvas.stroke_rect(cx, cy, cell_w, cell_h, CURSOR_COLOR);
+            canvas.stroke_rect(cx, cy, cell_w, cell_h, cursor_bg);
         }
     }
 
@@ -94,7 +101,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
                 && row == term.cursor_y
                 && col == term.cursor_x
             {
-                DEFAULT_BG
+                cursor_text_fg
             } else {
                 cell.fg
             };
