@@ -1,14 +1,17 @@
 use std::env;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::ptr;
 
 /// Manages the pseudo-terminal (PTY) master file descriptor and child shell process.
 pub struct Pty {
     master: File,
     child_pid: libc::pid_t,
+    euid: u32,
 }
 
 impl Pty {
@@ -25,6 +28,27 @@ impl Pty {
         cols: u16,
         rows: u16,
     ) -> io::Result<(Self, OwnedFd)> {
+        // Prepare all CStrings and environment arrays BEFORE fork() so the child
+        // performs zero heap allocations and never mutates global `environ`.
+        let prog_c = CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
+        let arg_cstrings: Vec<CString> = extra_args
+            .iter()
+            .filter_map(|a| CString::new(*a).ok())
+            .collect();
+        let mut argv: Vec<*const libc::c_char> = Vec::with_capacity(2 + arg_cstrings.len());
+        argv.push(prog_c.as_ptr());
+        for arg in &arg_cstrings {
+            argv.push(arg.as_ptr());
+        }
+        argv.push(ptr::null());
+
+        let env_cstrings = build_child_env();
+        let mut envp: Vec<*const libc::c_char> = Vec::with_capacity(env_cstrings.len() + 1);
+        for entry in &env_cstrings {
+            envp.push(entry.as_ptr());
+        }
+        envp.push(ptr::null());
+
         let winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -59,6 +83,7 @@ impl Pty {
         }
 
         if pid == 0 {
+            // Child process: strictly async-signal-safe syscalls only.
             unsafe {
                 libc::close(master_raw);
                 libc::setsid();
@@ -71,36 +96,27 @@ impl Pty {
                     libc::close(slave_raw);
                 }
 
+                // Close all inherited descriptors >= 3 (Wayland socket, epoll, etc.).
+                let _ = libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    0 as libc::c_uint,
+                );
+
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 libc::signal(libc::SIGTSTP, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
 
-                env::set_var("TERM", "xterm-256color");
-                env::set_var("COLORTERM", "truecolor");
-            }
-
-            let prog_c =
-                CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
-            let arg_cstrings: Vec<CString> = extra_args
-                .iter()
-                .filter_map(|a| CString::new(*a).ok())
-                .collect();
-            let mut argv: Vec<*const libc::c_char> = Vec::with_capacity(2 + arg_cstrings.len());
-            argv.push(prog_c.as_ptr());
-            for arg in &arg_cstrings {
-                argv.push(arg.as_ptr());
-            }
-            argv.push(ptr::null());
-
-            unsafe {
-                libc::execvp(prog_c.as_ptr(), argv.as_ptr());
+                libc::execvpe(prog_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
                 libc::_exit(1);
             }
         }
 
-        unsafe {
+        // Parent process: close slave side and configure master FD as non-blocking + cloexec.
+        let euid = unsafe {
             libc::close(slave_raw);
 
             let fd_flags = libc::fcntl(master_raw, libc::F_GETFD);
@@ -112,7 +128,9 @@ impl Pty {
             if status_flags >= 0 {
                 libc::fcntl(master_raw, libc::F_SETFL, status_flags | libc::O_NONBLOCK);
             }
-        }
+
+            libc::geteuid()
+        };
 
         let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
         let poll_fd = master_fd.try_clone()?;
@@ -121,11 +139,14 @@ impl Pty {
             Self {
                 master: File::from(master_fd),
                 child_pid: pid,
+                euid,
             },
             poll_fd,
         ))
     }
 
+    /// Reads available bytes from the PTY master without blocking.
+    /// Returns `Ok(None)` when the shell closes the PTY (`EOF` or Linux `EIO`).
     pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         match (&self.master).read(buf) {
             Ok(0) => Ok(None),
@@ -135,6 +156,7 @@ impl Pty {
         }
     }
 
+    /// Writes user input or terminal status replies to the shell.
     pub fn write_all(&self, mut data: &[u8]) {
         while !data.is_empty() {
             match (&self.master).write(data) {
@@ -146,6 +168,7 @@ impl Pty {
         }
     }
 
+    /// Notifies the kernel & child shell (`SIGWINCH`) of the new terminal grid dimensions.
     pub fn resize(&self, cols: u16, rows: u16, width_px: u16, height_px: u16) {
         let winsize = libc::winsize {
             ws_row: rows,
@@ -158,24 +181,61 @@ impl Pty {
         }
     }
 
+    /// Returns the sanitized name of the active foreground console command, or `None` when idle.
     pub fn foreground_command(&self) -> Option<String> {
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if fg_pgrp <= 0 || fg_pgrp == self.child_pid {
             return None;
         }
 
-        if let Ok(comm) = fs::read_to_string(format!("/proc/{fg_pgrp}/comm")) {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        // Fast path: read the process group leader's `/proc/<pgrp>/comm`.
+        let proc_dir = format!("/proc/{fg_pgrp}");
+        if let Ok(comm) = fs::read_to_string(format!("{proc_dir}/comm")) {
+            let clean = sanitize_label(&comm);
+            if !clean.is_empty() {
+                return Some(clean);
             }
         }
 
-        find_process_in_pgrp(fg_pgrp)
+        // Pipeline fallback: if the group leader exited (e.g. `cat file | less`), find a same-UID member.
+        find_process_in_pgrp(fg_pgrp, self.euid)
     }
 }
 
-fn find_process_in_pgrp(target_pgrp: libc::pid_t) -> Option<String> {
+/// Sanitizes untrusted process or terminal labels by stripping control & Unicode Bidi characters.
+pub fn sanitize_label(raw: &str) -> String {
+    const MAX_LABEL_CHARS: usize = 64;
+    raw.trim()
+        .chars()
+        .filter(|&c| !c.is_control() && !is_bidi_override(c))
+        .take(MAX_LABEL_CHARS)
+        .collect()
+}
+
+fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+}
+
+fn build_child_env() -> Vec<CString> {
+    let mut vars: Vec<CString> = Vec::new();
+    for (k, v) in env::vars_os() {
+        if k == OsStr::new("TERM") || k == OsStr::new("COLORTERM") {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(k.len() + 1 + v.len());
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(b'=');
+        buf.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(buf) {
+            vars.push(cs);
+        }
+    }
+    vars.push(CString::new("TERM=xterm-256color").unwrap());
+    vars.push(CString::new("COLORTERM=truecolor").unwrap());
+    vars
+}
+
+fn find_process_in_pgrp(target_pgrp: libc::pid_t, expected_uid: u32) -> Option<String> {
     let entries = fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -183,6 +243,12 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t) -> Option<String> {
             continue;
         };
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.uid() != expected_uid {
             continue;
         }
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid_str}/stat")) else {
@@ -198,9 +264,9 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t) -> Option<String> {
         let _ppid = fields.next()?;
         let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
         if pgrp == target_pgrp {
-            let comm = &stat[open_paren + 1..close_paren];
-            if !comm.is_empty() {
-                return Some(comm.to_string());
+            let clean = sanitize_label(&stat[open_paren + 1..close_paren]);
+            if !clean.is_empty() {
+                return Some(clean);
             }
         }
     }
@@ -210,7 +276,13 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t) -> Option<String> {
 impl Drop for Pty {
     fn drop(&mut self) {
         unsafe {
-            libc::kill(self.child_pid, libc::SIGHUP);
+            let mut status: libc::c_int = 0;
+            // Check if our child is still un-reaped before signaling, avoiding PID-reuse hazards.
+            let waited = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            if waited == 0 {
+                libc::kill(self.child_pid, libc::SIGHUP);
+                let _ = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
+            }
         }
     }
 }
@@ -239,5 +311,11 @@ mod tests {
         thread::sleep(Duration::from_millis(320));
         let _ = pty.read(&mut drain);
         assert_eq!(pty.foreground_command(), None);
+    }
+
+    #[test]
+    fn strips_control_and_bidi_override_characters() {
+        let spoofed = " \x1b]0;evil\x07\u{202E}mivn\r\n ";
+        assert_eq!(sanitize_label(spoofed), "]0;evilmivn");
     }
 }

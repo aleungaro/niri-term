@@ -39,6 +39,8 @@ use crate::term::Terminal;
 pub const APP_NAME: &str = "niri-term";
 pub const INITIAL_WIDTH: u32 = 820;
 pub const INITIAL_HEIGHT: u32 = 540;
+pub const MAX_LOGICAL_DIM: u32 = 8192;
+pub const MAX_SCALE_FACTOR: i32 = 8;
 pub const PADDING_LOGICAL: usize = 8;
 pub const DEFAULT_FONT_PX: f32 = 15.0;
 
@@ -132,9 +134,9 @@ impl App {
 
     /// Recomputes `(cols, rows)` below the 28px top bar and updates both `Terminal` and `Pty`.
     pub(crate) fn update_grid_geometry(&mut self) {
-        let scale = self.scale_factor.max(1) as usize;
-        let phys_w = self.logical_width as usize * scale;
-        let phys_h = self.logical_height as usize * scale;
+        let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR) as usize;
+        let phys_w = self.logical_width.min(MAX_LOGICAL_DIM) as usize * scale;
+        let phys_h = self.logical_height.min(MAX_LOGICAL_DIM) as usize * scale;
         let pad = PADDING_LOGICAL * scale;
         let topbar_h = TOPBAR_HEIGHT_LOGICAL * scale;
 
@@ -147,8 +149,8 @@ impl App {
         if cols != self.term.cols || rows != self.term.rows {
             self.term.resize(cols, rows);
             self.pty.resize(
-                cols as u16,
-                rows as u16,
+                cols.min(u16::MAX as usize) as u16,
+                rows.min(u16::MAX as usize) as u16,
                 usable_w.min(u16::MAX as usize) as u16,
                 usable_h.min(u16::MAX as usize) as u16,
             );
@@ -177,13 +179,25 @@ impl App {
 
     /// Renders the top bar + terminal grid into a Wayland shared-memory buffer and commits it.
     pub fn draw(&mut self) {
-        let scale = self.scale_factor.max(1);
-        let width = self.logical_width * (scale as u32);
-        let height = self.logical_height * (scale as u32);
+        let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR);
+        let Some(width) = self.logical_width.min(MAX_LOGICAL_DIM).checked_mul(scale as u32) else {
+            return;
+        };
+        let Some(height) = self.logical_height.min(MAX_LOGICAL_DIM).checked_mul(scale as u32) else {
+            return;
+        };
         if width == 0 || height == 0 {
             return;
         }
-        let stride = width as i32 * 4;
+        let Ok(width_i32) = i32::try_from(width) else {
+            return;
+        };
+        let Ok(height_i32) = i32::try_from(height) else {
+            return;
+        };
+        let Some(stride) = width_i32.checked_mul(4) else {
+            return;
+        };
 
         if self.buf_dimensions != (width, height) {
             self.buffer = None;
@@ -192,7 +206,7 @@ impl App {
 
         let buffer = self.buffer.get_or_insert_with(|| {
             self.pool
-                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
                 .expect("Failed to allocate wl_shm buffer")
                 .0
         });
@@ -202,7 +216,7 @@ impl App {
             None => {
                 let (next_buffer, slice) = self
                     .pool
-                    .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                    .create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
                     .expect("Failed to allocate secondary wl_shm buffer");
                 *buffer = next_buffer;
                 slice
@@ -228,7 +242,7 @@ impl App {
 
         let surface = self.window.wl_surface();
         surface.set_buffer_scale(scale);
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.damage_buffer(0, 0, width_i32, height_i32);
         buffer.attach_to(surface).expect("Failed to attach wl_shm buffer");
         self.window.commit();
         self.dirty = false;

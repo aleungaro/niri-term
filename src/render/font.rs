@@ -9,6 +9,9 @@ use crate::term::color::Rgb;
 
 use super::canvas::Canvas;
 
+/// Maximum cached glyph bitmaps before eviction (prevents unbounded RAM on random Unicode streams).
+const MAX_CACHED_GLYPHS: usize = 4096;
+
 pub struct CachedGlyph {
     pub metrics: Metrics,
     pub bitmap: Vec<u8>,
@@ -33,8 +36,7 @@ impl FontRenderer {
         let primary = Font::from_bytes(primary_bytes, FontSettings::default())
             .map_err(|e| format!("Failed to parse font: {e}"))?;
 
-        let fallback = fs::read("/usr/share/fonts/noto/NotoSansMono-Regular.ttf")
-            .ok()
+        let fallback = read_bounded_font_file("/usr/share/fonts/noto/NotoSansMono-Regular.ttf")
             .and_then(|b| Font::from_bytes(b, FontSettings::default()).ok());
 
         let mut renderer = Self {
@@ -99,6 +101,9 @@ impl FontRenderer {
 
     fn glyph_at(&mut self, ch: char, px: f32) -> &CachedGlyph {
         let key = (ch, (px * 10.0).round() as u16);
+        if !self.cache.contains_key(&key) && self.cache.len() >= MAX_CACHED_GLYPHS {
+            self.cache.clear();
+        }
         self.cache.entry(key).or_insert_with(|| {
             let font = if self.primary.has_glyph(ch) {
                 &self.primary
@@ -157,9 +162,19 @@ impl FontRenderer {
     }
 }
 
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded_font_file(path: &str) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
 fn load_primary_font_bytes() -> Result<Vec<u8>, String> {
     if let Ok(custom) = env::var("NIRI_TERM_FONT") {
-        if let Ok(bytes) = fs::read(&custom) {
+        if let Some(bytes) = read_bounded_font_file(&custom) {
             return Ok(bytes);
         }
     }
@@ -173,7 +188,7 @@ fn load_primary_font_bytes() -> Result<Vec<u8>, String> {
     ];
 
     for path in candidates {
-        if let Ok(bytes) = fs::read(path) {
+        if let Some(bytes) = read_bounded_font_file(path) {
             return Ok(bytes);
         }
     }
@@ -184,7 +199,7 @@ fn load_primary_font_bytes() -> Result<Vec<u8>, String> {
     {
         if output.status.success() {
             let path = String::from_utf8_lossy(&output.stdout);
-            if let Ok(bytes) = fs::read(path.trim()) {
+            if let Some(bytes) = read_bounded_font_file(path.trim()) {
                 return Ok(bytes);
             }
         }

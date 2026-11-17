@@ -1,4 +1,7 @@
+#![deny(unsafe_code)]
+
 mod input;
+#[allow(unsafe_code)]
 mod pty;
 mod render;
 mod term;

@@ -2,11 +2,12 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `fontdue`).
 
-## Features (v0.2)
+## Features (v0.3)
 
 - **Native Wayland & Zero-Idle CPU:** Single-threaded `calloop` event loop polling Wayland events, `xkbcommon` keyboard repeat/compose, and the POSIX PTY file descriptor.
-- **Dynamic Flat Top Bar:** Minimal 28px header displaying `"niri-term"` at the shell prompt and automatically switching to the active foreground console command (e.g., `nvim`, `htop`, `cargo`) via Linux PTY process-group inspection (`tcgetpgrp`).
+- **Dynamic Flat Top Bar (>50ms Debounced):** Minimal 28px header displaying `"niri-term"` at the shell prompt and automatically switching to active foreground commands lasting ≥60ms (e.g., `nvim`, `htop`, `cargo`) via Linux PTY process-group inspection (`tcgetpgrp`).
 - **Custom VT/ANSI Grid:** Supports 16/256/TrueColor SGR, cursor motions, scroll regions, alternate screen (`?1049h`), and dynamic tiling resize reflow.
+- **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, ANSI query-amplification caps, Bidi/control label sanitization, and bounded glyph/font/surface buffers.
 
 ## Module Structure
 

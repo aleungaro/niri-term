@@ -20,7 +20,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
 };
 
-use super::App;
+use super::{App, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
@@ -30,7 +30,7 @@ impl CompositorHandler for App {
         _surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let new_factor = new_factor.max(1);
+        let new_factor = new_factor.clamp(1, MAX_SCALE_FACTOR);
         if self.scale_factor != new_factor {
             self.scale_factor = new_factor;
             self.font.set_scale(new_factor);
@@ -93,8 +93,8 @@ impl WindowHandler for App {
         let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.logical_width);
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.logical_height);
 
-        self.logical_width = new_w.max(120);
-        self.logical_height = new_h.max(80);
+        self.logical_width = new_w.clamp(120, MAX_LOGICAL_DIM);
+        self.logical_height = new_h.clamp(80, MAX_LOGICAL_DIM);
         self.configured = true;
         self.update_grid_geometry();
     }

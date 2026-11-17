@@ -1,11 +1,22 @@
 use vte::{Params, Perform};
 
+use crate::pty::sanitize_label;
+
 use super::color::{
     DEFAULT_BG, DEFAULT_FG, ansi_256_to_rgb, first_csi_param, parse_extended_color,
 };
 use super::{Cell, Pen, Terminal};
 
+/// Caps queued terminal status replies per read batch to prevent echo-amplification DoS.
+const MAX_PENDING_REPLY_BYTES: usize = 256;
+
 impl Terminal {
+    fn queue_reply(&mut self, bytes: &[u8]) {
+        if self.pending_reply.len() + bytes.len() <= MAX_PENDING_REPLY_BYTES {
+            self.pending_reply.extend_from_slice(bytes);
+        }
+    }
+
     fn handle_sgr(&mut self, params: &Params) {
         let mut iter = params.iter();
         let mut saw_any = false;
@@ -158,7 +169,10 @@ impl Perform for Terminal {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2") {
             if let Ok(title) = std::str::from_utf8(params[1]) {
-                self.osc_title = Some(title.to_string());
+                let clean = sanitize_label(title);
+                if !clean.is_empty() {
+                    self.osc_title = Some(clean);
+                }
             }
         }
     }
@@ -322,14 +336,14 @@ impl Perform for Terminal {
             }
             'm' => self.handle_sgr(params),
             'n' => match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
-                5 => self.pending_reply.extend_from_slice(b"\x1b[0n"),
+                5 => self.queue_reply(b"\x1b[0n"),
                 6 => {
                     let reply = format!("\x1b[{};{}R", self.cursor_y + 1, self.cursor_x + 1);
-                    self.pending_reply.extend_from_slice(reply.as_bytes());
+                    self.queue_reply(reply.as_bytes());
                 }
                 _ => {}
             },
-            'c' => self.pending_reply.extend_from_slice(b"\x1b[?62;22c"),
+            'c' => self.queue_reply(b"\x1b[?62;22c"),
             _ => {}
         }
     }

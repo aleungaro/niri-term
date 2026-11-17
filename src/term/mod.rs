@@ -265,4 +265,14 @@ mod tests {
         let visible_line: String = (0..8).map(|x| term.cells[3 * 15 + x].ch).collect();
         assert_eq!(visible_line, "prompt> ");
     }
+
+    #[test]
+    fn caps_query_reply_amplification() {
+        let mut term = Terminal::new(80, 24);
+        let mut parser = vte::Parser::new();
+
+        let flood = b"\x1b[6n".repeat(500);
+        parser.advance(&mut term, &flood);
+        assert!(term.pending_reply.len() <= 256);
+    }
 }
