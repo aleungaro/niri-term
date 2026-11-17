@@ -1,0 +1,336 @@
+use vte::{Params, Perform};
+
+use super::color::{
+    DEFAULT_BG, DEFAULT_FG, ansi_256_to_rgb, first_csi_param, parse_extended_color,
+};
+use super::{Cell, Pen, Terminal};
+
+impl Terminal {
+    fn handle_sgr(&mut self, params: &Params) {
+        let mut iter = params.iter();
+        let mut saw_any = false;
+
+        while let Some(sub) = iter.next() {
+            saw_any = true;
+            let code = sub.first().copied().unwrap_or(0);
+            match code {
+                0 => self.pen = Pen::default(),
+                1 => self.pen.bold = true,
+                22 => self.pen.bold = false,
+                7 => self.pen.inverse = true,
+                27 => self.pen.inverse = false,
+                30..=37 => {
+                    let idx = (code - 30) as u8 + if self.pen.bold { 8 } else { 0 };
+                    self.pen.fg = ansi_256_to_rgb(idx);
+                }
+                39 => self.pen.fg = DEFAULT_FG,
+                40..=47 => self.pen.bg = ansi_256_to_rgb((code - 40) as u8),
+                49 => self.pen.bg = DEFAULT_BG,
+                90..=97 => self.pen.fg = ansi_256_to_rgb((code - 90 + 8) as u8),
+                100..=107 => self.pen.bg = ansi_256_to_rgb((code - 100 + 8) as u8),
+                38 | 48 => {
+                    let is_fg = code == 38;
+                    if let Some(color) = parse_extended_color(sub, &mut iter) {
+                        if is_fg {
+                            self.pen.fg = color;
+                        } else {
+                            self.pen.bg = color;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !saw_any {
+            self.pen = Pen::default();
+        }
+    }
+
+    fn handle_private_mode(&mut self, params: &Params, action: char) {
+        let enable = match action {
+            'h' => true,
+            'l' => false,
+            _ => return,
+        };
+        for sub in params.iter() {
+            match sub.first().copied().unwrap_or(0) {
+                1 => self.app_cursor_keys = enable,
+                25 => self.cursor_visible = enable,
+                47 | 1047 | 1049 => {
+                    if enable {
+                        self.enter_alt_screen();
+                    } else {
+                        self.leave_alt_screen();
+                    }
+                }
+                2004 => self.bracketed_paste = enable,
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Perform for Terminal {
+    fn print(&mut self, ch: char) {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) || ch == '\u{200d}' || ch == '\u{fe0f}' {
+            return;
+        }
+
+        if self.wrap_next {
+            self.cursor_x = 0;
+            self.linefeed();
+            self.wrap_next = false;
+        }
+
+        let (fg, bg) = self.effective_colors();
+        let idx = self.cursor_y * self.cols + self.cursor_x;
+        if let Some(cell) = self.cells.get_mut(idx) {
+            *cell = Cell {
+                ch,
+                fg,
+                bg,
+                bold: self.pen.bold,
+            };
+        }
+
+        if self.cursor_x + 1 < self.cols {
+            self.cursor_x += 1;
+        } else {
+            self.wrap_next = true;
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x08 => {
+                self.wrap_next = false;
+                self.cursor_x = self.cursor_x.saturating_sub(1);
+            }
+            b'\t' => {
+                self.wrap_next = false;
+                let next_tab = ((self.cursor_x / 8) + 1) * 8;
+                self.cursor_x = next_tab.min(self.cols - 1);
+            }
+            b'\n' | 0x0b | 0x0c => {
+                self.wrap_next = false;
+                self.linefeed();
+            }
+            b'\r' => {
+                self.wrap_next = false;
+                self.cursor_x = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if !intermediates.is_empty() {
+            return;
+        }
+        match byte {
+            b'7' => self.saved_cursor = (self.cursor_x, self.cursor_y, self.pen),
+            b'8' => {
+                let (x, y, pen) = self.saved_cursor;
+                self.cursor_x = x.min(self.cols - 1);
+                self.cursor_y = y.min(self.rows - 1);
+                self.pen = pen;
+                self.wrap_next = false;
+            }
+            b'D' => {
+                self.wrap_next = false;
+                self.linefeed();
+            }
+            b'E' => {
+                self.wrap_next = false;
+                self.cursor_x = 0;
+                self.linefeed();
+            }
+            b'M' => {
+                self.wrap_next = false;
+                self.reverse_index();
+            }
+            b'c' => *self = Self::new(self.cols, self.rows),
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2") {
+            if let Ok(title) = std::str::from_utf8(params[1]) {
+                self.osc_title = Some(title.to_string());
+            }
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        if intermediates == b"?" {
+            self.handle_private_mode(params, action);
+            return;
+        }
+        if !intermediates.is_empty() {
+            return;
+        }
+
+        let n = first_csi_param(params, 1);
+        match action {
+            'A' => {
+                self.wrap_next = false;
+                self.cursor_y = self.cursor_y.saturating_sub(n);
+            }
+            'B' => {
+                self.wrap_next = false;
+                self.cursor_y = (self.cursor_y + n).min(self.rows - 1);
+            }
+            'C' => {
+                self.wrap_next = false;
+                self.cursor_x = (self.cursor_x + n).min(self.cols - 1);
+            }
+            'D' => {
+                self.wrap_next = false;
+                self.cursor_x = self.cursor_x.saturating_sub(n);
+            }
+            'E' => {
+                self.wrap_next = false;
+                self.cursor_x = 0;
+                self.cursor_y = (self.cursor_y + n).min(self.rows - 1);
+            }
+            'F' => {
+                self.wrap_next = false;
+                self.cursor_x = 0;
+                self.cursor_y = self.cursor_y.saturating_sub(n);
+            }
+            'G' | '`' => {
+                self.wrap_next = false;
+                self.cursor_x = n.saturating_sub(1).min(self.cols - 1);
+            }
+            'd' => {
+                self.wrap_next = false;
+                self.cursor_y = n.saturating_sub(1).min(self.rows - 1);
+            }
+            'H' | 'f' => {
+                self.wrap_next = false;
+                let mut it = params.iter();
+                let row = it
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .map(|v| v.max(1) as usize)
+                    .unwrap_or(1);
+                let col = it
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .map(|v| v.max(1) as usize)
+                    .unwrap_or(1);
+                self.cursor_y = (row - 1).min(self.rows - 1);
+                self.cursor_x = (col - 1).min(self.cols - 1);
+            }
+            'J' => {
+                self.wrap_next = false;
+                let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
+                let blank = self.blank_cell();
+                let cur = self.cursor_y * self.cols + self.cursor_x;
+                match mode {
+                    0 => self.cells[cur..].fill(blank),
+                    1 => self.cells[..=cur].fill(blank),
+                    2 | 3 => self.cells.fill(blank),
+                    _ => {}
+                }
+            }
+            'K' => {
+                self.wrap_next = false;
+                let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
+                let blank = self.blank_cell();
+                let start = self.cursor_y * self.cols;
+                let end = start + self.cols;
+                let cur = start + self.cursor_x;
+                match mode {
+                    0 => self.cells[cur..end].fill(blank),
+                    1 => self.cells[start..=cur].fill(blank),
+                    2 => self.cells[start..end].fill(blank),
+                    _ => {}
+                }
+            }
+            'X' => {
+                let blank = self.blank_cell();
+                let start = self.cursor_y * self.cols + self.cursor_x;
+                let end = (start + n).min((self.cursor_y + 1) * self.cols);
+                self.cells[start..end].fill(blank);
+            }
+            'P' => {
+                let blank = self.blank_cell();
+                let start = self.cursor_y * self.cols + self.cursor_x;
+                let end = (self.cursor_y + 1) * self.cols;
+                let count = n.min(end - start);
+                if start + count < end {
+                    self.cells.copy_within((start + count)..end, start);
+                }
+                self.cells[(end - count)..end].fill(blank);
+            }
+            '@' => {
+                let blank = self.blank_cell();
+                let start = self.cursor_y * self.cols + self.cursor_x;
+                let end = (self.cursor_y + 1) * self.cols;
+                let count = n.min(end - start);
+                if start + count < end {
+                    self.cells.copy_within(start..(end - count), start + count);
+                }
+                self.cells[start..(start + count)].fill(blank);
+            }
+            'L' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
+                self.scroll_down(self.cursor_y, self.scroll_bottom, n);
+            }
+            'M' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
+                self.scroll_up(self.cursor_y, self.scroll_bottom, n);
+            }
+            'S' => self.scroll_up(self.scroll_top, self.scroll_bottom, n),
+            'T' => self.scroll_down(self.scroll_top, self.scroll_bottom, n),
+            'r' => {
+                let mut it = params.iter();
+                let top = it
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .map(|v| v.max(1) as usize)
+                    .unwrap_or(1);
+                let bottom = it
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .map(|v| if v == 0 { self.rows } else { v as usize })
+                    .unwrap_or(self.rows);
+                let top_idx = (top - 1).min(self.rows - 1);
+                let bot_idx = (bottom - 1).min(self.rows - 1);
+                if top_idx < bot_idx {
+                    self.scroll_top = top_idx;
+                    self.scroll_bottom = bot_idx;
+                    self.cursor_x = 0;
+                    self.cursor_y = 0;
+                    self.wrap_next = false;
+                }
+            }
+            's' => self.saved_cursor = (self.cursor_x, self.cursor_y, self.pen),
+            'u' => {
+                let (x, y, pen) = self.saved_cursor;
+                self.cursor_x = x.min(self.cols - 1);
+                self.cursor_y = y.min(self.rows - 1);
+                self.pen = pen;
+                self.wrap_next = false;
+            }
+            'm' => self.handle_sgr(params),
+            'n' => match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
+                5 => self.pending_reply.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    let reply = format!("\x1b[{};{}R", self.cursor_y + 1, self.cursor_x + 1);
+                    self.pending_reply.extend_from_slice(reply.as_bytes());
+                }
+                _ => {}
+            },
+            'c' => self.pending_reply.extend_from_slice(b"\x1b[?62;22c"),
+            _ => {}
+        }
+    }
+}

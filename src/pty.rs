@@ -1,6 +1,6 @@
 use std::env;
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
@@ -14,6 +14,17 @@ pub struct Pty {
 impl Pty {
     /// Spawns `$SHELL` (or `/bin/sh`) attached to a new pseudo-terminal.
     pub fn spawn(cols: u16, rows: u16) -> io::Result<(Self, OwnedFd)> {
+        let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        Self::spawn_program(&shell, &[], cols, rows)
+    }
+
+    /// Spawns a specific program and arguments attached to a new pseudo-terminal.
+    pub fn spawn_program(
+        program: &str,
+        extra_args: &[&str],
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<(Self, OwnedFd)> {
         let winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -48,7 +59,6 @@ impl Pty {
         }
 
         if pid == 0 {
-            // Child process: detach session, make slave PTY the controlling terminal, and exec shell.
             unsafe {
                 libc::close(master_raw);
                 libc::setsid();
@@ -61,31 +71,35 @@ impl Pty {
                     libc::close(slave_raw);
                 }
 
-                // Restore default signal dispositions for the interactive shell.
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 libc::signal(libc::SIGTSTP, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-            }
 
-            // Advertise standard 256-color + truecolor capabilities.
-            unsafe {
                 env::set_var("TERM", "xterm-256color");
                 env::set_var("COLORTERM", "truecolor");
             }
 
-            let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            let shell_c = CString::new(shell).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
-            let args = [shell_c.as_ptr(), ptr::null()];
+            let prog_c =
+                CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
+            let arg_cstrings: Vec<CString> = extra_args
+                .iter()
+                .filter_map(|a| CString::new(*a).ok())
+                .collect();
+            let mut argv: Vec<*const libc::c_char> = Vec::with_capacity(2 + arg_cstrings.len());
+            argv.push(prog_c.as_ptr());
+            for arg in &arg_cstrings {
+                argv.push(arg.as_ptr());
+            }
+            argv.push(ptr::null());
 
             unsafe {
-                libc::execvp(shell_c.as_ptr(), args.as_ptr());
+                libc::execvp(prog_c.as_ptr(), argv.as_ptr());
                 libc::_exit(1);
             }
         }
 
-        // Parent process: close slave side and configure master FD as non-blocking + cloexec.
         unsafe {
             libc::close(slave_raw);
 
@@ -112,8 +126,6 @@ impl Pty {
         ))
     }
 
-    /// Reads available bytes from the PTY master without blocking.
-    /// Returns `Ok(None)` when the shell process closes the PTY (`EOF` or Linux `EIO`).
     pub fn read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         match (&self.master).read(buf) {
             Ok(0) => Ok(None),
@@ -123,7 +135,6 @@ impl Pty {
         }
     }
 
-    /// Writes user input or terminal status replies to the shell.
     pub fn write_all(&self, mut data: &[u8]) {
         while !data.is_empty() {
             match (&self.master).write(data) {
@@ -135,7 +146,6 @@ impl Pty {
         }
     }
 
-    /// Notifies the kernel & child shell (`SIGWINCH`) of the new terminal grid dimensions.
     pub fn resize(&self, cols: u16, rows: u16, width_px: u16, height_px: u16) {
         let winsize = libc::winsize {
             ws_row: rows,
@@ -147,6 +157,54 @@ impl Pty {
             libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
         }
     }
+
+    pub fn foreground_command(&self) -> Option<String> {
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        if fg_pgrp <= 0 || fg_pgrp == self.child_pid {
+            return None;
+        }
+
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{fg_pgrp}/comm")) {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+
+        find_process_in_pgrp(fg_pgrp)
+    }
+}
+
+fn find_process_in_pgrp(target_pgrp: libc::pid_t) -> Option<String> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid_str}/stat")) else {
+            continue;
+        };
+        let Some(close_paren) = stat.rfind(')') else {
+            continue;
+        };
+        let open_paren = stat.find('(')?;
+        let after = stat.get(close_paren + 2..)?;
+        let mut fields = after.split_whitespace();
+        let _state = fields.next()?;
+        let _ppid = fields.next()?;
+        let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
+        if pgrp == target_pgrp {
+            let comm = &stat[open_paren + 1..close_paren];
+            if !comm.is_empty() {
+                return Some(comm.to_string());
+            }
+        }
+    }
+    None
 }
 
 impl Drop for Pty {
@@ -154,5 +212,32 @@ impl Drop for Pty {
         unsafe {
             libc::kill(self.child_pid, libc::SIGHUP);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn detects_foreground_job_and_returns_to_idle() {
+        let (pty, _poll_fd) =
+            Pty::spawn_program("/bin/sh", &["-i", "-m"], 80, 24).expect("spawn pty");
+        let mut drain = [0u8; 1024];
+
+        thread::sleep(Duration::from_millis(100));
+        let _ = pty.read(&mut drain);
+        assert_eq!(pty.foreground_command(), None);
+
+        pty.write_all(b"sleep 0.35\n");
+        thread::sleep(Duration::from_millis(120));
+        let _ = pty.read(&mut drain);
+        assert_eq!(pty.foreground_command().as_deref(), Some("sleep"));
+
+        thread::sleep(Duration::from_millis(320));
+        let _ = pty.read(&mut drain);
+        assert_eq!(pty.foreground_command(), None);
     }
 }
