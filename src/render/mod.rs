@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod font;
+pub mod raster;
 pub mod topbar;
 
 use crate::term::Terminal;
