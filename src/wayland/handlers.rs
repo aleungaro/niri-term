@@ -5,13 +5,14 @@ use smithay_client_toolkit::{
     output::{OutputHandler, OutputState},
     reexports::client::{
         Connection, QueueHandle,
-        protocol::{wl_keyboard, wl_output, wl_seat, wl_surface},
+        protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
         WaylandSurface,
@@ -139,6 +140,12 @@ impl SeatHandler for App {
                 .expect("Failed to initialize Wayland keyboard");
             self.keyboard = Some(kbd);
         }
+
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(ptr);
+            }
+        }
     }
 
     fn remove_capability(
@@ -151,6 +158,11 @@ impl SeatHandler for App {
         if capability == Capability::Keyboard {
             if let Some(kbd) = self.keyboard.take() {
                 kbd.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
             }
         }
     }
@@ -232,6 +244,29 @@ impl KeyboardHandler for App {
         _layout: u32,
     ) {
         self.modifiers = modifiers;
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if &event.surface != self.window.wl_surface() {
+                continue;
+            }
+            self.pointer_pos = event.position;
+
+            if let PointerEventKind::Axis { vertical, .. } = event.kind {
+                if !vertical.is_none() {
+                    self.handle_vertical_scroll(vertical);
+                }
+            }
+        }
     }
 }
 

@@ -20,7 +20,7 @@ pub struct FrameParams<'a> {
     pub padding_logical: usize,
 }
 
-/// Composes the top bar, terminal cell backgrounds, cursor, and foreground glyphs onto `canvas`.
+/// Composes the top bar, visible history/live cell backgrounds, cursor, and glyphs onto `canvas`.
 pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: FrameParams<'_>) {
     let scale = params.scale.max(1);
     let padding = params.padding_logical * scale;
@@ -30,13 +30,14 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     // 1. Clear full window surface to the configured terminal background color.
     canvas.clear(default_bg);
 
-    // 2. Render flat top bar and obtain vertical offset for the terminal grid.
+    // 2. Render flat top bar (with optional scrollback offset badge).
     let topbar_h = draw_topbar(
         canvas,
         font,
         scale,
         params.topbar_label,
         params.has_active_command,
+        term.display_offset,
     );
     let grid_origin_y = topbar_h + padding;
     let grid_origin_x = padding;
@@ -44,36 +45,39 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     let cell_w = font.cell_width;
     let cell_h = font.cell_height;
 
-    // 3. Pass 1: Cell background rectangles that differ from `default_bg`.
+    // 3. Pass 1: Cell background rectangles across visible viewport rows.
     for row in 0..term.rows {
         let py = grid_origin_y + row * cell_h;
         if py >= canvas.height {
             break;
         }
-        for col in 0..term.cols {
+        let row_cells = term.visible_row(row);
+        let col_limit = term.cols.min(row_cells.len());
+        for col in 0..col_limit {
             let px = grid_origin_x + col * cell_w;
             if px >= canvas.width {
                 break;
             }
-            let cell = term.cells[row * term.cols + col];
+            let cell = row_cells[col];
             if cell.bg != default_bg {
                 canvas.fill_rect(px, py, cell_w, cell_h, cell.bg);
             }
         }
     }
 
-    // 4. Contrast-aware cursor block (dark cursor on bright backgrounds, light cursor on dark).
+    // 4. Contrast-aware cursor block (shifted down by `display_offset` when viewing scrollback).
     let (cursor_bg, cursor_text_fg) = if default_bg.is_light() {
         (CURSOR_COLOR_DARK, DEFAULT_FG)
     } else {
         (CURSOR_COLOR, DEFAULT_BG)
     };
 
+    let visual_cursor_y = term.cursor_y.saturating_add(term.display_offset);
     let cursor_visible =
-        term.cursor_visible && term.cursor_x < term.cols && term.cursor_y < term.rows;
+        term.cursor_visible && term.cursor_x < term.cols && visual_cursor_y < term.rows;
     if cursor_visible {
         let cx = grid_origin_x + term.cursor_x * cell_w;
-        let cy = grid_origin_y + term.cursor_y * cell_h;
+        let cy = grid_origin_y + visual_cursor_y * cell_h;
         if params.focused {
             canvas.fill_rect(cx, cy, cell_w, cell_h, cursor_bg);
         } else {
@@ -81,25 +85,27 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
         }
     }
 
-    // 5. Pass 2: Foreground character glyphs.
+    // 5. Pass 2: Foreground character glyphs across visible viewport rows.
     for row in 0..term.rows {
         let cell_y = grid_origin_y + row * cell_h;
         if cell_y >= canvas.height {
             break;
         }
-        for col in 0..term.cols {
+        let row_cells = term.visible_row(row);
+        let col_limit = term.cols.min(row_cells.len());
+        for col in 0..col_limit {
             let cell_x = grid_origin_x + col * cell_w;
             if cell_x >= canvas.width {
                 break;
             }
-            let cell = term.cells[row * term.cols + col];
+            let cell = row_cells[col];
             if cell.ch == ' ' || cell.ch == '\0' {
                 continue;
             }
 
             let fg = if cursor_visible
                 && params.focused
-                && row == term.cursor_y
+                && row == visual_cursor_y
                 && col == term.cursor_x
             {
                 cursor_text_fg

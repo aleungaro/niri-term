@@ -5,17 +5,21 @@ use crate::term::color::{DEFAULT_BG, Rgb};
 
 pub const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_SCROLLBACK_LINES: usize = 3_000;
+pub const MAX_SCROLLBACK_LINES: usize = 100_000;
 
 /// Runtime configuration parsed from command-line options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CliConfig {
     pub background: Rgb,
+    pub scrollback_lines: usize,
 }
 
 impl Default for CliConfig {
     fn default() -> Self {
         Self {
             background: DEFAULT_BG,
+            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
         }
     }
 }
@@ -56,6 +60,7 @@ OPTIONS:
                                       Accepts #RRGGBB, #RGB, or presets:
                                       black, charcoal, slate, navy, mocha, dracula,
                                       nord, gruvbox, solarized-dark, solarized-light, white
+    -s, --scrollback <LINES>          Set maximum scrollback history lines (default: {DEFAULT_SCROLLBACK_LINES}, max: {MAX_SCROLLBACK_LINES})
     -h, --help                        Show application name, version, and this help message
     -V, --version                     Show application name and version
 "
@@ -85,6 +90,12 @@ where
                     .ok_or_else(|| format!("option '{arg}' requires a <COLOR> value"))?;
                 cfg.background = Rgb::parse(val.as_ref())?;
             }
+            "-s" | "--scrollback" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| format!("option '{arg}' requires a <LINES> number"))?;
+                cfg.scrollback_lines = parse_scrollback(val.as_ref())?;
+            }
             _ => {
                 if let Some(val) = arg
                     .strip_prefix("--background=")
@@ -92,6 +103,11 @@ where
                     .or_else(|| arg.strip_prefix("-b="))
                 {
                     cfg.background = Rgb::parse(val)?;
+                } else if let Some(val) = arg
+                    .strip_prefix("--scrollback=")
+                    .or_else(|| arg.strip_prefix("-s="))
+                {
+                    cfg.scrollback_lines = parse_scrollback(val)?;
                 } else {
                     return Err(format!("unrecognized option '{arg}'"));
                 }
@@ -100,6 +116,19 @@ where
     }
 
     Ok(CliOutcome::Run(cfg))
+}
+
+fn parse_scrollback(raw: &str) -> Result<usize, String> {
+    let lines: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid scrollback line count '{raw}'"))?;
+    if lines > MAX_SCROLLBACK_LINES {
+        return Err(format!(
+            "scrollback line count {lines} exceeds maximum ({MAX_SCROLLBACK_LINES})"
+        ));
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -114,6 +143,7 @@ mod tests {
                 CliOutcome::ShowHelp(msg) => {
                     assert!(msg.starts_with(&format!("{PKG_NAME} {PKG_VERSION}\n")));
                     assert!(msg.contains("--background"));
+                    assert!(msg.contains("--scrollback"));
                 }
                 other => panic!("unexpected outcome: {other:?}"),
             }
@@ -121,23 +151,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_background_option_variants() {
+    fn parses_background_and_scrollback_variants() {
         assert_eq!(
-            parse_args(["-b", "#112233"]),
+            parse_args(["-b", "#112233", "-s", "5000"]),
             Ok(CliOutcome::Run(CliConfig {
-                background: Rgb(0x11, 0x22, 0x33)
+                background: Rgb(0x11, 0x22, 0x33),
+                scrollback_lines: 5000,
             }))
         );
         assert_eq!(
-            parse_args(["--bg=nord"]),
+            parse_args(["--bg=nord", "--scrollback=0"]),
             Ok(CliOutcome::Run(CliConfig {
-                background: Rgb(0x2e, 0x34, 0x40)
-            }))
-        );
-        assert_eq!(
-            parse_args(["--background", "000"]),
-            Ok(CliOutcome::Run(CliConfig {
-                background: Rgb(0, 0, 0)
+                background: Rgb(0x2e, 0x34, 0x40),
+                scrollback_lines: 0,
             }))
         );
     }
@@ -145,6 +171,7 @@ mod tests {
     #[test]
     fn rejects_missing_or_invalid_options() {
         assert!(parse_args(["--bg"]).is_err());
+        assert!(parse_args(["--scrollback", "9999999"]).is_err());
         assert!(parse_args(["--bg", "not-a-color"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
     }

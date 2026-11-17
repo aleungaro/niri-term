@@ -2,10 +2,11 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser`).
 
-## Features (v0.5)
+## Features (v0.6)
 
+- **Scrollback History & Mouse/Touchpad Scrolling:** Lazily allocated ring buffer (default `3,000` lines via `-s` / `--scrollback`, `0` bytes upfront) navigable via mouse wheel, smooth 1:1 touchpad scrolling, or `Shift + PageUp/PageDown/Up/Down/Home/End`, with a `[↑ N]` offset badge in the top bar and automatic TUI forwarding (`?1000h`/`?1006h` SGR wheel events for `nvim`/`htop`/`tmux` and cursor keys for `less`/`man`).
 - **Ultra-Low Memory Footprint (~5.7 MiB PSS / ~7.6 MiB RSS):** Zero-allocation TrueType table parsing (`ttf-parser`) paired with a lazy on-demand analytic area-coverage rasterizer (`src/render/raster.rs`) and lazy fallback font loading—saving >61 MiB of RAM and 40× startup time over eager font engines.
-- **CLI Options & Help (`-h` / `--help`):** Shows application name and version (`niri-term 0.5.0`) and supports setting a custom background color (`-b` / `--bg` / `--background <COLOR>` via `#RRGGBB`, `#RGB`, or theme presets).
+- **CLI Options & Help (`-h` / `--help`):** Shows application name and version (`niri-term 0.6.0`) and supports setting custom background color (`-b` / `--bg`) and scrollback limit (`-s` / `--scrollback`).
 - **Native Wayland & Zero-Idle CPU:** Single-threaded `calloop` event loop polling Wayland events, `xkbcommon` keyboard repeat/compose, and the POSIX PTY file descriptor.
 - **Dynamic Flat Top Bar (>50ms Debounced):** Minimal 28px header displaying `"niri-term"` at the shell prompt and automatically switching to active foreground commands lasting ≥60ms (e.g., `nvim`, `htop`, `cargo`) via Linux PTY process-group inspection (`tcgetpgrp`).
 - **Custom VT/ANSI Grid:** Supports 16/256/TrueColor SGR, cursor motions, scroll regions, alternate screen (`?1049h`), and dynamic tiling resize reflow.
@@ -45,6 +46,10 @@ cargo build --release
 
 ### Shortcuts & Environment
 
+- `Mouse Wheel` / `Touchpad Scroll`: Scroll history (or forward wheel events to `nvim`/`htop`/`less`/`man`)
+- `Shift + PageUp` / `Shift + PageDown`: Scroll up / down one page in history
+- `Shift + Up` / `Shift + Down`: Scroll up / down 3 lines in history
+- `Shift + Home` / `Shift + End`: Jump to oldest history line / live bottom
 - `Ctrl + Shift + =` / `Ctrl + Shift + -`: Increase / decrease terminal font size
 - `Ctrl + Shift + 0`: Reset terminal font size
 - `NIRI_TERM_FONT=/path/to/font.ttf`: Override primary monospace font

@@ -75,6 +75,8 @@ impl Terminal {
                         self.leave_alt_screen();
                     }
                 }
+                1000 | 1002 | 1003 => self.mouse_reporting = enable,
+                1006 => self.sgr_mouse = enable,
                 2004 => self.bracketed_paste = enable,
                 _ => {}
             }
@@ -161,7 +163,14 @@ impl Perform for Terminal {
                 self.wrap_next = false;
                 self.reverse_index();
             }
-            b'c' => *self = Self::with_bg(self.cols, self.rows, self.default_bg),
+            b'c' => {
+                *self = Self::with_config(
+                    self.cols,
+                    self.rows,
+                    self.default_bg,
+                    self.max_scrollback,
+                );
+            }
             _ => {}
         }
     }
@@ -252,7 +261,8 @@ impl Perform for Terminal {
                 match mode {
                     0 => self.cells[cur..].fill(blank),
                     1 => self.cells[..=cur].fill(blank),
-                    2 | 3 => self.cells.fill(blank),
+                    2 => self.cells.fill(blank),
+                    3 => self.clear_scrollback(),
                     _ => {}
                 }
             }

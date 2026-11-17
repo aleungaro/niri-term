@@ -4,13 +4,22 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 #[derive(Debug, PartialEq)]
 pub enum KeyAction {
     SendBytes(Vec<u8>),
+    ScrollLines(isize),
+    ScrollPages(isize),
+    ScrollTop,
+    ScrollBottom,
     ZoomFont(f32),
     ResetFont,
     None,
 }
 
 /// Translates a Wayland `KeyEvent` + active `Modifiers` into a terminal action or ANSI byte sequence.
-pub fn translate_key(event: &KeyEvent, modifiers: Modifiers, app_cursor_keys: bool) -> KeyAction {
+pub fn translate_key(
+    event: &KeyEvent,
+    modifiers: Modifiers,
+    app_cursor_keys: bool,
+    is_alt_screen: bool,
+) -> KeyAction {
     // Super/Logo combinations belong to the Wayland compositor (niri).
     if modifiers.logo {
         return KeyAction::None;
@@ -22,6 +31,19 @@ pub fn translate_key(event: &KeyEvent, modifiers: Modifiers, app_cursor_keys: bo
             Keysym::plus | Keysym::equal => return KeyAction::ZoomFont(1.0),
             Keysym::underscore | Keysym::minus => return KeyAction::ZoomFont(-1.0),
             Keysym::parenright | Keysym::_0 => return KeyAction::ResetFont,
+            _ => {}
+        }
+    }
+
+    // Primary-screen scrollback navigation: Shift + PageUp/PageDown/Up/Down/Home/End
+    if !is_alt_screen && modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+        match event.keysym {
+            Keysym::Page_Up => return KeyAction::ScrollPages(1),
+            Keysym::Page_Down => return KeyAction::ScrollPages(-1),
+            Keysym::Up => return KeyAction::ScrollLines(3),
+            Keysym::Down => return KeyAction::ScrollLines(-3),
+            Keysym::Home => return KeyAction::ScrollTop,
+            Keysym::End => return KeyAction::ScrollBottom,
             _ => {}
         }
     }
@@ -90,6 +112,36 @@ pub fn translate_key(event: &KeyEvent, modifiers: Modifiers, app_cursor_keys: bo
     KeyAction::None
 }
 
+/// Encodes a mouse wheel tick at 0-based grid `(col, row)` for TUI apps (`?1000h` / `?1006h`).
+pub fn encode_mouse_wheel(scroll_up: bool, col: usize, row: usize, sgr_mode: bool) -> Vec<u8> {
+    let btn: u8 = if scroll_up { 64 } else { 65 };
+    let cx = col.saturating_add(1);
+    let cy = row.saturating_add(1);
+
+    if sgr_mode {
+        format!("\x1b[<{btn};{cx};{cy}M").into_bytes()
+    } else {
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(btn),
+            32u8.saturating_add(cx.min(223) as u8),
+            32u8.saturating_add(cy.min(223) as u8),
+        ]
+    }
+}
+
+/// Encodes an Up/Down cursor step for alternate-screen pagers (`less`, `man`) without mouse mode.
+pub fn encode_alt_scroll_key(scroll_up: bool, app_cursor_keys: bool) -> &'static [u8] {
+    match (scroll_up, app_cursor_keys) {
+        (true, true) => b"\x1bOA",
+        (true, false) => b"\x1b[A",
+        (false, true) => b"\x1bOB",
+        (false, false) => b"\x1b[B",
+    }
+}
+
 fn cursor_key_seq(letter: char, app_cursor: bool, xmod: u8) -> Vec<u8> {
     if xmod > 1 {
         format!("\x1b[1;{xmod}{letter}").into_bytes()
@@ -125,8 +177,33 @@ mod tests {
             ..Modifiers::default()
         };
         assert_eq!(
-            translate_key(&ev, mods, false),
+            translate_key(&ev, mods, false, false),
             KeyAction::SendBytes(b"\x1b[1;5C".to_vec())
         );
+    }
+
+    #[test]
+    fn shift_pageup_scrolls_on_primary_but_passes_through_on_alt() {
+        let ev = KeyEvent {
+            time: 0,
+            raw_code: 0,
+            keysym: Keysym::Page_Up,
+            utf8: None,
+        };
+        let mods = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(translate_key(&ev, mods, false, false), KeyAction::ScrollPages(1));
+        assert_eq!(
+            translate_key(&ev, mods, false, true),
+            KeyAction::SendBytes(b"\x1b[5;2~".to_vec())
+        );
+    }
+
+    #[test]
+    fn encodes_sgr_mouse_wheel_events() {
+        assert_eq!(encode_mouse_wheel(true, 9, 4, true), b"\x1b[<64;10;5M");
+        assert_eq!(encode_mouse_wheel(false, 0, 0, true), b"\x1b[<65;1;1M");
     }
 }

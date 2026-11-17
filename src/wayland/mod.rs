@@ -8,12 +8,13 @@ use smithay_client_toolkit::{
     output::OutputState,
     reexports::{
         calloop::LoopHandle,
-        client::protocol::{wl_keyboard, wl_shm},
+        client::protocol::{wl_keyboard, wl_pointer, wl_shm},
     },
     registry::RegistryState,
     seat::{
         SeatState,
         keyboard::{KeyEvent, Modifiers},
+        pointer::AxisScroll,
     },
     shell::{
         WaylandSurface,
@@ -25,7 +26,9 @@ use smithay_client_toolkit::{
     },
 };
 
-use crate::input::{KeyAction, translate_key};
+use crate::input::{
+    KeyAction, encode_alt_scroll_key, encode_mouse_wheel, translate_key,
+};
 use crate::pty::Pty;
 use crate::render::{
     FrameParams,
@@ -43,6 +46,7 @@ pub const MAX_LOGICAL_DIM: u32 = 8192;
 pub const MAX_SCALE_FACTOR: i32 = 8;
 pub const PADDING_LOGICAL: usize = 8;
 pub const DEFAULT_FONT_PX: f32 = 15.0;
+const WHEEL_LINES_PER_NOTCH: isize = 3;
 
 /// Central application state connecting Wayland windowing, the PTY process, and the terminal grid.
 pub struct App {
@@ -62,6 +66,10 @@ pub struct App {
     pub(crate) dirty: bool,
     pub(crate) exit: bool,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub(crate) pointer: Option<wl_pointer::WlPointer>,
+    pub(crate) pointer_pos: (f64, f64),
+    pub(crate) scroll_px_accum: f64,
+    pub(crate) scroll_v120_accum: i32,
     pub(crate) focused: bool,
     pub(crate) modifiers: Modifiers,
     pub(crate) loop_handle: LoopHandle<'static, App>,
@@ -159,10 +167,40 @@ impl App {
     }
 
     pub(crate) fn handle_key_input(&mut self, event: KeyEvent) {
-        match translate_key(&event, self.modifiers, self.term.app_cursor_keys) {
+        match translate_key(
+            &event,
+            self.modifiers,
+            self.term.app_cursor_keys,
+            self.term.is_alt_screen(),
+        ) {
             KeyAction::SendBytes(bytes) => {
+                // Snap back to live bottom automatically when typing into the shell.
+                if self.term.scroll_to_bottom() {
+                    self.dirty = true;
+                }
                 self.pty.write_all(&bytes);
                 self.refresh_foreground_command();
+            }
+            KeyAction::ScrollLines(lines) => {
+                if self.term.scroll_display(lines) {
+                    self.dirty = true;
+                }
+            }
+            KeyAction::ScrollPages(pages) => {
+                let page_rows = (self.term.rows.saturating_sub(2)).max(1) as isize;
+                if self.term.scroll_display(pages * page_rows) {
+                    self.dirty = true;
+                }
+            }
+            KeyAction::ScrollTop => {
+                if self.term.scroll_to_top() {
+                    self.dirty = true;
+                }
+            }
+            KeyAction::ScrollBottom => {
+                if self.term.scroll_to_bottom() {
+                    self.dirty = true;
+                }
             }
             KeyAction::ZoomFont(delta) => {
                 let next = (self.font.base_px() + delta).clamp(9.0, 42.0);
@@ -175,6 +213,87 @@ impl App {
             }
             KeyAction::None => {}
         }
+    }
+
+    /// Handles Wayland mouse wheel (`value120`/`discrete`) and smooth touchpad (`absolute`) scroll.
+    pub(crate) fn handle_vertical_scroll(&mut self, vertical: AxisScroll) {
+        let mut wheel_notches: isize = 0;
+        let mut smooth_lines: isize = 0;
+
+        if vertical.value120 != 0 {
+            self.scroll_px_accum = 0.0;
+            self.scroll_v120_accum += vertical.value120;
+            let ticks = self.scroll_v120_accum / 120;
+            self.scroll_v120_accum %= 120;
+            wheel_notches = -(ticks as isize);
+        } else if vertical.discrete != 0 {
+            self.scroll_px_accum = 0.0;
+            wheel_notches = -(vertical.discrete as isize);
+        } else if vertical.absolute.abs() > f64::EPSILON {
+            let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR) as f64;
+            let cell_h = (self.font.cell_height.max(8)) as f64;
+            self.scroll_px_accum += vertical.absolute * scale;
+            let rows = (self.scroll_px_accum / cell_h).trunc() as isize;
+            self.scroll_px_accum -= (rows as f64) * cell_h;
+            smooth_lines = -rows;
+        }
+
+        if vertical.stop {
+            self.scroll_px_accum = 0.0;
+            self.scroll_v120_accum = 0;
+        }
+
+        // 1. TUI mouse-reporting mode (`nvim`, `htop`, `btop`, `tmux`): send SGR/X10 wheel button.
+        if self.term.mouse_reporting {
+            let events = if wheel_notches != 0 { wheel_notches } else { smooth_lines };
+            if events != 0 {
+                let (col, row) = self.pointer_grid_cell();
+                let scroll_up = events > 0;
+                let seq = encode_mouse_wheel(scroll_up, col, row, self.term.sgr_mouse);
+                for _ in 0..events.unsigned_abs().min(16) {
+                    self.pty.write_all(&seq);
+                }
+            }
+            return;
+        }
+
+        let lines = if wheel_notches != 0 {
+            wheel_notches * WHEEL_LINES_PER_NOTCH
+        } else {
+            smooth_lines
+        };
+        if lines == 0 {
+            return;
+        }
+
+        // 2. Alternate-screen pagers without mouse mode (`less`, `man`, `git log`): send Up/Down keys.
+        if self.term.is_alt_screen() {
+            let seq = encode_alt_scroll_key(lines > 0, self.term.app_cursor_keys);
+            for _ in 0..lines.unsigned_abs().min(32) {
+                self.pty.write_all(seq);
+            }
+            return;
+        }
+
+        // 3. Normal primary screen: scroll through `Terminal` scrollback history.
+        if self.term.scroll_display(lines) {
+            self.dirty = true;
+        }
+    }
+
+    fn pointer_grid_cell(&self) -> (usize, usize) {
+        let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR) as f64;
+        let px = (self.pointer_pos.0 * scale).max(0.0) as usize;
+        let py = (self.pointer_pos.1 * scale).max(0.0) as usize;
+
+        let origin_x = PADDING_LOGICAL * (scale as usize);
+        let origin_y = (TOPBAR_HEIGHT_LOGICAL + PADDING_LOGICAL) * (scale as usize);
+
+        let col = (px.saturating_sub(origin_x) / self.font.cell_width.max(1))
+            .min(self.term.cols.saturating_sub(1));
+        let row = (py.saturating_sub(origin_y) / self.font.cell_height.max(1))
+            .min(self.term.rows.saturating_sub(1));
+        (col, row)
     }
 
     /// Renders the top bar + terminal grid into a Wayland shared-memory buffer and commits it.

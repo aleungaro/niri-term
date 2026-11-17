@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use crate::term::color::{TOPBAR_BG, TOPBAR_BORDER, TOPBAR_TEXT_ACTIVE, TOPBAR_TEXT_IDLE};
+use crate::term::color::{
+    TOPBAR_BG, TOPBAR_BORDER, TOPBAR_SCROLL_BADGE, TOPBAR_TEXT_ACTIVE, TOPBAR_TEXT_IDLE,
+};
 
 use super::canvas::Canvas;
 use super::font::FontRenderer;
@@ -62,13 +64,14 @@ impl TopbarTracker {
     }
 }
 
-/// Renders the minimal flat top bar displaying either `"niri-term"` or the active console app.
+/// Renders the minimal flat top bar displaying `"niri-term"`, active command, and scrollback badge.
 pub fn draw_topbar(
     canvas: &mut Canvas<'_>,
     font: &mut FontRenderer,
     scale: usize,
     label: &str,
     has_active_command: bool,
+    scroll_offset: usize,
 ) -> usize {
     let scale = scale.max(1);
     let bar_height = TOPBAR_HEIGHT_LOGICAL * scale;
@@ -91,7 +94,39 @@ pub fn draw_topbar(
         return bar_height;
     }
 
-    let max_chars = (canvas.width.saturating_sub(16 * scale)) / char_w;
+    let content_h = bar_height.saturating_sub(border_px);
+    let start_y = content_h.saturating_sub(char_h) / 2;
+
+    // Optional right-aligned scrollback badge (`[↑ N]`) when viewing history.
+    let badge_reserve_px = if scroll_offset > 0 {
+        let badge = format!("[↑ {scroll_offset}]");
+        let badge_chars: Vec<char> = badge.chars().collect();
+        let badge_w = badge_chars.len() * char_w;
+        let margin = 10 * scale;
+        if badge_w + margin * 2 < canvas.width {
+            let bx = canvas.width - badge_w - margin;
+            for (i, ch) in badge_chars.into_iter().enumerate() {
+                if ch != ' ' {
+                    font.draw_char_with_metrics(
+                        canvas,
+                        bx + i * char_w,
+                        start_y,
+                        baseline,
+                        font_px,
+                        ch,
+                        TOPBAR_SCROLL_BADGE,
+                    );
+                }
+            }
+            (badge_w + margin * 2) * 2
+        } else {
+            0
+        }
+    } else {
+        16 * scale
+    };
+
+    let max_chars = (canvas.width.saturating_sub(badge_reserve_px)) / char_w;
     if max_chars == 0 {
         return bar_height;
     }
@@ -107,8 +142,6 @@ pub fn draw_topbar(
 
     let text_w = display_chars.len() * char_w;
     let start_x = (canvas.width.saturating_sub(text_w)) / 2;
-    let content_h = bar_height.saturating_sub(border_px);
-    let start_y = content_h.saturating_sub(char_h) / 2;
 
     let text_color = if has_active_command {
         TOPBAR_TEXT_ACTIVE
@@ -181,7 +214,7 @@ mod tests {
         canvas.clear(DEFAULT_BG);
 
         let mut font = FontRenderer::new(15.0).expect("load system font");
-        let bar_h = draw_topbar(&mut canvas, &mut font, 1, "nvim", true);
+        let bar_h = draw_topbar(&mut canvas, &mut font, 1, "nvim", true, 12);
         assert_eq!(bar_h, TOPBAR_HEIGHT_LOGICAL);
 
         assert_eq!(&canvas.bytes[0..4], &[TOPBAR_BG.2, TOPBAR_BG.1, TOPBAR_BG.0, 0xFF]);
