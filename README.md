@@ -22,7 +22,8 @@ src/
 ├── input.rs             # Keyboard shortcuts & key/mouse-to-ANSI sequence translation
 ├── pty.rs               # POSIX PTY lifecycle & foreground process detection
 ├── term/
-│   ├── mod.rs           # 2D character grid, scrollback, selection, alt-screen & resize
+│   ├── mod.rs           # 2D character grid, alt-screen & resize
+│   ├── history.rs       # Bounded scrollback ring buffer & selection extraction
 │   ├── ansi.rs          # vte::Perform escape sequence state-machine handler
 │   └── color.rs         # Theme constants & 16/256/TrueColor palette helpers
 ├── render/
@@ -32,8 +33,10 @@ src/
 │   ├── raster.rs        # Analytic signed-area subpixel coverage TTF rasterizer
 │   └── topbar.rs        # Minimal 28px flat header bar renderer & >50ms debounce
 └── wayland/
-    ├── mod.rs           # App state, wl_data_device clipboard, selection & wl_shm commit
-    └── handlers.rs      # smithay-client-toolkit protocol trait implementations
+    ├── mod.rs              # App coordinator, geometry & panic-free wl_shm commit
+    ├── clipboard_state.rs  # Bounded non-blocking wl_data_device copy/paste pipes
+    ├── pointer_state.rs    # Mouse selection state machine & wheel/touchpad accumulators
+    └── handlers.rs         # smithay-client-toolkit protocol trait implementations
 ```
 
 ## Configuration (`~/.config/niri-term/config`)

@@ -32,7 +32,8 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
 };
 
-use super::{App, CLIPBOARD_MIMES, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
+use super::clipboard_state::CLIPBOARD_MIMES;
+use super::{App, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
@@ -136,31 +137,25 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if self.data_device.is_none() {
-            if let Some(ref mgr) = self.data_device_manager {
-                self.data_device = Some(mgr.get_data_device(qh, &seat));
+        self.clipboard.ensure_device(qh, &seat);
+
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            if let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                Box::new(|state, _wl_kbd, event| {
+                    state.handle_key_input(event);
+                }),
+            ) {
+                self.keyboard = Some(kbd);
             }
         }
 
-        if capability == Capability::Keyboard && self.keyboard.is_none() {
-            let kbd = self
-                .seat_state
-                .get_keyboard_with_repeat(
-                    qh,
-                    &seat,
-                    None,
-                    self.loop_handle.clone(),
-                    Box::new(|state, _wl_kbd, event| {
-                        state.handle_key_input(event);
-                    }),
-                )
-                .expect("Failed to initialize Wayland keyboard");
-            self.keyboard = Some(kbd);
-        }
-
-        if capability == Capability::Pointer && self.pointer.is_none() {
+        if capability == Capability::Pointer && self.pointer_state.pointer.is_none() {
             if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
-                self.pointer = Some(ptr);
+                self.pointer_state.pointer = Some(ptr);
             }
         }
     }
@@ -178,7 +173,7 @@ impl SeatHandler for App {
             }
         }
         if capability == Capability::Pointer {
-            if let Some(ptr) = self.pointer.take() {
+            if let Some(ptr) = self.pointer_state.pointer.take() {
                 ptr.release();
             }
         }
@@ -215,7 +210,7 @@ impl KeyboardHandler for App {
     ) {
         if self.window.wl_surface() == surface {
             self.focused = false;
-            self.selecting = false;
+            self.pointer_state.cancel_drag();
             self.dirty = true;
         }
     }
@@ -281,24 +276,29 @@ impl PointerHandler for App {
             if &event.surface != self.window.wl_surface() {
                 continue;
             }
-            self.pointer_pos = event.position;
+            self.pointer_state.pos = event.position;
 
             match event.kind {
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
-                    if button == BTN_LEFT {
-                        self.on_left_press();
+                    if button == BTN_LEFT && (!self.term.mouse_reporting || self.modifiers.shift) {
+                        let (col, row) = self.pointer_grid_cell();
+                        self.pointer_state.begin_selection(&mut self.term, col, row);
+                        self.dirty = true;
                     } else if button == BTN_MIDDLE {
                         self.paste_from_clipboard();
                     }
                 }
                 PointerEventKind::Motion { .. } => {
-                    self.on_pointer_motion();
+                    let (col, row) = self.pointer_grid_cell();
+                    if self.pointer_state.update_selection(&mut self.term, col, row) {
+                        self.dirty = true;
+                    }
                 }
                 PointerEventKind::Release { button, serial, .. } => {
                     self.last_serial = serial;
-                    if button == BTN_LEFT {
-                        self.on_left_release();
+                    if button == BTN_LEFT && self.pointer_state.end_selection(&mut self.term) {
+                        self.dirty = true;
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -328,9 +328,7 @@ impl DataDeviceHandler for App {
 
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
 
-    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
-        // Selection offers are read lazily only when the user triggers Paste.
-    }
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 }
@@ -373,18 +371,13 @@ impl DataSourceHandler for App {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        if self.clipboard_source.as_ref().is_some_and(|s| s.inner() == source)
-            && CLIPBOARD_MIMES.contains(&mime.as_str())
-        {
-            self.serve_clipboard_pipe(write_pipe);
+        if self.clipboard.owns_source(source) && CLIPBOARD_MIMES.contains(&mime.as_str()) {
+            self.clipboard.serve_pipe(write_pipe, &self.loop_handle);
         }
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
-        if self.clipboard_source.as_ref().is_some_and(|s| s.inner() == source) {
-            // Another Wayland client took over clipboard ownership.
-            self.clipboard_source = None;
-        }
+        self.clipboard.clear_source_if_matches(source);
         source.destroy();
     }
 

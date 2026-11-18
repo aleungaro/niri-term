@@ -1,0 +1,180 @@
+use crate::clipboard::{GridPoint, MAX_PASTE_BYTES, Selection, word_bounds_at};
+
+use super::{Cell, Terminal};
+
+impl Terminal {
+    /// Maps a 0-based visible `screen_row` (`0..rows`) to an absolute virtual buffer row index.
+    pub fn screen_to_abs_row(&self, screen_row: usize) -> usize {
+        let hist_len = self.scrollback.len();
+        let offset = self.display_offset.min(hist_len);
+        (hist_len - offset) + screen_row
+    }
+
+    pub fn abs_row_cells(&self, abs_row: usize) -> Option<&[Cell]> {
+        let hist_len = self.scrollback.len();
+        if abs_row < hist_len {
+            self.scrollback.get(abs_row).map(Vec::as_slice)
+        } else {
+            let live_row = abs_row - hist_len;
+            if live_row < self.rows {
+                let start = live_row * self.cols;
+                Some(&self.cells[start..start + self.cols])
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Returns the cells to display on `screen_row` (`0..rows`), seamlessly combining
+    /// scrollback history and live screen rows according to `display_offset`.
+    pub fn visible_row(&self, screen_row: usize) -> &[Cell] {
+        let abs_row = self.screen_to_abs_row(screen_row);
+        self.abs_row_cells(abs_row).unwrap_or_else(|| {
+            let last = self.rows.saturating_sub(1) * self.cols;
+            &self.cells[last..last + self.cols]
+        })
+    }
+
+    pub fn is_screen_cell_selected(&self, screen_row: usize, col: usize) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let abs_row = self.screen_to_abs_row(screen_row);
+        sel.contains(abs_row, col)
+    }
+
+    /// Selects the contiguous word/path under `(screen_row, col)` (for double-click).
+    pub fn select_word_at(&mut self, screen_row: usize, col: usize) {
+        let abs_row = self.screen_to_abs_row(screen_row);
+        let Some(cells) = self.abs_row_cells(abs_row) else {
+            return;
+        };
+        let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
+        let (left, right) = word_bounds_at(&chars, col);
+        self.selection = Some(Selection {
+            anchor: GridPoint { abs_row, col: left },
+            end: GridPoint { abs_row, col: right },
+        });
+    }
+
+    /// Extracts currently selected text across scrollback + live rows, bounded by `MAX_PASTE_BYTES`.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let mut out = String::new();
+
+        for abs_row in start.abs_row..=end.abs_row {
+            let Some(cells) = self.abs_row_cells(abs_row) else {
+                break;
+            };
+            if abs_row > start.abs_row {
+                if out.len() >= MAX_PASTE_BYTES {
+                    break;
+                }
+                out.push('\n');
+            }
+            if cells.is_empty() {
+                continue;
+            }
+            let c0 = if abs_row == start.abs_row { start.col } else { 0 };
+            let c1 = if abs_row == end.abs_row {
+                end.col.min(cells.len() - 1)
+            } else {
+                cells.len() - 1
+            };
+            if c0 <= c1 && c0 < cells.len() {
+                let raw: String = cells[c0..=c1].iter().map(|c| c.ch).collect();
+                let trimmed = raw.trim_end_matches(' ');
+                let remaining = MAX_PASTE_BYTES.saturating_sub(out.len());
+                if trimmed.len() <= remaining {
+                    out.push_str(trimmed);
+                } else {
+                    for ch in trimmed.chars() {
+                        if out.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+                            break;
+                        }
+                        out.push(ch);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    pub fn scroll_display(&mut self, delta_lines: isize) -> bool {
+        if self.is_alt_screen() || self.scrollback.is_empty() {
+            return false;
+        }
+        let max_off = self.scrollback.len();
+        let next = if delta_lines >= 0 {
+            self.display_offset.saturating_add(delta_lines as usize).min(max_off)
+        } else {
+            self.display_offset.saturating_sub((-delta_lines) as usize)
+        };
+        if next != self.display_offset {
+            self.display_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) -> bool {
+        if self.is_alt_screen() {
+            return false;
+        }
+        let max_off = self.scrollback.len();
+        if self.display_offset != max_off {
+            self.display_offset = max_off;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        if self.display_offset != 0 {
+            self.display_offset = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.display_offset = 0;
+        self.selection = None;
+    }
+
+    pub(crate) fn push_scrollback_row(&mut self, row_slice: &[Cell]) {
+        if self.max_scrollback == 0 {
+            return;
+        }
+        if self.scrollback.len() == self.max_scrollback {
+            if let Some(mut recycled) = self.scrollback.pop_front() {
+                recycled.clear();
+                recycled.extend_from_slice(row_slice);
+                self.scrollback.push_back(recycled);
+            }
+            if let Some(ref mut sel) = self.selection {
+                if sel.anchor.abs_row == 0 || sel.end.abs_row == 0 {
+                    self.selection = None;
+                } else {
+                    sel.anchor.abs_row -= 1;
+                    sel.end.abs_row -= 1;
+                }
+            }
+        } else {
+            self.scrollback.push_back(row_slice.to_vec());
+        }
+        if self.display_offset > 0 {
+            self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
+        }
+    }
+}

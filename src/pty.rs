@@ -4,14 +4,12 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::ptr;
 
 /// Manages the pseudo-terminal (PTY) master file descriptor and child shell process.
 pub struct Pty {
     master: File,
     child_pid: libc::pid_t,
-    euid: u32,
 }
 
 impl Pty {
@@ -30,7 +28,7 @@ impl Pty {
     ) -> io::Result<(Self, OwnedFd)> {
         // Prepare all CStrings and environment arrays BEFORE fork() so the child
         // performs zero heap allocations and never mutates global `environ`.
-        let prog_c = CString::new(program).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
+        let prog_c = CString::new(program).unwrap_or_else(|_| c"/bin/sh".to_owned());
         let arg_cstrings: Vec<CString> = extra_args
             .iter()
             .filter_map(|a| CString::new(*a).ok())
@@ -59,6 +57,8 @@ impl Pty {
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
 
+        // SAFETY: `master_raw`, `slave_raw`, and `winsize` are valid stack pointers;
+        // `name` and `termp` may be null per POSIX `openpty(3)`.
         let rc = unsafe {
             libc::openpty(
                 &mut master_raw,
@@ -72,9 +72,12 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
 
+        // SAFETY: Process is single-threaded at PTY spawn time, and the child branch
+        // invokes only async-signal-safe syscalls before `execvpe` / `_exit`.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             let err = io::Error::last_os_error();
+            // SAFETY: Both descriptors were just created by `openpty` above.
             unsafe {
                 libc::close(master_raw);
                 libc::close(slave_raw);
@@ -83,7 +86,8 @@ impl Pty {
         }
 
         if pid == 0 {
-            // Child process: strictly async-signal-safe syscalls only.
+            // SAFETY: Child process executes strictly async-signal-safe POSIX/Linux calls
+            // using pre-allocated `prog_c`, `argv`, and `envp` pointers.
             unsafe {
                 libc::close(master_raw);
                 libc::setsid();
@@ -97,11 +101,13 @@ impl Pty {
                 }
 
                 // Close all inherited descriptors >= 3 (Wayland socket, epoll, etc.).
+                let first_fd: libc::c_uint = 3;
+                let flags: libc::c_uint = 0;
                 let _ = libc::syscall(
                     libc::SYS_close_range,
-                    3 as libc::c_uint,
+                    first_fd,
                     libc::c_uint::MAX,
-                    0 as libc::c_uint,
+                    flags,
                 );
 
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -115,8 +121,9 @@ impl Pty {
             }
         }
 
-        // Parent process: close slave side and configure master FD as non-blocking + cloexec.
-        let euid = unsafe {
+        // SAFETY: Parent closes unused `slave_raw` and configures `master_raw` flags before
+        // transferring sole ownership of `master_raw` into `OwnedFd`.
+        let master_fd = unsafe {
             libc::close(slave_raw);
 
             let fd_flags = libc::fcntl(master_raw, libc::F_GETFD);
@@ -129,17 +136,15 @@ impl Pty {
                 libc::fcntl(master_raw, libc::F_SETFL, status_flags | libc::O_NONBLOCK);
             }
 
-            libc::geteuid()
+            OwnedFd::from_raw_fd(master_raw)
         };
 
-        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
         let poll_fd = master_fd.try_clone()?;
 
         Ok((
             Self {
                 master: File::from(master_fd),
                 child_pid: pid,
-                euid,
             },
             poll_fd,
         ))
@@ -176,6 +181,7 @@ impl Pty {
             ws_xpixel: width_px,
             ws_ypixel: height_px,
         };
+        // SAFETY: `self.master` is a valid open PTY master FD and `winsize` is initialized.
         unsafe {
             libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
         }
@@ -183,22 +189,21 @@ impl Pty {
 
     /// Returns the sanitized name of the active foreground console command, or `None` when idle.
     pub fn foreground_command(&self) -> Option<String> {
+        // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if fg_pgrp <= 0 || fg_pgrp == self.child_pid {
             return None;
         }
 
-        // Fast path: read the process group leader's `/proc/<pgrp>/comm`.
-        let proc_dir = format!("/proc/{fg_pgrp}");
-        if let Ok(comm) = fs::read_to_string(format!("{proc_dir}/comm")) {
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{fg_pgrp}/comm")) {
             let clean = sanitize_label(&comm);
             if !clean.is_empty() {
                 return Some(clean);
             }
         }
 
-        // Pipeline fallback: if the group leader exited (e.g. `cat file | less`), find a same-UID member.
-        find_process_in_pgrp(fg_pgrp, self.euid)
+        // Pipeline fallback: find an active member in the same PTY session (`sid == child_pid`).
+        find_process_in_pgrp(fg_pgrp, self.child_pid)
     }
 }
 
@@ -212,8 +217,11 @@ pub fn sanitize_label(raw: &str) -> String {
         .collect()
 }
 
-fn is_bidi_override(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+const fn is_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+    )
 }
 
 fn build_child_env() -> Vec<CString> {
@@ -230,12 +238,12 @@ fn build_child_env() -> Vec<CString> {
             vars.push(cs);
         }
     }
-    vars.push(CString::new("TERM=xterm-256color").unwrap());
-    vars.push(CString::new("COLORTERM=truecolor").unwrap());
+    vars.push(c"TERM=xterm-256color".to_owned());
+    vars.push(c"COLORTERM=truecolor".to_owned());
     vars
 }
 
-fn find_process_in_pgrp(target_pgrp: libc::pid_t, expected_uid: u32) -> Option<String> {
+fn find_process_in_pgrp(target_pgrp: libc::pid_t, session_id: libc::pid_t) -> Option<String> {
     let entries = fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -245,15 +253,10 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t, expected_uid: u32) -> Option<S
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.uid() != expected_uid {
-            continue;
-        }
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid_str}/stat")) else {
             continue;
         };
+        // `/proc/<pid>/stat`: `pid (comm) state ppid pgrp session ...`
         let Some(close_paren) = stat.rfind(')') else {
             continue;
         };
@@ -263,7 +266,8 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t, expected_uid: u32) -> Option<S
         let _state = fields.next()?;
         let _ppid = fields.next()?;
         let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
-        if pgrp == target_pgrp {
+        let sid: libc::pid_t = fields.next()?.parse().ok()?;
+        if pgrp == target_pgrp && sid == session_id {
             let clean = sanitize_label(&stat[open_paren + 1..close_paren]);
             if !clean.is_empty() {
                 return Some(clean);
@@ -275,9 +279,10 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t, expected_uid: u32) -> Option<S
 
 impl Drop for Pty {
     fn drop(&mut self) {
+        // SAFETY: `waitpid` with `WNOHANG` checks whether our direct child `self.child_pid`
+        // is still un-reaped before delivering `SIGHUP`, preventing PID-reuse races.
         unsafe {
             let mut status: libc::c_int = 0;
-            // Check if our child is still un-reaped before signaling, avoiding PID-reuse hazards.
             let waited = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
             if waited == 0 {
                 libc::kill(self.child_pid, libc::SIGHUP);

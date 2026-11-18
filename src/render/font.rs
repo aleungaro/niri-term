@@ -35,7 +35,7 @@ pub struct FontRenderer {
 }
 
 impl FontRenderer {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(base_px: f32) -> Result<Self, String> {
         Self::with_font(base_px, None)
     }
@@ -111,53 +111,16 @@ impl FontRenderer {
         (cell_w, cell_h, ascent.ceil() as isize)
     }
 
-    fn rasterize_uncached(&mut self, ch: char, px: f32) -> RasterizedGlyph {
-        if let Ok(primary) = Face::parse(&self.primary_bytes, 0) {
-            if let Some(gid) = primary.glyph_index(ch) {
-                return rasterize_glyph(&primary, gid, px);
-            }
-        }
-
-        // Lazy-load the fallback font from disk only on the first missing codepoint.
-        if matches!(self.fallback, FallbackFont::Unloaded) {
-            self.fallback = match read_bounded_font_file(FALLBACK_FONT_PATH) {
-                Some(bytes) if Face::parse(&bytes, 0).is_ok() => FallbackFont::Loaded(bytes),
-                _ => FallbackFont::Unavailable,
-            };
-        }
-
-        if let FallbackFont::Loaded(ref fb_bytes) = self.fallback {
-            if let Ok(fb_face) = Face::parse(fb_bytes, 0) {
-                if let Some(gid) = fb_face.glyph_index(ch) {
-                    return rasterize_glyph(&fb_face, gid, px);
-                }
-            }
-        }
-
-        // Render `.notdef` (glyph 0) from primary font if neither font maps `ch`.
-        if let Ok(primary) = Face::parse(&self.primary_bytes, 0) {
-            return rasterize_glyph(&primary, GlyphId(0), px);
-        }
-
-        RasterizedGlyph {
-            xmin: 0,
-            ymin: 0,
-            width: 0,
-            height: 0,
-            bitmap: Vec::new(),
-        }
-    }
-
     fn glyph_at(&mut self, ch: char, px: f32) -> &RasterizedGlyph {
         let key = (ch, (px * 10.0).round() as u16);
-        if !self.cache.contains_key(&key) {
-            if self.cache.len() >= MAX_CACHED_GLYPHS {
-                self.cache.clear();
-            }
-            let glyph = self.rasterize_uncached(ch, px);
-            self.cache.insert(key, glyph);
+        if self.cache.len() >= MAX_CACHED_GLYPHS && !self.cache.contains_key(&key) {
+            self.cache.clear();
         }
-        self.cache.get(&key).expect("glyph just inserted")
+        let primary_bytes = &self.primary_bytes;
+        let fallback = &mut self.fallback;
+        self.cache
+            .entry(key)
+            .or_insert_with(|| rasterize_uncached(primary_bytes, fallback, ch, px))
     }
 
     /// Draws a single character cell using the active terminal grid font size.
@@ -193,6 +156,46 @@ impl FontRenderer {
         let y0 = cell_y as isize + baseline - glyph.height as isize - glyph.ymin as isize;
 
         canvas.blend_bitmap(x0, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+    }
+}
+
+fn rasterize_uncached(
+    primary_bytes: &[u8],
+    fallback: &mut FallbackFont,
+    ch: char,
+    px: f32,
+) -> RasterizedGlyph {
+    if let Ok(primary) = Face::parse(primary_bytes, 0) {
+        if let Some(gid) = primary.glyph_index(ch) {
+            return rasterize_glyph(&primary, gid, px);
+        }
+    }
+
+    if matches!(fallback, FallbackFont::Unloaded) {
+        *fallback = match read_bounded_font_file(FALLBACK_FONT_PATH) {
+            Some(bytes) if Face::parse(&bytes, 0).is_ok() => FallbackFont::Loaded(bytes),
+            _ => FallbackFont::Unavailable,
+        };
+    }
+
+    if let FallbackFont::Loaded(fb_bytes) = fallback {
+        if let Ok(fb_face) = Face::parse(fb_bytes, 0) {
+            if let Some(gid) = fb_face.glyph_index(ch) {
+                return rasterize_glyph(&fb_face, gid, px);
+            }
+        }
+    }
+
+    if let Ok(primary) = Face::parse(primary_bytes, 0) {
+        return rasterize_glyph(&primary, GlyphId(0), px);
+    }
+
+    RasterizedGlyph {
+        xmin: 0,
+        ymin: 0,
+        width: 0,
+        height: 0,
+        bitmap: Vec::new(),
     }
 }
 

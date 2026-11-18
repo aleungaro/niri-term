@@ -1,6 +1,6 @@
 [package]
 name = "niri-term"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 
 [dependencies]
@@ -11,3 +11,10 @@ vte = "0.15.0"
 
 [profile.dev]
 opt-level = 2
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+trivial_numeric_casts = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
