@@ -56,7 +56,7 @@ impl Pen {
     }
 }
 
-/// Core 2D character grid, bounded scrollback ring buffer, selection, and cursor state.
+/// Core 2D character grid, compact scrollback ring buffer, selection, and cursor state.
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
@@ -77,7 +77,8 @@ pub struct Terminal {
     /// Number of lines currently scrolled back into history (`0` = live bottom view).
     pub display_offset: usize,
     pub(crate) max_scrollback: usize,
-    pub(crate) scrollback: VecDeque<Vec<Cell>>,
+    pub(crate) scrollback: VecDeque<Box<[Cell]>>,
+    pub(crate) grid_top: usize,
 
     pub(crate) wrap_next: bool,
     pub(crate) pen: Pen,
@@ -127,6 +128,7 @@ impl Terminal {
             display_offset: 0,
             max_scrollback,
             scrollback: VecDeque::new(),
+            grid_top: 0,
             wrap_next: false,
             pen: init_pen,
             saved_cursor: (0, 0, init_pen),
@@ -136,6 +138,7 @@ impl Terminal {
         }
     }
 
+    #[inline]
     pub fn is_alt_screen(&self) -> bool {
         self.alt_screen.is_some()
     }
@@ -145,6 +148,7 @@ impl Terminal {
         self.scrollback.len()
     }
 
+    #[inline]
     pub(crate) fn effective_colors(&self) -> (Rgb, Rgb) {
         if self.pen.inverse {
             (self.pen.bg, self.pen.fg)
@@ -153,6 +157,32 @@ impl Terminal {
         }
     }
 
+    #[inline]
+    pub(crate) fn phys_row_offset(&self, logical_row: usize) -> usize {
+        ((self.grid_top + logical_row) % self.rows) * self.cols
+    }
+
+    #[inline]
+    pub(crate) fn row_cells(&self, logical_row: usize) -> &[Cell] {
+        let start = self.phys_row_offset(logical_row);
+        &self.cells[start..start + self.cols]
+    }
+
+    #[inline]
+    pub(crate) fn row_cells_mut(&mut self, logical_row: usize) -> &mut [Cell] {
+        let cols = self.cols;
+        let start = self.phys_row_offset(logical_row);
+        &mut self.cells[start..start + cols]
+    }
+
+    pub(crate) fn flatten_ring(&mut self) {
+        if self.grid_top != 0 {
+            self.cells.rotate_left(self.grid_top * self.cols);
+            self.grid_top = 0;
+        }
+    }
+
+    #[inline]
     pub(crate) fn blank_cell(&self) -> Cell {
         let (_, bg) = self.effective_colors();
         Cell::empty(self.default_fg, bg)
@@ -175,9 +205,7 @@ impl Terminal {
 
         if !self.is_alt_screen() && row_offset > 0 {
             for r in 0..row_offset.min(self.rows) {
-                let start = r * self.cols;
-                let row_copy = self.cells[start..start + self.cols].to_vec();
-                self.push_scrollback_row(&row_copy);
+                self.push_grid_row_to_scrollback(r);
             }
         }
 
@@ -186,12 +214,13 @@ impl Terminal {
         let copy_cols = self.cols.min(new_cols);
 
         for r in 0..copy_rows {
-            let src = (r + row_offset) * self.cols;
+            let src_row = self.row_cells(r + row_offset);
             let dst = r * new_cols;
-            new_cells[dst..dst + copy_cols].copy_from_slice(&self.cells[src..src + copy_cols]);
+            new_cells[dst..dst + copy_cols].copy_from_slice(&src_row[..copy_cols]);
         }
 
         self.cells = new_cells;
+        self.grid_top = 0;
         self.cols = new_cols;
         self.rows = new_rows;
         self.cursor_x = self.cursor_x.min(new_cols - 1);
@@ -213,46 +242,62 @@ impl Terminal {
         if top > bottom || bottom >= self.rows {
             return;
         }
-        let count = count.min(bottom - top + 1);
+        let region_rows = bottom - top + 1;
+        let count = count.min(region_rows);
         let blank = self.blank_cell();
 
-        if !self.is_alt_screen() && top == 0 && bottom + 1 == self.rows && self.max_scrollback > 0 {
-            for r in 0..count {
-                let start = r * self.cols;
-                let row_copy = self.cells[start..start + self.cols].to_vec();
-                self.push_scrollback_row(&row_copy);
+        // Fast O(1) circular ring rotation for full-screen scrolling (zero full-grid memmove).
+        if top == 0 && bottom + 1 == self.rows {
+            for _ in 0..count {
+                if !self.is_alt_screen() && self.max_scrollback > 0 {
+                    self.push_grid_row_to_scrollback(0);
+                }
+                self.row_cells_mut(0).fill(blank);
+                self.grid_top = (self.grid_top + 1) % self.rows;
             }
+            return;
         }
 
-        for r in top..=(bottom - count) {
-            let src = (r + count) * self.cols;
-            let dst = r * self.cols;
-            self.cells.copy_within(src..src + self.cols, dst);
+        self.flatten_ring();
+        if count < region_rows {
+            let src_start = (top + count) * self.cols;
+            let src_end = (bottom + 1) * self.cols;
+            self.cells.copy_within(src_start..src_end, top * self.cols);
         }
-        for r in (bottom + 1 - count)..=bottom {
-            let dst = r * self.cols;
-            self.cells[dst..dst + self.cols].fill(blank);
-        }
+        let clear_start = (bottom + 1 - count) * self.cols;
+        let clear_end = (bottom + 1) * self.cols;
+        self.cells[clear_start..clear_end].fill(blank);
     }
 
     pub(crate) fn scroll_down(&mut self, top: usize, bottom: usize, count: usize) {
         if top > bottom || bottom >= self.rows {
             return;
         }
-        let count = count.min(bottom - top + 1);
+        let region_rows = bottom - top + 1;
+        let count = count.min(region_rows);
         let blank = self.blank_cell();
 
-        for r in ((top + count)..=bottom).rev() {
-            let src = (r - count) * self.cols;
-            let dst = r * self.cols;
-            self.cells.copy_within(src..src + self.cols, dst);
+        if top == 0 && bottom + 1 == self.rows {
+            for _ in 0..count {
+                self.grid_top = (self.grid_top + self.rows - 1) % self.rows;
+                self.row_cells_mut(0).fill(blank);
+            }
+            return;
         }
-        for r in top..(top + count) {
-            let dst = r * self.cols;
-            self.cells[dst..dst + self.cols].fill(blank);
+
+        self.flatten_ring();
+        if count < region_rows {
+            let src_start = top * self.cols;
+            let src_end = (bottom + 1 - count) * self.cols;
+            self.cells
+                .copy_within(src_start..src_end, (top + count) * self.cols);
         }
+        let clear_start = top * self.cols;
+        let clear_end = (top + count) * self.cols;
+        self.cells[clear_start..clear_end].fill(blank);
     }
 
+    #[inline]
     pub(crate) fn linefeed(&mut self) {
         if self.cursor_y == self.scroll_bottom {
             self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
@@ -271,6 +316,7 @@ impl Terminal {
 
     pub(crate) fn enter_alt_screen(&mut self) {
         if self.alt_screen.is_none() {
+            self.flatten_ring();
             let saved = std::mem::replace(
                 &mut self.cells,
                 vec![Cell::empty(self.default_fg, self.default_bg); self.cols * self.rows],
@@ -289,6 +335,7 @@ impl Terminal {
     pub(crate) fn leave_alt_screen(&mut self) {
         if let Some((saved_cells, sx, sy, spen)) = self.alt_screen.take() {
             self.cells = saved_cells;
+            self.grid_top = 0;
             self.selection = None;
             self.display_offset = 0;
             self.cursor_x = sx.min(self.cols - 1);

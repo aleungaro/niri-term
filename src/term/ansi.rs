@@ -97,14 +97,12 @@ impl Perform for Terminal {
         }
 
         let (fg, bg) = self.effective_colors();
-        let idx = self.cursor_y * self.cols + self.cursor_x;
+        let bold = self.pen.bold;
+        let cx = self.cursor_x;
+        let cy = self.cursor_y;
+        let idx = self.phys_row_offset(cy) + cx;
         if let Some(cell) = self.cells.get_mut(idx) {
-            *cell = Cell {
-                ch,
-                fg,
-                bg,
-                bold: self.pen.bold,
-            };
+            *cell = Cell { ch, fg, bg, bold };
         }
 
         if self.cursor_x + 1 < self.cols {
@@ -258,11 +256,21 @@ impl Perform for Terminal {
                 self.wrap_next = false;
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
                 let blank = self.blank_cell();
-                let cur = self.cursor_y * self.cols + self.cursor_x;
                 match mode {
-                    0 => self.cells[cur..].fill(blank),
-                    1 => self.cells[..=cur].fill(blank),
-                    2 => self.cells.fill(blank),
+                    0 => {
+                        self.flatten_ring();
+                        let cur = self.cursor_y * self.cols + self.cursor_x;
+                        self.cells[cur..].fill(blank);
+                    }
+                    1 => {
+                        self.flatten_ring();
+                        let cur = self.cursor_y * self.cols + self.cursor_x;
+                        self.cells[..=cur].fill(blank);
+                    }
+                    2 => {
+                        self.grid_top = 0;
+                        self.cells.fill(blank);
+                    }
                     3 => self.clear_scrollback(),
                     _ => {}
                 }
@@ -271,41 +279,47 @@ impl Perform for Terminal {
                 self.wrap_next = false;
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
                 let blank = self.blank_cell();
-                let start = self.cursor_y * self.cols;
-                let end = start + self.cols;
-                let cur = start + self.cursor_x;
+                let cx = self.cursor_x;
+                let cy = self.cursor_y;
+                let row = self.row_cells_mut(cy);
                 match mode {
-                    0 => self.cells[cur..end].fill(blank),
-                    1 => self.cells[start..=cur].fill(blank),
-                    2 => self.cells[start..end].fill(blank),
+                    0 => row[cx..].fill(blank),
+                    1 => row[..=cx].fill(blank),
+                    2 => row.fill(blank),
                     _ => {}
                 }
             }
             'X' => {
                 let blank = self.blank_cell();
-                let start = self.cursor_y * self.cols + self.cursor_x;
-                let end = (start + n).min((self.cursor_y + 1) * self.cols);
-                self.cells[start..end].fill(blank);
+                let cx = self.cursor_x;
+                let cy = self.cursor_y;
+                let row = self.row_cells_mut(cy);
+                let end = (cx + n).min(row.len());
+                row[cx..end].fill(blank);
             }
             'P' => {
                 let blank = self.blank_cell();
-                let start = self.cursor_y * self.cols + self.cursor_x;
-                let end = (self.cursor_y + 1) * self.cols;
-                let count = n.min(end - start);
-                if start + count < end {
-                    self.cells.copy_within((start + count)..end, start);
+                let cx = self.cursor_x;
+                let cy = self.cursor_y;
+                let row = self.row_cells_mut(cy);
+                let len = row.len();
+                let count = n.min(len - cx);
+                if cx + count < len {
+                    row.copy_within((cx + count)..len, cx);
                 }
-                self.cells[(end - count)..end].fill(blank);
+                row[(len - count)..len].fill(blank);
             }
             '@' => {
                 let blank = self.blank_cell();
-                let start = self.cursor_y * self.cols + self.cursor_x;
-                let end = (self.cursor_y + 1) * self.cols;
-                let count = n.min(end - start);
-                if start + count < end {
-                    self.cells.copy_within(start..(end - count), start + count);
+                let cx = self.cursor_x;
+                let cy = self.cursor_y;
+                let row = self.row_cells_mut(cy);
+                let len = row.len();
+                let count = n.min(len - cx);
+                if cx + count < len {
+                    row.copy_within(cx..(len - count), cx + count);
                 }
-                self.cells[start..(start + count)].fill(blank);
+                row[cx..(cx + count)].fill(blank);
             }
             'L' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
                 self.scroll_down(self.cursor_y, self.scroll_bottom, n);

@@ -7,7 +7,7 @@ A clean, minimal, native Wayland terminal emulator written in Rust, tailored for
 - **Native Wayland Clipboard & Mouse Selection:** Click-and-drag or double-click word selection (works across both scrollback and live lines, or via `Shift + Drag` inside TUI apps), `Ctrl + Shift + C` copy, and `Ctrl + Shift + V` / middle-click paste over `wl_data_device` with bracketed-paste (`?2004h`) escape-injection sanitization.
 - **Zero-Dependency Config File (`~/.config/niri-term/config`):** Clean `key = value` configuration for `background`, `foreground`, `font`, `font_size`, `scrollback`, and `padding`, overridable via `-c` / `--config <PATH>` and CLI flags.
 - **Scrollback History & Mouse/Touchpad Scrolling:** Lazily allocated ring buffer (default `3,000` lines via `-s` / `--scrollback`, `0` bytes upfront) navigable via mouse wheel, smooth 1:1 touchpad scrolling, or `Shift + PageUp/PageDown/Up/Down/Home/End`, with a `[↑ N]` offset badge in the top bar and automatic TUI forwarding (`?1000h`/`?1006h` SGR wheel events for `nvim`/`htop`/`tmux` and cursor keys for `less`/`man`).
-- **Ultra-Low Memory Footprint (~5.7 MiB PSS / ~7.6 MiB RSS):** Zero-allocation TrueType table parsing (`ttf-parser`) paired with a lazy on-demand analytic area-coverage rasterizer (`src/render/raster.rs`) and lazy fallback font loading.
+- **Ultra-Low Memory & CPU Footprint (~3.0 MiB PSS / ~4.8 MiB RSS, 0 Idle Wakeups):** Read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), lazy analytic area-coverage rasterization (`src/render/raster.rs`), O(1) circular grid scrolling, trailing-space-trimmed scrollback rows, and an on-demand foreground timer that drops completely (`0` wakeups/sec) when idle.
 - **Dynamic Flat Top Bar (>50ms Debounced):** Minimal 28px header displaying `"niri-term"` at the shell prompt and automatically switching to active foreground commands lasting ≥60ms (e.g., `nvim`, `htop`, `cargo`).
 - **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded glyph/font/paste/surface buffers.
 
@@ -28,8 +28,9 @@ src/
 │   └── color.rs         # Theme constants & 16/256/TrueColor palette helpers
 ├── render/
 │   ├── mod.rs           # Frame composition (top bar + grid + selection + cursor)
-│   ├── canvas.rs        # Safe ARGB8888 pixel drawing & glyph alpha-blending
-│   ├── font.rs          # System/config font lookup, lazy fallback & glyph cache
+│   ├── canvas.rs        # SIMD-friendly ARGB8888 pixel drawing & fast alpha-blending
+│   ├── font.rs          # System/config font lookup, cached metrics & glyph cache
+│   ├── font_mmap.rs     # Read-only OS page-cache mmap wrapper for TTF files
 │   ├── raster.rs        # Analytic signed-area subpixel coverage TTF rasterizer
 │   └── topbar.rs        # Minimal 28px flat header bar renderer & >50ms debounce
 └── wayland/
@@ -74,27 +75,28 @@ cargo build --release
 - `Ctrl + Shift + =` / `Ctrl + Shift + -` / `Ctrl + Shift + 0`: Zoom / reset font size
 - `NIRI_TERM_FONT=/path/to/font.ttf`: Override primary monospace font
 
-## Memory & Process Footprint
+## Memory & CPU Footprint
 
-Measured on Linux `x86_64` (`--release` build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
+Measured on Linux `x86_64` (`--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
 
-### Binary & Process Profile
+### Binary, CPU & Process Profile
 
 | Metric | Value | Notes |
 | :--- | :--- | :--- |
-| **Release Binary Size** | `2.0 MiB` (`1.2 MiB` stripped) | `.text`: `1.15 MiB`, `.data`: `60 KiB`, `.bss`: `3.0 KiB` |
+| **Release Binary Size** | `1.2 MiB` | `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, stripped (`.text`: `1.05 MiB`) |
 | **Dynamic Shared Libraries** | **3** (`libc`, `libgcc_s`, `libxkbcommon`) | Pure-Rust Wayland wire backend; zero OpenGL/Vulkan/Mesa/GTK/FreeType |
 | **OS Threads** | **1** (`Threads: 1`) | Single-threaded `calloop` `epoll` loop (zero background worker threads) |
 | **Processes** | **1** + child `$SHELL` | Child runs in an isolated session (`setsid`) with FDs `>= 3` closed |
 | **Open File Descriptors** | **~9** | Stdio (`0..2`), Wayland socket, `epoll`, `timerfd`, PTY master + poll dup, `wl_shm` memfd |
-| **Idle CPU Usage** | **`0.0%`** | Event-driven wakeup on Wayland/PTY readiness + lightweight `100ms` `tcgetpgrp` check |
+| **Idle CPU & Wakeups** | **`0.0%` (`0` wakeups/sec)** | Foreground process timer drops via `TimeoutAction::Drop` once settled at prompt |
+| **Frame Render Time** | **`~1.25–1.6 ms`** | Full `820×540` to `1920×1080` frame (`> 600 FPS` ceiling on CPU) |
+| **ANSI + Scrollback Throughput** | **`~50 ms` / 10k colored lines** | O(1) circular row ring (`grid_top`) avoids full-screen `memmove` on linefeeds |
 
 ### Runtime Memory (`VmRSS` / `Pss` / `RssAnon`) Breakdown
 
 | Subsystem | Incremental RSS | Private Heap / Shm (`RssAnon`) |
 | :--- | :--- | :--- |
-| Base process + shared libs (`libc`, `libxkbcommon`) | `2.96 MiB` | `~208 KiB` (`~2.75 MiB` shared file-backed pages) |
-| `calloop` `EventLoop` + `Terminal` (`98×27` grid) + `Pty` | `+192 KiB` | `+64 KiB` |
-| Primary Nerd Font (`MesloLGSNerdFontMono`, ~11k glyphs) | `+2.81 MiB` | `+2.81 MiB` (raw TTF bytes via `ttf-parser`, zero upfront outlines; fallback font stays unloaded until needed) |
-| Wayland `wl_shm` pixel buffer (`820×540` `Argb8888`) + rendered glyph cache | `+1.69 MiB` | `+1.69 MiB` (scales with window size: `W × H × 4` bytes) |
-| **Total (with Nerd Font + Active Frame)** | **`~7.65 MiB` (`VmRSS`)** | **`~4.77 MiB` (`RssAnon`) / `~5.70 MiB` (`Pss`)** |
+| Base process + shared libs + `mmap` Nerd Font (`MesloLGS`) | `3.12 MiB` | `~212 KiB` (`~2.9 MiB` shared clean file/font pages across instances; `Pss`: `1.31 MiB`) |
+| Wayland `wl_shm` pixel buffer (`820×540` `Argb8888`) | `+1.69 MiB` | `+1.69 MiB` (scales with window size: `W × H × 4` bytes) |
+| **Active Window Total (Fresh Prompt)** | **`~4.81 MiB` (`VmRSS`)** | **`~1.90 MiB` (`RssAnon`) / `~3.00 MiB` (`Pss`)** |
+| Full `3,000`-line Scrollback (`120` cols, trailing spaces trimmed) | `+3.03 MiB` | `+3.03 MiB` (`0 KiB` until lines scroll off-screen; `-61%` vs untrimmed rows) |

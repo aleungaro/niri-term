@@ -4,21 +4,22 @@ use super::{Cell, Terminal};
 
 impl Terminal {
     /// Maps a 0-based visible `screen_row` (`0..rows`) to an absolute virtual buffer row index.
+    #[inline]
     pub fn screen_to_abs_row(&self, screen_row: usize) -> usize {
         let hist_len = self.scrollback.len();
         let offset = self.display_offset.min(hist_len);
         (hist_len - offset) + screen_row
     }
 
+    #[inline]
     pub fn abs_row_cells(&self, abs_row: usize) -> Option<&[Cell]> {
         let hist_len = self.scrollback.len();
         if abs_row < hist_len {
-            self.scrollback.get(abs_row).map(Vec::as_slice)
+            self.scrollback.get(abs_row).map(|b| b.as_ref())
         } else {
             let live_row = abs_row - hist_len;
             if live_row < self.rows {
-                let start = live_row * self.cols;
-                Some(&self.cells[start..start + self.cols])
+                Some(self.row_cells(live_row))
             } else {
                 None
             }
@@ -27,14 +28,14 @@ impl Terminal {
 
     /// Returns the cells to display on `screen_row` (`0..rows`), seamlessly combining
     /// scrollback history and live screen rows according to `display_offset`.
+    #[inline]
     pub fn visible_row(&self, screen_row: usize) -> &[Cell] {
         let abs_row = self.screen_to_abs_row(screen_row);
-        self.abs_row_cells(abs_row).unwrap_or_else(|| {
-            let last = self.rows.saturating_sub(1) * self.cols;
-            &self.cells[last..last + self.cols]
-        })
+        self.abs_row_cells(abs_row)
+            .unwrap_or_else(|| self.row_cells(self.rows.saturating_sub(1)))
     }
 
+    #[inline]
     pub fn is_screen_cell_selected(&self, screen_row: usize, col: usize) -> bool {
         let Some(sel) = self.selection else {
             return false;
@@ -49,6 +50,9 @@ impl Terminal {
         let Some(cells) = self.abs_row_cells(abs_row) else {
             return;
         };
+        if cells.is_empty() {
+            return;
+        }
         let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
         let (left, right) = word_bounds_at(&chars, col);
         self.selection = Some(Selection {
@@ -152,16 +156,23 @@ impl Terminal {
         self.selection = None;
     }
 
-    pub(crate) fn push_scrollback_row(&mut self, row_slice: &[Cell]) {
+    /// Pushes a live grid row (`0..rows`) into the compact scrollback ring buffer, trimming
+    /// trailing blank cells so sparse terminal output uses minimal heap memory.
+    pub(crate) fn push_grid_row_to_scrollback(&mut self, grid_row: usize) {
         if self.max_scrollback == 0 {
             return;
         }
+        let default_bg = self.default_bg;
+        let row_slice = self.row_cells(grid_row);
+        let trimmed_len = row_slice
+            .iter()
+            .rposition(|c| c.ch != ' ' || c.bg != default_bg)
+            .map_or(0, |idx| idx + 1);
+
+        let compact: Box<[Cell]> = Box::from(&row_slice[..trimmed_len]);
+
         if self.scrollback.len() == self.max_scrollback {
-            if let Some(mut recycled) = self.scrollback.pop_front() {
-                recycled.clear();
-                recycled.extend_from_slice(row_slice);
-                self.scrollback.push_back(recycled);
-            }
+            let _ = self.scrollback.pop_front();
             if let Some(ref mut sel) = self.selection {
                 if sel.anchor.abs_row == 0 || sel.end.abs_row == 0 {
                     self.selection = None;
@@ -170,9 +181,9 @@ impl Terminal {
                     sel.end.abs_row -= 1;
                 }
             }
-        } else {
-            self.scrollback.push_back(row_slice.to_vec());
         }
+        self.scrollback.push_back(compact);
+
         if self.display_offset > 0 {
             self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
         }

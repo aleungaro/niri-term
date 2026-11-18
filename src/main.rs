@@ -9,7 +9,6 @@ mod term;
 mod wayland;
 
 use std::process;
-use std::time::Duration;
 
 use smithay_client_toolkit::{
     activation::{ActivationState, RequestData},
@@ -20,7 +19,6 @@ use smithay_client_toolkit::{
         calloop::{
             EventLoop, Interest, Mode, PostAction,
             generic::Generic,
-            timer::{TimeoutAction, Timer},
         },
         calloop_wayland_source::WaylandSource,
         client::{Connection, globals::registry_queue_init},
@@ -44,9 +42,6 @@ use wayland::{
     pointer_state::PointerState,
 };
 
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
 fn main() {
     let cfg = cli::parse_cli_or_exit();
     if let Err(err) = run(cfg) {
@@ -56,8 +51,9 @@ fn main() {
 }
 
 fn run(cfg: AppConfig) -> Result<(), String> {
-    let conn = Connection::connect_to_env()
-        .map_err(|e| format!("failed to connect to Wayland compositor (is WAYLAND_DISPLAY set?): {e}"))?;
+    let conn = Connection::connect_to_env().map_err(|e| {
+        format!("failed to connect to Wayland compositor (is WAYLAND_DISPLAY set?): {e}")
+    })?;
 
     let (globals, event_queue) = registry_queue_init(&conn)
         .map_err(|e| format!("failed to initialize Wayland registry: {e}"))?;
@@ -97,17 +93,6 @@ fn run(cfg: AppConfig) -> Result<(), String> {
             },
         )
         .map_err(|e| format!("failed to register PTY fd in event loop: {e}"))?;
-
-    loop_handle
-        .insert_source(Timer::from_duration(IDLE_POLL_INTERVAL), |_instant, _, app| {
-            app.refresh_foreground_command();
-            if app.has_pending_foreground_command() {
-                TimeoutAction::ToDuration(DEBOUNCE_POLL_INTERVAL)
-            } else {
-                TimeoutAction::ToDuration(IDLE_POLL_INTERVAL)
-            }
-        })
-        .map_err(|e| format!("failed to register foreground process timer: {e}"))?;
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
@@ -169,6 +154,8 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         parser: vte::Parser::new(),
         pty,
         topbar: TopbarTracker::default(),
+        fg_timer_armed: false,
+        idle_poll_ticks_left: 0,
     };
 
     while !app.exit {

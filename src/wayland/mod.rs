@@ -3,13 +3,16 @@ mod handlers;
 pub mod pointer_state;
 
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     activation::ActivationState,
     output::OutputState,
     reexports::{
-        calloop::LoopHandle,
+        calloop::{
+            LoopHandle,
+            timer::{TimeoutAction, Timer},
+        },
         client::{
             Connection, QueueHandle,
             protocol::{wl_keyboard, wl_shm},
@@ -54,6 +57,10 @@ pub const INITIAL_HEIGHT: u32 = 540;
 pub const MAX_LOGICAL_DIM: u32 = 8192;
 pub const MAX_SCALE_FACTOR: i32 = 8;
 
+const ACTIVE_CMD_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const IDLE_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Central application state connecting Wayland windowing, clipboard, PTY, and terminal grid.
 pub struct App {
     pub(crate) conn: Connection,
@@ -89,6 +96,8 @@ pub struct App {
     pub(crate) parser: vte::Parser,
     pub(crate) pty: Pty,
     pub(crate) topbar: TopbarTracker,
+    pub(crate) fg_timer_armed: bool,
+    pub(crate) idle_poll_ticks_left: u8,
 }
 
 impl App {
@@ -128,6 +137,7 @@ impl App {
 
         let _ = self.term.osc_title.take();
         self.refresh_foreground_command();
+        self.wake_foreground_monitor();
     }
 
     pub fn refresh_foreground_command(&mut self) {
@@ -142,8 +152,46 @@ impl App {
         }
     }
 
-    pub fn has_pending_foreground_command(&self) -> bool {
-        self.topbar.has_pending()
+    /// Arms an on-demand foreground process timer that automatically drops itself once
+    /// the shell settles at an idle prompt (achieving 0 background wakeups/sec at idle).
+    pub fn wake_foreground_monitor(&mut self) {
+        self.idle_poll_ticks_left = 3;
+        if self.fg_timer_armed {
+            return;
+        }
+        let initial_delay = if self.topbar.has_pending() {
+            DEBOUNCE_POLL_INTERVAL
+        } else {
+            Duration::from_millis(60)
+        };
+        if self
+            .loop_handle
+            .insert_source(Timer::from_duration(initial_delay), |_instant, _, app| {
+                app.on_foreground_timer_tick()
+            })
+            .is_ok()
+        {
+            self.fg_timer_armed = true;
+        }
+    }
+
+    fn on_foreground_timer_tick(&mut self) -> TimeoutAction {
+        self.refresh_foreground_command();
+
+        if self.topbar.has_pending() {
+            return TimeoutAction::ToDuration(DEBOUNCE_POLL_INTERVAL);
+        }
+        if self.topbar.active_command().is_some() {
+            self.idle_poll_ticks_left = 2;
+            return TimeoutAction::ToDuration(ACTIVE_CMD_POLL_INTERVAL);
+        }
+        if self.idle_poll_ticks_left > 0 {
+            self.idle_poll_ticks_left -= 1;
+            return TimeoutAction::ToDuration(IDLE_SETTLE_POLL_INTERVAL);
+        }
+
+        self.fg_timer_armed = false;
+        TimeoutAction::Drop
     }
 
     pub(crate) fn update_grid_geometry(&mut self) {
@@ -187,6 +235,7 @@ impl App {
                 }
                 self.pty.write_all(&bytes);
                 self.refresh_foreground_command();
+                self.wake_foreground_monitor();
             }
             KeyAction::Copy => {
                 if let Some(text) = self.term.selected_text() {
@@ -244,6 +293,7 @@ impl App {
             self.dirty = true;
         }
         self.pty.write_all(&payload);
+        self.wake_foreground_monitor();
     }
 
     pub(crate) fn pointer_grid_cell(&self) -> (usize, usize) {

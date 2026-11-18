@@ -1,6 +1,6 @@
 use crate::term::color::Rgb;
 
-/// Safe 2D drawing wrapper over a Wayland `Argb8888` (`[B, G, R, A]`) shared-memory slice.
+/// Safe, SIMD-friendly 2D drawing wrapper over a Wayland `Argb8888` (`[B, G, R, A]`) slice.
 pub struct Canvas<'a> {
     pub bytes: &'a mut [u8],
     pub width: usize,
@@ -16,15 +16,16 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Fills the entire surface with a solid color.
+    /// Fills the entire surface with a solid color using slice-wide 32-bit stores (`rep stosd` / AVX2).
+    #[inline]
     pub fn clear(&mut self, color: Rgb) {
         let px = color.to_argb8888().to_le_bytes();
-        for chunk in self.bytes.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&px);
-        }
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        pixels.fill(px);
     }
 
-    /// Draws a solid axis-aligned rectangle clipped to canvas bounds.
+    /// Draws a solid axis-aligned rectangle using contiguous row slice fills.
+    #[inline]
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
         let x_end = (x + w).min(self.width);
         let y_end = (y + h).min(self.height);
@@ -33,12 +34,10 @@ impl<'a> Canvas<'a> {
         }
 
         let px = color.to_argb8888().to_le_bytes();
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
         for py in y..y_end {
-            let row_offset = py * self.width * 4;
-            for cx in x..x_end {
-                let idx = row_offset + cx * 4;
-                self.bytes[idx..idx + 4].copy_from_slice(&px);
-            }
+            let row_start = py * self.width;
+            pixels[row_start + x..row_start + x_end].fill(px);
         }
     }
 
@@ -53,7 +52,7 @@ impl<'a> Canvas<'a> {
         self.fill_rect(x + w - 1, y, 1, h, color);
     }
 
-    /// Alpha-blends an 8-bit coverage bitmap (glyph mask) onto the canvas.
+    /// Alpha-blends an 8-bit coverage bitmap (glyph mask) onto the canvas without integer division.
     pub fn blend_bitmap(
         &mut self,
         x0: isize,
@@ -63,12 +62,17 @@ impl<'a> Canvas<'a> {
         bitmap: &[u8],
         fg: Rgb,
     ) {
+        let width = self.width;
+        let height = self.height;
+        let solid_px = [fg.2, fg.1, fg.0, 0xFF];
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+
         for row in 0..bmp_h {
             let py = y0 + row as isize;
-            if py < 0 || py >= self.height as isize {
+            if py < 0 || py >= height as isize {
                 continue;
             }
-            let py = py as usize;
+            let dst_row = (py as usize) * width;
             let bmp_row = row * bmp_w;
 
             for col in 0..bmp_w {
@@ -77,28 +81,29 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 let px = x0 + col as isize;
-                if px < 0 || px >= self.width as isize {
+                if px < 0 || px >= width as isize {
                     continue;
                 }
 
-                let idx = (py * self.width + px as usize) * 4;
+                let dst = &mut pixels[dst_row + px as usize];
                 if alpha == 255 {
-                    self.bytes[idx] = fg.2;
-                    self.bytes[idx + 1] = fg.1;
-                    self.bytes[idx + 2] = fg.0;
-                    self.bytes[idx + 3] = 0xFF;
+                    *dst = solid_px;
                 } else {
                     let a = alpha as u32;
                     let inv = 255 - a;
-                    self.bytes[idx] =
-                        ((fg.2 as u32 * a + self.bytes[idx] as u32 * inv) / 255) as u8;
-                    self.bytes[idx + 1] =
-                        ((fg.1 as u32 * a + self.bytes[idx + 1] as u32 * inv) / 255) as u8;
-                    self.bytes[idx + 2] =
-                        ((fg.0 as u32 * a + self.bytes[idx + 2] as u32 * inv) / 255) as u8;
-                    self.bytes[idx + 3] = 0xFF;
+                    dst[0] = fast_div255(fg.2 as u32 * a + dst[0] as u32 * inv);
+                    dst[1] = fast_div255(fg.1 as u32 * a + dst[1] as u32 * inv);
+                    dst[2] = fast_div255(fg.0 as u32 * a + dst[2] as u32 * inv);
+                    dst[3] = 0xFF;
                 }
             }
         }
     }
+}
+
+/// Exact division by 255 for `v` in `0..=65025` (`(v + 1 + (v >> 8)) >> 8`), avoiding hardware `div`.
+#[inline(always)]
+const fn fast_div255(v: u32) -> u8 {
+    let t = v + 128;
+    ((t + (t >> 8)) >> 8) as u8
 }

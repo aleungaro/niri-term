@@ -1,5 +1,7 @@
 pub mod canvas;
 pub mod font;
+#[allow(unsafe_code)]
+mod font_mmap;
 pub mod raster;
 pub mod topbar;
 
@@ -28,6 +30,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     let padding = params.padding_logical * scale;
     let term = params.term;
     let default_bg = term.default_bg;
+    let has_selection = term.selection.is_some_and(|s| !s.is_empty());
 
     // 1. Clear full window surface to the configured terminal background color.
     canvas.clear(default_bg);
@@ -47,7 +50,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     let cell_w = font.cell_width;
     let cell_h = font.cell_height;
 
-    // 3. Pass 1: Cell background rectangles (including active mouse selection highlight).
+    // 3. Pass 1: Non-default cell backgrounds + active mouse selection highlight.
     for row in 0..term.rows {
         let py = grid_origin_y + row * cell_h;
         if py >= canvas.height {
@@ -55,18 +58,31 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
         }
         let row_cells = term.visible_row(row);
         let col_limit = term.cols.min(row_cells.len());
-        for col in 0..col_limit {
+
+        for (col, cell) in row_cells[..col_limit].iter().enumerate() {
             let px = grid_origin_x + col * cell_w;
             if px >= canvas.width {
                 break;
             }
-            let bg = if term.is_screen_cell_selected(row, col) {
+            let bg = if has_selection && term.is_screen_cell_selected(row, col) {
                 SELECTION_BG
             } else {
-                row_cells[col].bg
+                cell.bg
             };
             if bg != default_bg {
                 canvas.fill_rect(px, py, cell_w, cell_h, bg);
+            }
+        }
+
+        if has_selection && col_limit < term.cols {
+            for col in col_limit..term.cols {
+                let px = grid_origin_x + col * cell_w;
+                if px >= canvas.width {
+                    break;
+                }
+                if term.is_screen_cell_selected(row, col) {
+                    canvas.fill_rect(px, py, cell_w, cell_h, SELECTION_BG);
+                }
             }
         }
     }
@@ -99,12 +115,11 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
         }
         let row_cells = term.visible_row(row);
         let col_limit = term.cols.min(row_cells.len());
-        for col in 0..col_limit {
+        for (col, cell) in row_cells[..col_limit].iter().enumerate() {
             let cell_x = grid_origin_x + col * cell_w;
             if cell_x >= canvas.width {
                 break;
             }
-            let cell = row_cells[col];
             if cell.ch == ' ' || cell.ch == '\0' {
                 continue;
             }
@@ -115,7 +130,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
                 && col == term.cursor_x
             {
                 cursor_text_fg
-            } else if term.is_screen_cell_selected(row, col) {
+            } else if has_selection && term.is_screen_cell_selected(row, col) {
                 SELECTION_FG
             } else {
                 cell.fg
