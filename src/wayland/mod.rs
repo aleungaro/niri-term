@@ -1,14 +1,22 @@
 mod handlers;
 
-use std::io;
-use std::time::Instant;
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     activation::ActivationState,
+    data_device_manager::{
+        DataDeviceManagerState, WritePipe,
+        data_device::DataDevice,
+        data_source::CopyPasteSource,
+    },
     output::OutputState,
     reexports::{
-        calloop::LoopHandle,
-        client::protocol::{wl_keyboard, wl_pointer, wl_shm},
+        calloop::{LoopHandle, PostAction},
+        client::{
+            Connection, QueueHandle,
+            protocol::{wl_keyboard, wl_pointer, wl_shm},
+        },
     },
     registry::RegistryState,
     seat::{
@@ -26,6 +34,9 @@ use smithay_client_toolkit::{
     },
 };
 
+use crate::clipboard::{
+    GridPoint, MAX_PASTE_BYTES, Selection, format_paste_payload,
+};
 use crate::input::{
     KeyAction, encode_alt_scroll_key, encode_mouse_wheel, translate_key,
 };
@@ -44,17 +55,31 @@ pub const INITIAL_WIDTH: u32 = 820;
 pub const INITIAL_HEIGHT: u32 = 540;
 pub const MAX_LOGICAL_DIM: u32 = 8192;
 pub const MAX_SCALE_FACTOR: i32 = 8;
-pub const PADDING_LOGICAL: usize = 8;
-pub const DEFAULT_FONT_PX: f32 = 15.0;
 const WHEEL_LINES_PER_NOTCH: isize = 3;
+const DOUBLE_CLICK_MS: u64 = 350;
 
-/// Central application state connecting Wayland windowing, the PTY process, and the terminal grid.
+pub const CLIPBOARD_MIMES: [&str; 4] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+];
+
+/// Central application state connecting Wayland windowing, clipboard, PTY, and terminal grid.
 pub struct App {
+    pub(crate) conn: Connection,
+    pub(crate) qh: QueueHandle<App>,
     pub(crate) registry_state: RegistryState,
     pub(crate) seat_state: SeatState,
     pub(crate) output_state: OutputState,
     pub(crate) shm: Shm,
     pub(crate) xdg_activation: Option<ActivationState>,
+    pub(crate) data_device_manager: Option<DataDeviceManagerState>,
+    pub(crate) data_device: Option<DataDevice>,
+    pub(crate) clipboard_source: Option<CopyPasteSource>,
+    pub(crate) clipboard_text: Option<String>,
+    pub(crate) last_serial: u32,
+
     pub(crate) window: Window,
     pub(crate) pool: SlotPool,
     pub(crate) buffer: Option<Buffer>,
@@ -62,12 +87,16 @@ pub struct App {
     pub(crate) logical_width: u32,
     pub(crate) logical_height: u32,
     pub(crate) scale_factor: i32,
+    pub(crate) padding_logical: usize,
+    pub(crate) default_font_px: f32,
     pub(crate) configured: bool,
     pub(crate) dirty: bool,
     pub(crate) exit: bool,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(crate) pointer: Option<wl_pointer::WlPointer>,
     pub(crate) pointer_pos: (f64, f64),
+    pub(crate) selecting: bool,
+    pub(crate) last_click: Option<(Instant, usize, usize)>,
     pub(crate) scroll_px_accum: f64,
     pub(crate) scroll_v120_accum: i32,
     pub(crate) focused: bool,
@@ -82,11 +111,11 @@ pub struct App {
 }
 
 impl App {
-    /// Computes initial `(cols, rows)` taking both top bar height and padding into account.
-    pub fn initial_grid_size(font: &FontRenderer) -> (usize, usize) {
-        let usable_w = (INITIAL_WIDTH as usize).saturating_sub(PADDING_LOGICAL * 2);
+    /// Computes initial `(cols, rows)` taking both top bar height and configured padding into account.
+    pub fn initial_grid_size(font: &FontRenderer, padding_logical: usize) -> (usize, usize) {
+        let usable_w = (INITIAL_WIDTH as usize).saturating_sub(padding_logical * 2);
         let usable_h = (INITIAL_HEIGHT as usize)
-            .saturating_sub(TOPBAR_HEIGHT_LOGICAL + PADDING_LOGICAL * 2);
+            .saturating_sub(TOPBAR_HEIGHT_LOGICAL + padding_logical * 2);
         let cols = (usable_w / font.cell_width).max(2);
         let rows = (usable_h / font.cell_height).max(1);
         (cols, rows)
@@ -135,7 +164,6 @@ impl App {
         }
     }
 
-    /// Returns `true` when a candidate foreground command is inside the debounce window.
     pub fn has_pending_foreground_command(&self) -> bool {
         self.topbar.has_pending()
     }
@@ -145,7 +173,7 @@ impl App {
         let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR) as usize;
         let phys_w = self.logical_width.min(MAX_LOGICAL_DIM) as usize * scale;
         let phys_h = self.logical_height.min(MAX_LOGICAL_DIM) as usize * scale;
-        let pad = PADDING_LOGICAL * scale;
+        let pad = self.padding_logical * scale;
         let topbar_h = TOPBAR_HEIGHT_LOGICAL * scale;
 
         let usable_w = phys_w.saturating_sub(pad * 2);
@@ -174,13 +202,17 @@ impl App {
             self.term.is_alt_screen(),
         ) {
             KeyAction::SendBytes(bytes) => {
-                // Snap back to live bottom automatically when typing into the shell.
                 if self.term.scroll_to_bottom() {
+                    self.dirty = true;
+                }
+                if self.term.selection.take().is_some() {
                     self.dirty = true;
                 }
                 self.pty.write_all(&bytes);
                 self.refresh_foreground_command();
             }
+            KeyAction::Copy => self.copy_selection_to_clipboard(),
+            KeyAction::Paste => self.paste_from_clipboard(),
             KeyAction::ScrollLines(lines) => {
                 if self.term.scroll_display(lines) {
                     self.dirty = true;
@@ -208,10 +240,179 @@ impl App {
                 self.update_grid_geometry();
             }
             KeyAction::ResetFont => {
-                self.font.set_base_px(DEFAULT_FONT_PX);
+                self.font.set_base_px(self.default_font_px);
                 self.update_grid_geometry();
             }
             KeyAction::None => {}
+        }
+    }
+
+    /// Copies the active terminal text selection to the native Wayland clipboard (`wl_data_device`).
+    pub(crate) fn copy_selection_to_clipboard(&mut self) {
+        let Some(text) = self.term.selected_text() else {
+            return;
+        };
+        self.clipboard_text = Some(text);
+
+        let (Some(mgr), Some(device)) = (&self.data_device_manager, &self.data_device) else {
+            return;
+        };
+
+        let source = mgr.create_copy_paste_source(&self.qh, CLIPBOARD_MIMES);
+        source.set_selection(device, self.last_serial);
+        self.clipboard_source = Some(source);
+        let _ = self.conn.flush();
+    }
+
+    /// Streams our owned clipboard text asynchronously into a requesting Wayland client's pipe.
+    pub(crate) fn serve_clipboard_pipe(&mut self, write_pipe: WritePipe) {
+        let Some(ref text) = self.clipboard_text else {
+            return;
+        };
+        let bytes = text.as_bytes().to_vec();
+        let mut offset = 0usize;
+
+        let _ = self.loop_handle.insert_source(write_pipe, move |(), file, _state| {
+            while offset < bytes.len() {
+                match (&**file).write(&bytes[offset..]) {
+                    Ok(0) => return PostAction::Remove,
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return PostAction::Continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return PostAction::Remove,
+                }
+            }
+            PostAction::Remove
+        });
+    }
+
+    /// Pastes sanitized text from the Wayland clipboard (`Ctrl+Shift+V` or middle-click).
+    pub(crate) fn paste_from_clipboard(&mut self) {
+        // Fast path: we currently own the Wayland clipboard ourselves.
+        if self.clipboard_source.is_some() {
+            if let Some(text) = self.clipboard_text.clone() {
+                self.send_pasted_text(&text);
+                return;
+            }
+        }
+
+        let Some(ref device) = self.data_device else {
+            return;
+        };
+        let Some(offer) = device.data().selection_offer() else {
+            return;
+        };
+
+        let chosen_mime = offer.with_mime_types(|offered| {
+            for preferred in CLIPBOARD_MIMES {
+                if offered.iter().any(|m| m == preferred) {
+                    return Some(preferred.to_string());
+                }
+            }
+            None
+        });
+        let Some(mime) = chosen_mime else {
+            return;
+        };
+
+        let Ok(read_pipe) = offer.receive(mime) else {
+            return;
+        };
+        let _ = self.conn.flush();
+
+        let mut collected = Vec::new();
+        let _ = self.loop_handle.insert_source(read_pipe, move |(), file, state| {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match (&**file).read(&mut chunk) {
+                    Ok(0) => {
+                        let text = String::from_utf8_lossy(&collected);
+                        state.send_pasted_text(&text);
+                        return PostAction::Remove;
+                    }
+                    Ok(n) => {
+                        let remaining = MAX_PASTE_BYTES.saturating_sub(collected.len());
+                        let take = n.min(remaining);
+                        collected.extend_from_slice(&chunk[..take]);
+                        if collected.len() >= MAX_PASTE_BYTES {
+                            let text = String::from_utf8_lossy(&collected);
+                            state.send_pasted_text(&text);
+                            return PostAction::Remove;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return PostAction::Continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return PostAction::Remove,
+                }
+            }
+        });
+    }
+
+    fn send_pasted_text(&mut self, text: &str) {
+        let payload = format_paste_payload(text, self.term.bracketed_paste);
+        if payload.is_empty() {
+            return;
+        }
+        if self.term.scroll_to_bottom() {
+            self.dirty = true;
+        }
+        self.pty.write_all(&payload);
+    }
+
+    pub(crate) fn on_left_press(&mut self) {
+        if self.term.mouse_reporting && !self.modifiers.shift {
+            return;
+        }
+        let (col, screen_row) = self.pointer_grid_cell();
+        let now = Instant::now();
+
+        if let Some((prev_time, prev_col, prev_row)) = self.last_click {
+            if prev_col == col
+                && prev_row == screen_row
+                && now.saturating_duration_since(prev_time) <= Duration::from_millis(DOUBLE_CLICK_MS)
+            {
+                self.term.select_word_at(screen_row, col);
+                self.selecting = false;
+                self.last_click = None;
+                self.dirty = true;
+                return;
+            }
+        }
+
+        self.last_click = Some((now, col, screen_row));
+        let abs_row = self.term.screen_to_abs_row(screen_row);
+        self.term.selection = Some(Selection::new(GridPoint { abs_row, col }));
+        self.selecting = true;
+        self.dirty = true;
+    }
+
+    pub(crate) fn on_pointer_motion(&mut self) {
+        if !self.selecting {
+            return;
+        }
+        let (col, screen_row) = self.pointer_grid_cell();
+        let abs_row = self.term.screen_to_abs_row(screen_row);
+        if let Some(ref mut sel) = self.term.selection {
+            let next_end = GridPoint { abs_row, col };
+            if sel.end != next_end {
+                sel.end = next_end;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn on_left_release(&mut self) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        if self.term.selection.is_some_and(|s| s.is_empty()) {
+            self.term.selection = None;
+            self.dirty = true;
         }
     }
 
@@ -243,7 +444,6 @@ impl App {
             self.scroll_v120_accum = 0;
         }
 
-        // 1. TUI mouse-reporting mode (`nvim`, `htop`, `btop`, `tmux`): send SGR/X10 wheel button.
         if self.term.mouse_reporting {
             let events = if wheel_notches != 0 { wheel_notches } else { smooth_lines };
             if events != 0 {
@@ -266,7 +466,6 @@ impl App {
             return;
         }
 
-        // 2. Alternate-screen pagers without mouse mode (`less`, `man`, `git log`): send Up/Down keys.
         if self.term.is_alt_screen() {
             let seq = encode_alt_scroll_key(lines > 0, self.term.app_cursor_keys);
             for _ in 0..lines.unsigned_abs().min(32) {
@@ -275,7 +474,6 @@ impl App {
             return;
         }
 
-        // 3. Normal primary screen: scroll through `Terminal` scrollback history.
         if self.term.scroll_display(lines) {
             self.dirty = true;
         }
@@ -286,8 +484,8 @@ impl App {
         let px = (self.pointer_pos.0 * scale).max(0.0) as usize;
         let py = (self.pointer_pos.1 * scale).max(0.0) as usize;
 
-        let origin_x = PADDING_LOGICAL * (scale as usize);
-        let origin_y = (TOPBAR_HEIGHT_LOGICAL + PADDING_LOGICAL) * (scale as usize);
+        let origin_x = self.padding_logical * (scale as usize);
+        let origin_y = (TOPBAR_HEIGHT_LOGICAL + self.padding_logical) * (scale as usize);
 
         let col = (px.saturating_sub(origin_x) / self.font.cell_width.max(1))
             .min(self.term.cols.saturating_sub(1));
@@ -355,7 +553,7 @@ impl App {
                 has_active_command: active_cmd.is_some(),
                 focused: self.focused,
                 scale: scale as usize,
-                padding_logical: PADDING_LOGICAL,
+                padding_logical: self.padding_logical,
             },
         );
 

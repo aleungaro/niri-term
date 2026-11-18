@@ -19,6 +19,10 @@ pub const TOPBAR_TEXT_IDLE: Rgb = Rgb(0xa6, 0xad, 0xc8);
 pub const TOPBAR_TEXT_ACTIVE: Rgb = Rgb(0x89, 0xb4, 0xfa);
 /// Top bar scrollback offset badge color (e.g. `"[↑ 42]"`).
 pub const TOPBAR_SCROLL_BADGE: Rgb = Rgb(0xf9, 0xe2, 0xaf);
+/// Highlight background for mouse-selected text cells.
+pub const SELECTION_BG: Rgb = Rgb(0x45, 0x47, 0x5a);
+/// Highlight foreground for mouse-selected text cells.
+pub const SELECTION_FG: Rgb = Rgb(0xf5, 0xe0, 0xdc);
 
 /// 24-bit RGB color with Wayland `Argb8888` conversion and CLI color parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

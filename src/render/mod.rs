@@ -4,7 +4,9 @@ pub mod raster;
 pub mod topbar;
 
 use crate::term::Terminal;
-use crate::term::color::{CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG};
+use crate::term::color::{
+    CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, SELECTION_BG, SELECTION_FG,
+};
 
 use canvas::Canvas;
 use font::FontRenderer;
@@ -20,7 +22,7 @@ pub struct FrameParams<'a> {
     pub padding_logical: usize,
 }
 
-/// Composes the top bar, visible history/live cell backgrounds, cursor, and glyphs onto `canvas`.
+/// Composes the top bar, visible history/live cell backgrounds, selection, cursor, and glyphs.
 pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: FrameParams<'_>) {
     let scale = params.scale.max(1);
     let padding = params.padding_logical * scale;
@@ -45,7 +47,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     let cell_w = font.cell_width;
     let cell_h = font.cell_height;
 
-    // 3. Pass 1: Cell background rectangles across visible viewport rows.
+    // 3. Pass 1: Cell background rectangles (including active mouse selection highlight).
     for row in 0..term.rows {
         let py = grid_origin_y + row * cell_h;
         if py >= canvas.height {
@@ -58,9 +60,13 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
             if px >= canvas.width {
                 break;
             }
-            let cell = row_cells[col];
-            if cell.bg != default_bg {
-                canvas.fill_rect(px, py, cell_w, cell_h, cell.bg);
+            let bg = if term.is_screen_cell_selected(row, col) {
+                SELECTION_BG
+            } else {
+                row_cells[col].bg
+            };
+            if bg != default_bg {
+                canvas.fill_rect(px, py, cell_w, cell_h, bg);
             }
         }
     }
@@ -109,6 +115,8 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
                 && col == term.cursor_x
             {
                 cursor_text_fg
+            } else if term.is_screen_cell_selected(row, col) {
+                SELECTION_FG
             } else {
                 cell.fg
             };

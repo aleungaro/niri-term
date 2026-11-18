@@ -1,18 +1,29 @@
 use smithay_client_toolkit::{
     activation::{ActivationHandler, RequestData},
     compositor::CompositorHandler,
+    data_device_manager::{
+        WritePipe,
+        data_device::DataDeviceHandler,
+        data_offer::{DataOfferHandler, DragOffer},
+        data_source::DataSourceHandler,
+    },
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     reexports::client::{
         Connection, QueueHandle,
-        protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+        protocol::{
+            wl_data_device::WlDataDevice,
+            wl_data_device_manager::DndAction,
+            wl_data_source::WlDataSource,
+            wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
+        },
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{BTN_LEFT, BTN_MIDDLE, PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
         WaylandSurface,
@@ -21,7 +32,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
 };
 
-use super::{App, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
+use super::{App, CLIPBOARD_MIMES, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
@@ -125,6 +136,12 @@ impl SeatHandler for App {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if self.data_device.is_none() {
+            if let Some(ref mgr) = self.data_device_manager {
+                self.data_device = Some(mgr.get_data_device(qh, &seat));
+            }
+        }
+
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             let kbd = self
                 .seat_state
@@ -177,11 +194,12 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
-        _: u32,
+        serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
         if self.window.wl_surface() == surface {
+            self.last_serial = serial;
             self.focused = true;
             self.dirty = true;
         }
@@ -197,6 +215,7 @@ impl KeyboardHandler for App {
     ) {
         if self.window.wl_surface() == surface {
             self.focused = false;
+            self.selecting = false;
             self.dirty = true;
         }
     }
@@ -206,9 +225,10 @@ impl KeyboardHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.last_serial = serial;
         self.handle_key_input(event);
     }
 
@@ -217,9 +237,10 @@ impl KeyboardHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.last_serial = serial;
         self.handle_key_input(event);
     }
 
@@ -228,9 +249,10 @@ impl KeyboardHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         _: KeyEvent,
     ) {
+        self.last_serial = serial;
     }
 
     fn update_modifiers(
@@ -261,13 +283,116 @@ impl PointerHandler for App {
             }
             self.pointer_pos = event.position;
 
-            if let PointerEventKind::Axis { vertical, .. } = event.kind {
-                if !vertical.is_none() {
-                    self.handle_vertical_scroll(vertical);
+            match event.kind {
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.last_serial = serial;
+                    if button == BTN_LEFT {
+                        self.on_left_press();
+                    } else if button == BTN_MIDDLE {
+                        self.paste_from_clipboard();
+                    }
                 }
+                PointerEventKind::Motion { .. } => {
+                    self.on_pointer_motion();
+                }
+                PointerEventKind::Release { button, serial, .. } => {
+                    self.last_serial = serial;
+                    if button == BTN_LEFT {
+                        self.on_left_release();
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    if !vertical.is_none() {
+                        self.handle_vertical_scroll(vertical);
+                    }
+                }
+                _ => {}
             }
         }
     }
+}
+
+impl DataDeviceHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
+
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        // Selection offers are read lazily only when the user triggers Paste.
+    }
+
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+}
+
+impl DataOfferHandler for App {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+}
+
+impl DataSourceHandler for App {
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlDataSource,
+        _: Option<String>,
+    ) {
+    }
+
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &WlDataSource,
+        mime: String,
+        write_pipe: WritePipe,
+    ) {
+        if self.clipboard_source.as_ref().is_some_and(|s| s.inner() == source)
+            && CLIPBOARD_MIMES.contains(&mime.as_str())
+        {
+            self.serve_clipboard_pipe(write_pipe);
+        }
+    }
+
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self.clipboard_source.as_ref().is_some_and(|s| s.inner() == source) {
+            // Another Wayland client took over clipboard ownership.
+            self.clipboard_source = None;
+        }
+        source.destroy();
+    }
+
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }
 
 impl ShmHandler for App {

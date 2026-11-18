@@ -3,6 +3,7 @@ pub mod color;
 
 use std::collections::VecDeque;
 
+use crate::clipboard::{GridPoint, Selection, word_bounds_at};
 use color::{DEFAULT_BG, DEFAULT_FG, Rgb};
 
 pub const DEFAULT_MAX_SCROLLBACK: usize = 3_000;
@@ -16,10 +17,10 @@ pub struct Cell {
 }
 
 impl Cell {
-    pub const fn empty(bg: Rgb) -> Self {
+    pub const fn empty(fg: Rgb, bg: Rgb) -> Self {
         Self {
             ch: ' ',
-            fg: DEFAULT_FG,
+            fg,
             bg,
             bold: false,
         }
@@ -28,7 +29,7 @@ impl Cell {
 
 impl Default for Cell {
     fn default() -> Self {
-        Self::empty(DEFAULT_BG)
+        Self::empty(DEFAULT_FG, DEFAULT_BG)
     }
 }
 
@@ -41,9 +42,9 @@ pub(crate) struct Pen {
 }
 
 impl Pen {
-    pub const fn with_bg(bg: Rgb) -> Self {
+    pub const fn with_colors(fg: Rgb, bg: Rgb) -> Self {
         Self {
-            fg: DEFAULT_FG,
+            fg,
             bg,
             bold: false,
             inverse: false,
@@ -51,10 +52,11 @@ impl Pen {
     }
 }
 
-/// Core 2D character grid, bounded scrollback ring buffer, and cursor state.
+/// Core 2D character grid, bounded scrollback ring buffer, selection, and cursor state.
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
+    pub default_fg: Rgb,
     pub default_bg: Rgb,
     pub cells: Vec<Cell>,
     pub cursor_x: usize,
@@ -66,6 +68,7 @@ pub struct Terminal {
     pub sgr_mouse: bool,
     pub osc_title: Option<String>,
     pub pending_reply: Vec<u8>,
+    pub selection: Option<Selection>,
 
     /// Number of lines currently scrolled back into history (`0` = live bottom view).
     pub display_offset: usize,
@@ -83,28 +86,30 @@ pub struct Terminal {
 impl Terminal {
     #[allow(dead_code)]
     pub fn new(cols: usize, rows: usize) -> Self {
-        Self::with_config(cols, rows, DEFAULT_BG, DEFAULT_MAX_SCROLLBACK)
+        Self::with_config(cols, rows, DEFAULT_FG, DEFAULT_BG, DEFAULT_MAX_SCROLLBACK)
     }
 
     #[allow(dead_code)]
     pub fn with_bg(cols: usize, rows: usize, default_bg: Rgb) -> Self {
-        Self::with_config(cols, rows, default_bg, DEFAULT_MAX_SCROLLBACK)
+        Self::with_config(cols, rows, DEFAULT_FG, default_bg, DEFAULT_MAX_SCROLLBACK)
     }
 
     pub fn with_config(
         cols: usize,
         rows: usize,
+        default_fg: Rgb,
         default_bg: Rgb,
         max_scrollback: usize,
     ) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
-        let init_pen = Pen::with_bg(default_bg);
+        let init_pen = Pen::with_colors(default_fg, default_bg);
         Self {
             cols,
             rows,
+            default_fg,
             default_bg,
-            cells: vec![Cell::empty(default_bg); cols * rows],
+            cells: vec![Cell::empty(default_fg, default_bg); cols * rows],
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
@@ -114,9 +119,9 @@ impl Terminal {
             sgr_mouse: false,
             osc_title: None,
             pending_reply: Vec::new(),
+            selection: None,
             display_offset: 0,
             max_scrollback,
-            // Lazily allocated: 0 bytes until lines actually scroll off the top.
             scrollback: VecDeque::new(),
             wrap_next: false,
             pen: init_pen,
@@ -136,24 +141,95 @@ impl Terminal {
         self.scrollback.len()
     }
 
-    /// Returns the cells to display on `screen_row` (`0..rows`), seamlessly combining
-    /// scrollback history and live screen rows according to `display_offset`.
-    pub fn visible_row(&self, screen_row: usize) -> &[Cell] {
+    /// Maps a 0-based visible `screen_row` (`0..rows`) to an absolute virtual buffer row index.
+    pub fn screen_to_abs_row(&self, screen_row: usize) -> usize {
         let hist_len = self.scrollback.len();
         let offset = self.display_offset.min(hist_len);
-        let virtual_idx = (hist_len - offset) + screen_row;
+        (hist_len - offset) + screen_row
+    }
 
-        if virtual_idx < hist_len {
-            &self.scrollback[virtual_idx]
+    pub fn abs_row_cells(&self, abs_row: usize) -> Option<&[Cell]> {
+        let hist_len = self.scrollback.len();
+        if abs_row < hist_len {
+            self.scrollback.get(abs_row).map(Vec::as_slice)
         } else {
-            let live_row = (virtual_idx - hist_len).min(self.rows.saturating_sub(1));
-            let start = live_row * self.cols;
-            &self.cells[start..start + self.cols]
+            let live_row = abs_row - hist_len;
+            if live_row < self.rows {
+                let start = live_row * self.cols;
+                Some(&self.cells[start..start + self.cols])
+            } else {
+                None
+            }
         }
     }
 
-    /// Adjusts `display_offset` by `delta_lines` (`> 0` scrolls UP into history, `< 0` scrolls DOWN).
-    /// Returns `true` if the visible offset changed.
+    /// Returns the cells to display on `screen_row` (`0..rows`), seamlessly combining
+    /// scrollback history and live screen rows according to `display_offset`.
+    pub fn visible_row(&self, screen_row: usize) -> &[Cell] {
+        let abs_row = self.screen_to_abs_row(screen_row);
+        self.abs_row_cells(abs_row).unwrap_or_else(|| {
+            let last = self.rows.saturating_sub(1) * self.cols;
+            &self.cells[last..last + self.cols]
+        })
+    }
+
+    pub fn is_screen_cell_selected(&self, screen_row: usize, col: usize) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let abs_row = self.screen_to_abs_row(screen_row);
+        sel.contains(abs_row, col)
+    }
+
+    /// Selects the contiguous word/path under `(screen_row, col)` (for double-click).
+    pub fn select_word_at(&mut self, screen_row: usize, col: usize) {
+        let abs_row = self.screen_to_abs_row(screen_row);
+        let Some(cells) = self.abs_row_cells(abs_row) else {
+            return;
+        };
+        let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
+        let (left, right) = word_bounds_at(&chars, col);
+        self.selection = Some(Selection {
+            anchor: GridPoint { abs_row, col: left },
+            end: GridPoint { abs_row, col: right },
+        });
+    }
+
+    /// Extracts currently selected text across scrollback + live rows, trimming trailing spaces.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.ordered();
+        let mut lines = Vec::with_capacity(end.abs_row.saturating_sub(start.abs_row) + 1);
+
+        for abs_row in start.abs_row..=end.abs_row {
+            let Some(cells) = self.abs_row_cells(abs_row) else {
+                break;
+            };
+            if cells.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let c0 = if abs_row == start.abs_row { start.col } else { 0 };
+            let c1 = if abs_row == end.abs_row {
+                end.col.min(cells.len() - 1)
+            } else {
+                cells.len() - 1
+            };
+            if c0 <= c1 && c0 < cells.len() {
+                let raw: String = cells[c0..=c1].iter().map(|c| c.ch).collect();
+                lines.push(raw.trim_end_matches(' ').to_string());
+            } else {
+                lines.push(String::new());
+            }
+        }
+
+        let joined = lines.join("\n");
+        if joined.is_empty() { None } else { Some(joined) }
+    }
+
     pub fn scroll_display(&mut self, delta_lines: isize) -> bool {
         if self.is_alt_screen() || self.scrollback.is_empty() {
             return false;
@@ -197,6 +273,7 @@ impl Terminal {
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
         self.display_offset = 0;
+        self.selection = None;
     }
 
     fn push_scrollback_row(&mut self, row_slice: &[Cell]) {
@@ -208,6 +285,15 @@ impl Terminal {
                 recycled.clear();
                 recycled.extend_from_slice(row_slice);
                 self.scrollback.push_back(recycled);
+            }
+            // Shift selection indices up by 1 when the oldest line is evicted.
+            if let Some(ref mut sel) = self.selection {
+                if sel.anchor.abs_row == 0 || sel.end.abs_row == 0 {
+                    self.selection = None;
+                } else {
+                    sel.anchor.abs_row -= 1;
+                    sel.end.abs_row -= 1;
+                }
             }
         } else {
             self.scrollback.push_back(row_slice.to_vec());
@@ -227,7 +313,7 @@ impl Terminal {
 
     pub(crate) fn blank_cell(&self) -> Cell {
         let (_, bg) = self.effective_colors();
-        Cell::empty(bg)
+        Cell::empty(self.default_fg, bg)
     }
 
     /// Resizes the 2D grid while preserving scrolled-off top rows into scrollback.
@@ -238,14 +324,13 @@ impl Terminal {
             return;
         }
 
-        let empty = Cell::empty(self.default_bg);
+        let empty = Cell::empty(self.default_fg, self.default_bg);
         let row_offset = if self.cursor_y >= new_rows {
             self.cursor_y + 1 - new_rows
         } else {
             0
         };
 
-        // Preserve top rows pushed off-screen during vertical shrink on primary screen.
         if !self.is_alt_screen() && row_offset > 0 {
             for r in 0..row_offset.min(self.rows) {
                 let start = r * self.cols;
@@ -270,6 +355,7 @@ impl Terminal {
         self.cursor_x = self.cursor_x.min(new_cols - 1);
         self.cursor_y = self.cursor_y.saturating_sub(row_offset).min(new_rows - 1);
         self.display_offset = self.display_offset.min(self.scrollback.len());
+        self.selection = None;
         self.wrap_next = false;
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
@@ -288,7 +374,6 @@ impl Terminal {
         let count = count.min(bottom - top + 1);
         let blank = self.blank_cell();
 
-        // Capture lines scrolling off the full primary screen into scrollback history.
         if !self.is_alt_screen() && top == 0 && bottom + 1 == self.rows && self.max_scrollback > 0 {
             for r in 0..count {
                 let start = r * self.cols;
@@ -346,9 +431,10 @@ impl Terminal {
         if self.alt_screen.is_none() {
             let saved = std::mem::replace(
                 &mut self.cells,
-                vec![Cell::empty(self.default_bg); self.cols * self.rows],
+                vec![Cell::empty(self.default_fg, self.default_bg); self.cols * self.rows],
             );
             self.alt_screen = Some((saved, self.cursor_x, self.cursor_y, self.pen));
+            self.selection = None;
             self.display_offset = 0;
             self.cursor_x = 0;
             self.cursor_y = 0;
@@ -361,6 +447,7 @@ impl Terminal {
     pub(crate) fn leave_alt_screen(&mut self) {
         if let Some((saved_cells, sx, sy, spen)) = self.alt_screen.take() {
             self.cells = saved_cells;
+            self.selection = None;
             self.display_offset = 0;
             self.cursor_x = sx.min(self.cols - 1);
             self.cursor_y = sy.min(self.rows - 1);
@@ -418,40 +505,45 @@ mod tests {
 
     #[test]
     fn scrollback_captures_evicts_and_navigates_history() {
-        let mut term = Terminal::with_config(12, 3, DEFAULT_BG, 3);
+        let mut term = Terminal::with_config(12, 3, DEFAULT_FG, DEFAULT_BG, 3);
         let mut parser = vte::Parser::new();
 
-        // Print 6 lines into a 3-row screen with max_scrollback = 3:
-        // Lines 1..=3 scroll off, then line 4 scrolls off (evicting line 1 -> [L2, L3, L4]),
-        // while live screen holds [L4, L5, L6] after 5 newlines -> wait: 6 lines separated by \r\n:
         parser.advance(&mut term, b"L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6");
         assert_eq!(term.scrollback_len(), 3);
         assert_eq!(row_text(term.visible_row(0)), "L4");
         assert_eq!(row_text(term.visible_row(2)), "L6");
 
-        // Scroll up 2 lines into history -> viewport shows [L2, L3, L4].
         assert!(term.scroll_display(2));
         assert_eq!(term.display_offset, 2);
         assert_eq!(row_text(term.visible_row(0)), "L2");
         assert_eq!(row_text(term.visible_row(1)), "L3");
         assert_eq!(row_text(term.visible_row(2)), "L4");
 
-        // Scroll to top clamps at max_scrollback (3) -> [L1 evicted, so oldest is L1? Let's check:
-        // 5 linefeeds in a 3-row terminal scrolls 3 times (L1, L2, L3), so top is L1!].
         assert!(term.scroll_to_top());
         assert_eq!(row_text(term.visible_row(0)), "L1");
 
-        // One more linefeed evicts L1 from the 3-line ring buffer.
         term.scroll_to_bottom();
         parser.advance(&mut term, b"\r\nL7");
         assert_eq!(term.scrollback_len(), 3);
         term.scroll_to_top();
         assert_eq!(row_text(term.visible_row(0)), "L2");
 
-        // CSI 3 J clears scrollback completely.
         parser.advance(&mut term, b"\x1b[3J");
         assert_eq!(term.scrollback_len(), 0);
         assert_eq!(term.display_offset, 0);
+    }
+
+    #[test]
+    fn extracts_selected_text_across_lines() {
+        let mut term = Terminal::new(16, 4);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut term, b"hello world\r\nsecond line");
+
+        term.selection = Some(Selection {
+            anchor: GridPoint { abs_row: 0, col: 6 },
+            end: GridPoint { abs_row: 1, col: 5 },
+        });
+        assert_eq!(term.selected_text().as_deref(), Some("world\nsecond"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 #![deny(unsafe_code)]
 
 mod cli;
+mod clipboard;
+mod config;
 mod input;
 #[allow(unsafe_code)]
 mod pty;
@@ -13,6 +15,7 @@ use std::time::Duration;
 use smithay_client_toolkit::{
     activation::{ActivationState, RequestData},
     compositor::CompositorState,
+    data_device_manager::DataDeviceManagerState,
     output::OutputState,
     reexports::{
         calloop::{
@@ -35,13 +38,13 @@ use smithay_client_toolkit::{
 use pty::Pty;
 use render::{font::FontRenderer, topbar::TopbarTracker};
 use term::Terminal;
-use wayland::{APP_NAME, App, DEFAULT_FONT_PX, INITIAL_HEIGHT, INITIAL_WIDTH};
+use wayland::{APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH};
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn main() {
-    let cli_cfg = cli::parse_cli_or_exit();
+    let cfg = cli::parse_cli_or_exit();
 
     let conn = Connection::connect_to_env()
         .expect("Failed to connect to Wayland compositor (is WAYLAND_DISPLAY set?)");
@@ -62,9 +65,11 @@ fn main() {
     let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg_wm_base not available");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm not available");
     let xdg_activation = ActivationState::bind(&globals, &qh).ok();
+    let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
-    let font = FontRenderer::new(DEFAULT_FONT_PX).expect("Failed to initialize font renderer");
-    let (init_cols, init_rows) = App::initial_grid_size(&font);
+    let font = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())
+        .expect("Failed to initialize font renderer");
+    let (init_cols, init_rows) = App::initial_grid_size(&font, cfg.padding_logical);
     let (pty, pty_poll_fd) =
         Pty::spawn(init_cols as u16, init_rows as u16).expect("Failed to spawn shell PTY");
 
@@ -118,11 +123,18 @@ fn main() {
         .expect("Failed to allocate wl_shm SlotPool");
 
     let mut app = App {
+        conn: conn.clone(),
+        qh: qh.clone(),
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         shm,
         xdg_activation,
+        data_device_manager,
+        data_device: None,
+        clipboard_source: None,
+        clipboard_text: None,
+        last_serial: 0,
         window,
         pool,
         buffer: None,
@@ -130,12 +142,16 @@ fn main() {
         logical_width: INITIAL_WIDTH,
         logical_height: INITIAL_HEIGHT,
         scale_factor: 1,
+        padding_logical: cfg.padding_logical,
+        default_font_px: cfg.font_size,
         configured: false,
         dirty: true,
         exit: false,
         keyboard: None,
         pointer: None,
         pointer_pos: (0.0, 0.0),
+        selecting: false,
+        last_click: None,
         scroll_px_accum: 0.0,
         scroll_v120_accum: 0,
         focused: false,
@@ -145,8 +161,9 @@ fn main() {
         term: Terminal::with_config(
             init_cols,
             init_rows,
-            cli_cfg.background,
-            cli_cfg.scrollback_lines,
+            cfg.foreground,
+            cfg.background,
+            cfg.scrollback_lines,
         ),
         parser: vte::Parser::new(),
         pty,

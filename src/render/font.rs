@@ -35,8 +35,13 @@ pub struct FontRenderer {
 }
 
 impl FontRenderer {
+    #[allow(dead_code)]
     pub fn new(base_px: f32) -> Result<Self, String> {
-        let primary_bytes = load_primary_font_bytes()?;
+        Self::with_font(base_px, None)
+    }
+
+    pub fn with_font(base_px: f32, config_font_path: Option<&str>) -> Result<Self, String> {
+        let primary_bytes = load_primary_font_bytes(config_font_path)?;
         // Validate that the TTF header/tables parse cleanly upfront (zero heap allocation).
         Face::parse(&primary_bytes, 0).map_err(|e| format!("Failed to parse font: {e:?}"))?;
 
@@ -199,11 +204,17 @@ fn read_bounded_font_file(path: &str) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
-fn load_primary_font_bytes() -> Result<Vec<u8>, String> {
+fn load_primary_font_bytes(config_font_path: Option<&str>) -> Result<Vec<u8>, String> {
     if let Ok(custom) = env::var("NIRI_TERM_FONT") {
         if let Some(bytes) = read_bounded_font_file(&custom) {
             return Ok(bytes);
         }
+    }
+
+    if let Some(cfg_path) = config_font_path {
+        let bytes = read_bounded_font_file(cfg_path)
+            .ok_or_else(|| format!("configured font file '{cfg_path}' could not be loaded"))?;
+        return Ok(bytes);
     }
 
     let candidates = [

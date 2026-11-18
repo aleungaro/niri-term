@@ -4,6 +4,8 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 #[derive(Debug, PartialEq)]
 pub enum KeyAction {
     SendBytes(Vec<u8>),
+    Copy,
+    Paste,
     ScrollLines(isize),
     ScrollPages(isize),
     ScrollTop,
@@ -25,9 +27,11 @@ pub fn translate_key(
         return KeyAction::None;
     }
 
-    // Built-in font zoom shortcuts: Ctrl + Shift + (+ / - / 0)
+    // Built-in clipboard & font zoom shortcuts: Ctrl + Shift + (C / V / + / - / 0)
     if modifiers.ctrl && modifiers.shift {
         match event.keysym {
+            Keysym::C | Keysym::c => return KeyAction::Copy,
+            Keysym::V | Keysym::v => return KeyAction::Paste,
             Keysym::plus | Keysym::equal => return KeyAction::ZoomFont(1.0),
             Keysym::underscore | Keysym::minus => return KeyAction::ZoomFont(-1.0),
             Keysym::parenright | Keysym::_0 => return KeyAction::ResetFont,

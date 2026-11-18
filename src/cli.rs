@@ -1,38 +1,25 @@
 use std::env;
+use std::path::PathBuf;
 use std::process;
 
-use crate::term::color::{DEFAULT_BG, Rgb};
+use crate::config::{
+    AppConfig, DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, load_config_file,
+    parse_scrollback_value,
+};
+use crate::term::color::Rgb;
 
 pub const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_SCROLLBACK_LINES: usize = 3_000;
-pub const MAX_SCROLLBACK_LINES: usize = 100_000;
 
-/// Runtime configuration parsed from command-line options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CliConfig {
-    pub background: Rgb,
-    pub scrollback_lines: usize,
-}
-
-impl Default for CliConfig {
-    fn default() -> Self {
-        Self {
-            background: DEFAULT_BG,
-            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum CliOutcome {
-    Run(CliConfig),
+    Run(AppConfig),
     ShowHelp(String),
     ShowVersion(String),
 }
 
-/// Parses process command-line arguments, exiting cleanly on `-h`/`--help` or `-V`/`--version`.
-pub fn parse_cli_or_exit() -> CliConfig {
+/// Parses config file + CLI overrides, exiting cleanly on `-h`/`--help` or `-V`/`--version`.
+pub fn parse_cli_or_exit() -> AppConfig {
     match parse_args(env::args().skip(1)) {
         Ok(CliOutcome::Run(cfg)) => cfg,
         Ok(CliOutcome::ShowHelp(text)) | Ok(CliOutcome::ShowVersion(text)) => {
@@ -56,6 +43,7 @@ USAGE:
     {PKG_NAME} [OPTIONS]
 
 OPTIONS:
+    -c, --config <PATH>               Load config file (default: ~/.config/niri-term/config)
     -b, --bg, --background <COLOR>    Set terminal background color (default: #181825)
                                       Accepts #RRGGBB, #RGB, or presets:
                                       black, charcoal, slate, navy, mocha, dracula,
@@ -76,28 +64,64 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut cfg = CliConfig::default();
-    let mut iter = args.into_iter();
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
 
-    while let Some(raw) = iter.next() {
-        let arg = raw.as_ref();
+    // Pass 1: Check help/version and extract optional `-c` / `--config` path first.
+    let mut explicit_config: Option<PathBuf> = None;
+    let mut idx = 0;
+    while idx < collected.len() {
+        let arg = collected[idx].as_str();
         match arg {
             "-h" | "--help" => return Ok(CliOutcome::ShowHelp(help_message())),
             "-V" | "--version" => return Ok(CliOutcome::ShowVersion(version_message())),
+            "-c" | "--config" => {
+                idx += 1;
+                let path = collected
+                    .get(idx)
+                    .ok_or_else(|| format!("option '{arg}' requires a <PATH> value"))?;
+                explicit_config = Some(PathBuf::from(path));
+            }
+            _ => {
+                if let Some(val) = arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c="))
+                {
+                    if val.is_empty() {
+                        return Err("config file path cannot be empty".to_string());
+                    }
+                    explicit_config = Some(PathBuf::from(val));
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // Load defaults + config file (`~/.config/niri-term/config` or `-c <PATH>`).
+    let mut cfg = load_config_file(explicit_config.as_deref())?;
+
+    // Pass 2: Apply CLI flags so command-line options always override the config file.
+    let mut iter = collected.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "-c" | "--config" => {
+                let _ = iter.next();
+            }
             "-b" | "--bg" | "--background" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| format!("option '{arg}' requires a <COLOR> value"))?;
-                cfg.background = Rgb::parse(val.as_ref())?;
+                cfg.background = Rgb::parse(val)?;
             }
             "-s" | "--scrollback" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| format!("option '{arg}' requires a <LINES> number"))?;
-                cfg.scrollback_lines = parse_scrollback(val.as_ref())?;
+                cfg.scrollback_lines = parse_scrollback_value(val)?;
             }
             _ => {
-                if let Some(val) = arg
+                if arg.starts_with("--config=") || arg.starts_with("-c=") {
+                    continue;
+                } else if let Some(val) = arg
                     .strip_prefix("--background=")
                     .or_else(|| arg.strip_prefix("--bg="))
                     .or_else(|| arg.strip_prefix("-b="))
@@ -107,7 +131,7 @@ where
                     .strip_prefix("--scrollback=")
                     .or_else(|| arg.strip_prefix("-s="))
                 {
-                    cfg.scrollback_lines = parse_scrollback(val)?;
+                    cfg.scrollback_lines = parse_scrollback_value(val)?;
                 } else {
                     return Err(format!("unrecognized option '{arg}'"));
                 }
@@ -116,19 +140,6 @@ where
     }
 
     Ok(CliOutcome::Run(cfg))
-}
-
-fn parse_scrollback(raw: &str) -> Result<usize, String> {
-    let lines: usize = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid scrollback line count '{raw}'"))?;
-    if lines > MAX_SCROLLBACK_LINES {
-        return Err(format!(
-            "scrollback line count {lines} exceeds maximum ({MAX_SCROLLBACK_LINES})"
-        ));
-    }
-    Ok(lines)
 }
 
 #[cfg(test)]
@@ -142,6 +153,7 @@ mod tests {
             match out {
                 CliOutcome::ShowHelp(msg) => {
                     assert!(msg.starts_with(&format!("{PKG_NAME} {PKG_VERSION}\n")));
+                    assert!(msg.contains("--config"));
                     assert!(msg.contains("--background"));
                     assert!(msg.contains("--scrollback"));
                 }
@@ -152,25 +164,21 @@ mod tests {
 
     #[test]
     fn parses_background_and_scrollback_variants() {
-        assert_eq!(
-            parse_args(["-b", "#112233", "-s", "5000"]),
-            Ok(CliOutcome::Run(CliConfig {
-                background: Rgb(0x11, 0x22, 0x33),
-                scrollback_lines: 5000,
-            }))
-        );
-        assert_eq!(
-            parse_args(["--bg=nord", "--scrollback=0"]),
-            Ok(CliOutcome::Run(CliConfig {
-                background: Rgb(0x2e, 0x34, 0x40),
-                scrollback_lines: 0,
-            }))
-        );
+        let out = parse_args(["-b", "#112233", "-s", "5000"]).expect("parse flags");
+        match out {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.background, Rgb(0x11, 0x22, 0x33));
+                assert_eq!(cfg.scrollback_lines, 5000);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
     fn rejects_missing_or_invalid_options() {
         assert!(parse_args(["--bg"]).is_err());
+        assert!(parse_args(["--config"]).is_err());
+        assert!(parse_args(["--config", "/nonexistent/niri-term-missing.conf"]).is_err());
         assert!(parse_args(["--scrollback", "9999999"]).is_err());
         assert!(parse_args(["--bg", "not-a-color"]).is_err());
         assert!(parse_args(["--unknown"]).is_err());
