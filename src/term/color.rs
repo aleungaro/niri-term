@@ -17,6 +17,8 @@ pub const TOPBAR_BORDER: Rgb = Rgb(0x31, 0x32, 0x44);
 pub const TOPBAR_TEXT_IDLE: Rgb = Rgb(0xa6, 0xad, 0xc8);
 /// Top bar text color when a foreground command is running (e.g. `"nvim"`).
 pub const TOPBAR_TEXT_ACTIVE: Rgb = Rgb(0x89, 0xb4, 0xfa);
+/// Top bar working directory label color (subtle muted tone on the left).
+pub const TOPBAR_CWD_TEXT: Rgb = Rgb(0x7f, 0x84, 0x9c);
 /// Top bar scrollback offset badge color (e.g. `"[↑ 42]"`).
 pub const TOPBAR_SCROLL_BADGE: Rgb = Rgb(0xf9, 0xe2, 0xaf);
 /// Highlight background for mouse-selected text cells.

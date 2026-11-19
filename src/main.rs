@@ -116,6 +116,8 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let pool = SlotPool::new((INITIAL_WIDTH * INITIAL_HEIGHT * 4) as usize, &shm)
         .map_err(|e| format!("failed to allocate wl_shm SlotPool: {e}"))?;
 
+    let initial_cwd = pty.working_directory();
+
     let mut app = App {
         conn: conn.clone(),
         qh: qh.clone(),
@@ -153,7 +155,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         ),
         parser: vte::Parser::new(),
         pty,
-        topbar: TopbarTracker::default(),
+        topbar: TopbarTracker::with_initial_cwd(initial_cwd),
         fg_timer_armed: false,
         idle_poll_ticks_left: 0,
     };

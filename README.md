@@ -2,14 +2,15 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser`).
 
-## Features (v0.8)
+## Features (v1.0)
 
+- **Pixel-Exact Box, Block & Braille Drawing (`src/render/boxdraw.rs`):** Procedural integer-aligned rendering for Unicode Box Drawing (`U+2500..=U+257F`, including light/heavy/double junctions, rounded corners `╭╮╰╯`, dashes, and diagonals), Block Elements & Shades (`U+2580..=U+259F`), and Braille Patterns (`U+2800..=U+28FF`) so `nvim`, `tmux`, `btop`, `lazygit`, and `tree` borders connect with zero seams at any zoom level or HiDPI scale.
+- **Dynamic Flat Top Bar with Working Directory:** Minimal 28px header showing the live smart-shortened working directory on the left (`~/Projects/niri-term` via `/proc/<pgrp>/cwd`), `"niri-term"` or active foreground commands lasting ≥60ms centered, and `[↑ N]` scrollback offset on the right.
 - **Native Wayland Clipboard & Mouse Selection:** Click-and-drag or double-click word selection (works across both scrollback and live lines, or via `Shift + Drag` inside TUI apps), `Ctrl + Shift + C` copy, and `Ctrl + Shift + V` / middle-click paste over `wl_data_device` with bracketed-paste (`?2004h`) escape-injection sanitization.
 - **Zero-Dependency Config File (`~/.config/niri-term/config`):** Clean `key = value` configuration for `background`, `foreground`, `font`, `font_size`, `scrollback`, and `padding`, overridable via `-c` / `--config <PATH>` and CLI flags.
-- **Scrollback History & Mouse/Touchpad Scrolling:** Lazily allocated ring buffer (default `3,000` lines via `-s` / `--scrollback`, `0` bytes upfront) navigable via mouse wheel, smooth 1:1 touchpad scrolling, or `Shift + PageUp/PageDown/Up/Down/Home/End`, with a `[↑ N]` offset badge in the top bar and automatic TUI forwarding (`?1000h`/`?1006h` SGR wheel events for `nvim`/`htop`/`tmux` and cursor keys for `less`/`man`).
+- **Scrollback History & Mouse/Touchpad Scrolling:** Lazily allocated ring buffer (default `3,000` lines via `-s` / `--scrollback`, `0` bytes upfront) navigable via mouse wheel, smooth 1:1 touchpad scrolling, or `Shift + PageUp/PageDown/Up/Down/Home/End`, with automatic TUI forwarding (`?1000h`/`?1006h` SGR wheel events for `nvim`/`htop`/`tmux` and cursor keys for `less`/`man`).
 - **Ultra-Low Memory & CPU Footprint (~3.0 MiB PSS / ~4.8 MiB RSS, 0 Idle Wakeups):** Read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), lazy analytic area-coverage rasterization (`src/render/raster.rs`), O(1) circular grid scrolling, trailing-space-trimmed scrollback rows, and an on-demand foreground timer that drops completely (`0` wakeups/sec) when idle.
-- **Dynamic Flat Top Bar (>50ms Debounced):** Minimal 28px header displaying `"niri-term"` at the shell prompt and automatically switching to active foreground commands lasting ≥60ms (e.g., `nvim`, `htop`, `cargo`).
-- **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded glyph/font/paste/surface buffers.
+- **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs` / `font_mmap.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded glyph/font/paste/surface buffers.
 
 ## Module Structure
 
@@ -28,11 +29,12 @@ src/
 │   └── color.rs         # Theme constants & 16/256/TrueColor palette helpers
 ├── render/
 │   ├── mod.rs           # Frame composition (top bar + grid + selection + cursor)
+│   ├── boxdraw.rs       # Pixel-exact Unicode box drawing, blocks, shades & braille
 │   ├── canvas.rs        # SIMD-friendly ARGB8888 pixel drawing & fast alpha-blending
 │   ├── font.rs          # System/config font lookup, cached metrics & glyph cache
 │   ├── font_mmap.rs     # Read-only OS page-cache mmap wrapper for TTF files
 │   ├── raster.rs        # Analytic signed-area subpixel coverage TTF rasterizer
-│   └── topbar.rs        # Minimal 28px flat header bar renderer & >50ms debounce
+│   └── topbar.rs        # 28px flat header (CWD, >50ms debounced app, scroll badge)
 └── wayland/
     ├── mod.rs              # App coordinator, geometry & panic-free wl_shm commit
     ├── clipboard_state.rs  # Bounded non-blocking wl_data_device copy/paste pipes

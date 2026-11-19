@@ -141,13 +141,18 @@ impl App {
     }
 
     pub fn refresh_foreground_command(&mut self) {
-        let current = self.pty.foreground_command();
-        if self.topbar.observe(current, Instant::now()) {
+        let current_cmd = self.pty.foreground_command();
+        let cmd_changed = self.topbar.observe(current_cmd, Instant::now());
+        let cwd_changed = self.topbar.update_cwd(self.pty.working_directory());
+
+        if cmd_changed {
             let window_title = match self.topbar.active_command() {
                 Some(cmd) => format!("{APP_NAME} — {cmd}"),
                 None => APP_NAME.to_string(),
             };
             self.window.set_title(window_title);
+        }
+        if cmd_changed || cwd_changed {
             self.dirty = true;
         }
     }
@@ -410,6 +415,7 @@ impl App {
         let mut canvas = Canvas::new(raw_slice, width as usize, height as usize);
         let active_cmd = self.topbar.active_command();
         let topbar_label = active_cmd.unwrap_or(APP_NAME);
+        let topbar_cwd = self.topbar.cwd();
 
         render_frame(
             &mut canvas,
@@ -417,6 +423,7 @@ impl App {
             FrameParams {
                 term: &self.term,
                 topbar_label,
+                topbar_cwd,
                 has_active_command: active_cmd.is_some(),
                 focused: self.focused,
                 scale: scale as usize,

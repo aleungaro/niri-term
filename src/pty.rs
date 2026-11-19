@@ -10,6 +10,7 @@ use std::ptr;
 pub struct Pty {
     master: File,
     child_pid: libc::pid_t,
+    home_dir: Option<String>,
 }
 
 impl Pty {
@@ -140,11 +141,16 @@ impl Pty {
         };
 
         let poll_fd = master_fd.try_clone()?;
+        let home_dir = env::var("HOME")
+            .ok()
+            .map(|h| h.trim_end_matches('/').to_string())
+            .filter(|h| !h.is_empty());
 
         Ok((
             Self {
                 master: File::from(master_fd),
                 child_pid: pid,
+                home_dir,
             },
             poll_fd,
         ))
@@ -205,6 +211,45 @@ impl Pty {
         // Pipeline fallback: find an active member in the same PTY session (`sid == child_pid`).
         find_process_in_pgrp(fg_pgrp, self.child_pid)
     }
+
+    /// Returns the sanitized working directory of the foreground process (or login shell),
+    /// with `$HOME` shortened to `~`.
+    pub fn working_directory(&self) -> Option<String> {
+        // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
+        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+
+        let path = (fg_pgrp > 0)
+            .then(|| fs::read_link(format!("/proc/{fg_pgrp}/cwd")).ok())
+            .flatten()
+            .or_else(|| fs::read_link(format!("/proc/{}/cwd", self.child_pid)).ok())?;
+
+        let raw = path.to_string_lossy();
+        let formatted = format_display_cwd(&raw, self.home_dir.as_deref());
+        if formatted.is_empty() {
+            None
+        } else {
+            Some(formatted)
+        }
+    }
+}
+
+/// Replaces a matching `$HOME` directory prefix with `~` and strips control/Bidi characters.
+pub fn format_display_cwd(raw_path: &str, home_dir: Option<&str>) -> String {
+    const MAX_PATH_CHARS: usize = 256;
+    let shortened = match home_dir {
+        Some(home) if raw_path == home => "~".to_string(),
+        Some(home) => match raw_path.strip_prefix(home) {
+            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+            _ => raw_path.to_string(),
+        },
+        None => raw_path.to_string(),
+    };
+    shortened
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() && !is_bidi_override(c))
+        .take(MAX_PATH_CHARS)
+        .collect()
 }
 
 /// Sanitizes untrusted process or terminal labels by stripping control & Unicode Bidi characters.
@@ -322,5 +367,34 @@ mod tests {
     fn strips_control_and_bidi_override_characters() {
         let spoofed = " \x1b]0;evil\x07\u{202E}mivn\r\n ";
         assert_eq!(sanitize_label(spoofed), "]0;evilmivn");
+    }
+
+    #[test]
+    fn formats_cwd_with_tilde_and_boundary_safety() {
+        assert_eq!(format_display_cwd("/home/ungaro", Some("/home/ungaro")), "~");
+        assert_eq!(
+            format_display_cwd("/home/ungaro/Projects/niri-term", Some("/home/ungaro")),
+            "~/Projects/niri-term"
+        );
+        // Must not strip prefix when directory name merely starts with home string.
+        assert_eq!(
+            format_display_cwd("/home/ungaro2/work", Some("/home/ungaro")),
+            "/home/ungaro2/work"
+        );
+    }
+
+    #[test]
+    fn tracks_shell_working_directory_changes() {
+        let (pty, _poll_fd) =
+            Pty::spawn_program("/bin/sh", &["-i", "-m"], 80, 24).expect("spawn pty");
+        let mut drain = [0u8; 1024];
+
+        thread::sleep(Duration::from_millis(80));
+        let _ = pty.read(&mut drain);
+        pty.write_all(b"cd /tmp\n");
+        thread::sleep(Duration::from_millis(100));
+        let _ = pty.read(&mut drain);
+
+        assert_eq!(pty.working_directory().as_deref(), Some("/tmp"));
     }
 }

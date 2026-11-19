@@ -1,3 +1,4 @@
+pub mod boxdraw;
 pub mod canvas;
 pub mod font;
 #[allow(unsafe_code)]
@@ -12,12 +13,13 @@ use crate::term::color::{
 
 use canvas::Canvas;
 use font::FontRenderer;
-use topbar::draw_topbar;
+use topbar::{TopbarParams, draw_topbar};
 
 /// Frame input parameters needed to paint one complete Wayland buffer.
 pub struct FrameParams<'a> {
     pub term: &'a Terminal,
     pub topbar_label: &'a str,
+    pub topbar_cwd: Option<&'a str>,
     pub has_active_command: bool,
     pub focused: bool,
     pub scale: usize,
@@ -35,14 +37,17 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     // 1. Clear full window surface to the configured terminal background color.
     canvas.clear(default_bg);
 
-    // 2. Render flat top bar (with optional scrollback offset badge).
+    // 2. Render flat top bar (left CWD, centered app/command, right scrollback badge).
     let topbar_h = draw_topbar(
         canvas,
         font,
-        scale,
-        params.topbar_label,
-        params.has_active_command,
-        term.display_offset,
+        TopbarParams {
+            label: params.topbar_label,
+            cwd: params.topbar_cwd,
+            has_active_command: params.has_active_command,
+            scroll_offset: term.display_offset,
+            scale,
+        },
     );
     let grid_origin_y = topbar_h + padding;
     let grid_origin_x = padding;
@@ -107,7 +112,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
         }
     }
 
-    // 5. Pass 2: Foreground character glyphs across visible viewport rows.
+    // 5. Pass 2: Procedural pixel-exact box/block/braille drawing or font glyph blitting.
     for row in 0..term.rows {
         let cell_y = grid_origin_y + row * cell_h;
         if cell_y >= canvas.height {
@@ -136,7 +141,9 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
                 cell.fg
             };
 
-            font.draw_grid_char(canvas, cell_x, cell_y, cell.ch, fg);
+            if !boxdraw::draw_box_char(canvas, cell_x, cell_y, cell_w, cell_h, scale, cell.ch, fg) {
+                font.draw_grid_char(canvas, cell_x, cell_y, cell.ch, fg);
+            }
         }
     }
 }
