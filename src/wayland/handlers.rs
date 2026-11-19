@@ -60,7 +60,17 @@ impl CompositorHandler for App {
     ) {
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if self.window.wl_surface() == surface {
+            self.frame_pending = false;
+        }
+    }
 
     fn surface_enter(
         &mut self,
@@ -109,6 +119,7 @@ impl WindowHandler for App {
         self.logical_width = new_w.clamp(120, MAX_LOGICAL_DIM);
         self.logical_height = new_h.clamp(80, MAX_LOGICAL_DIM);
         self.configured = true;
+        self.frame_pending = false;
         self.update_grid_geometry();
     }
 }

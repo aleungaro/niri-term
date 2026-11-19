@@ -206,7 +206,7 @@ fn rasterize_uncached(
         ymin: 0,
         width: 0,
         height: 0,
-        bitmap: Vec::new(),
+        bitmap: Box::default(),
     }
 }
 

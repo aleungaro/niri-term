@@ -3,13 +3,13 @@ use ttf_parser::{Face, GlyphId, OutlineBuilder};
 const MAX_GLYPH_DIM: usize = 512;
 const MAX_FLATTEN_DEPTH: u8 = 8;
 
-/// Rasterized glyph metrics and 8-bit coverage mask produced lazily on demand.
+/// Rasterized glyph metrics and compact 8-bit coverage mask produced lazily on demand.
 pub struct RasterizedGlyph {
     pub xmin: i32,
     pub ymin: i32,
     pub width: usize,
     pub height: usize,
-    pub bitmap: Vec<u8>,
+    pub bitmap: Box<[u8]>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,13 +61,13 @@ pub fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, px: f32) -> Rasterize
     }
 }
 
-const fn empty_glyph() -> RasterizedGlyph {
+fn empty_glyph() -> RasterizedGlyph {
     RasterizedGlyph {
         xmin: 0,
         ymin: 0,
         width: 0,
         height: 0,
-        bitmap: Vec::new(),
+        bitmap: Box::default(),
     }
 }
 
@@ -199,7 +199,7 @@ impl CoverageBuilder {
         self.flatten_cubic(mid, p123, p23, p3, depth - 1);
     }
 
-    fn into_bitmap(self) -> Vec<u8> {
+    fn into_bitmap(self) -> Box<[u8]> {
         let mut out = vec![0u8; self.width * self.height];
         for row in 0..self.height {
             let mut acc = 0.0f32;
@@ -211,7 +211,7 @@ impl CoverageBuilder {
                 out[out_base + col] = (coverage * 255.0 + 0.5) as u8;
             }
         }
-        out
+        out.into_boxed_slice()
     }
 }
 

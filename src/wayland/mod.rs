@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     activation::ActivationState,
+    compositor::FrameCallbackData,
     output::OutputState,
     reexports::{
         calloop::{
@@ -60,6 +61,7 @@ pub const MAX_SCALE_FACTOR: i32 = 8;
 const ACTIVE_CMD_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const IDLE_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const PROC_POLL_MIN_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Central application state connecting Wayland windowing, clipboard, PTY, and terminal grid.
 pub struct App {
@@ -85,6 +87,7 @@ pub struct App {
     pub(crate) default_font_px: f32,
     pub(crate) configured: bool,
     pub(crate) dirty: bool,
+    pub(crate) frame_pending: bool,
     pub(crate) exit: bool,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(crate) focused: bool,
@@ -98,6 +101,7 @@ pub struct App {
     pub(crate) topbar: TopbarTracker,
     pub(crate) fg_timer_armed: bool,
     pub(crate) idle_poll_ticks_left: u8,
+    pub(crate) last_proc_poll: Option<Instant>,
 }
 
 impl App {
@@ -136,14 +140,24 @@ impl App {
         }
 
         let _ = self.term.osc_title.take();
-        self.refresh_foreground_command();
+        self.refresh_foreground_command(false);
         self.wake_foreground_monitor();
     }
 
-    pub fn refresh_foreground_command(&mut self) {
-        let current_cmd = self.pty.foreground_command();
-        let cmd_changed = self.topbar.observe(current_cmd, Instant::now());
-        let cwd_changed = self.topbar.update_cwd(self.pty.working_directory());
+    pub fn refresh_foreground_command(&mut self, force: bool) {
+        let now = Instant::now();
+        if !force
+            && self
+                .last_proc_poll
+                .is_some_and(|last| now.saturating_duration_since(last) < PROC_POLL_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_proc_poll = Some(now);
+
+        let (current_cmd, current_cwd) = self.pty.foreground_snapshot();
+        let cmd_changed = self.topbar.observe(current_cmd, now);
+        let cwd_changed = self.topbar.update_cwd(current_cwd);
 
         if cmd_changed {
             let window_title = match self.topbar.active_command() {
@@ -181,7 +195,7 @@ impl App {
     }
 
     fn on_foreground_timer_tick(&mut self) -> TimeoutAction {
-        self.refresh_foreground_command();
+        self.refresh_foreground_command(true);
 
         if self.topbar.has_pending() {
             return TimeoutAction::ToDuration(DEBOUNCE_POLL_INTERVAL);
@@ -239,7 +253,7 @@ impl App {
                     self.dirty = true;
                 }
                 self.pty.write_all(&bytes);
-                self.refresh_foreground_command();
+                self.refresh_foreground_command(false);
                 self.wake_foreground_monitor();
             }
             KeyAction::Copy => {
@@ -435,6 +449,8 @@ impl App {
         surface.set_buffer_scale(scale);
         surface.damage_buffer(0, 0, width_i32, height_i32);
         if buffer.attach_to(surface).is_ok() {
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+            self.frame_pending = true;
             self.window.commit();
             self.dirty = false;
         }

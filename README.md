@@ -9,8 +9,8 @@ A clean, minimal, native Wayland terminal emulator written in Rust, tailored for
 - **Native Wayland Clipboard & Mouse Selection:** Click-and-drag or double-click word selection (works across both scrollback and live lines, or via `Shift + Drag` inside TUI apps), `Ctrl + Shift + C` copy, and `Ctrl + Shift + V` / middle-click paste over `wl_data_device` with bracketed-paste (`?2004h`) escape-injection sanitization.
 - **Zero-Dependency Config File (`~/.config/niri-term/config`):** Clean `key = value` configuration for `background`, `foreground`, `font`, `font_size`, `scrollback`, and `padding`, overridable via `-c` / `--config <PATH>` and CLI flags.
 - **Scrollback History & Mouse/Touchpad Scrolling:** Lazily allocated ring buffer (default `3,000` lines via `-s` / `--scrollback`, `0` bytes upfront) navigable via mouse wheel, smooth 1:1 touchpad scrolling, or `Shift + PageUp/PageDown/Up/Down/Home/End`, with automatic TUI forwarding (`?1000h`/`?1006h` SGR wheel events for `nvim`/`htop`/`tmux` and cursor keys for `less`/`man`).
-- **Ultra-Low Memory & CPU Footprint (~3.0 MiB PSS / ~4.8 MiB RSS, 0 Idle Wakeups):** Read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), lazy analytic area-coverage rasterization (`src/render/raster.rs`), O(1) circular grid scrolling, trailing-space-trimmed scrollback rows, and an on-demand foreground timer that drops completely (`0` wakeups/sec) when idle.
-- **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs` / `font_mmap.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded glyph/font/paste/surface buffers.
+- **Ultra-Low Memory & CPU Footprint (~3.0 MiB PSS / ~4.8 MiB RSS, 0 Idle Wakeups):** Read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), lazy analytic area-coverage rasterization (`src/render/raster.rs`), `wl_surface.frame` vsync pacing, O(1) circular grid scrolling, horizontal background-run coalescing, trailing-space-trimmed scrollback rows, zero-allocation top bar rendering, and a rate-limited on-demand foreground timer that drops completely (`0` wakeups/sec) when idle.
+- **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs` / `font_mmap.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, TOCTOU-free `fstat` + bounded reads for config & font loading, session-verified `/proc/<pid>/stat` process inspection, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded glyph/font/paste/surface buffers.
 
 ## Module Structure
 
@@ -90,8 +90,8 @@ Measured on Linux `x86_64` (`--release` LTO build, `/proc/<pid>/status` & `/proc
 | **OS Threads** | **1** (`Threads: 1`) | Single-threaded `calloop` `epoll` loop (zero background worker threads) |
 | **Processes** | **1** + child `$SHELL` | Child runs in an isolated session (`setsid`) with FDs `>= 3` closed |
 | **Open File Descriptors** | **~9** | Stdio (`0..2`), Wayland socket, `epoll`, `timerfd`, PTY master + poll dup, `wl_shm` memfd |
-| **Idle CPU & Wakeups** | **`0.0%` (`0` wakeups/sec)** | Foreground process timer drops via `TimeoutAction::Drop` once settled at prompt |
-| **Frame Render Time** | **`~1.25–1.6 ms`** | Full `820×540` to `1920×1080` frame (`> 600 FPS` ceiling on CPU) |
+| **Idle CPU & Wakeups** | **`0.0%` (`0` wakeups/sec)** | Foreground process timer drops via `TimeoutAction::Drop`; `wl_surface.frame` skips off-workspace draws |
+| **Frame Render Time** | **`~0.81–1.15 ms`** | Full `820×540` to `1920×1080` text & box-drawing TUI frame (`> 850 FPS` ceiling on CPU) |
 | **ANSI + Scrollback Throughput** | **`~50 ms` / 10k colored lines** | O(1) circular row ring (`grid_top`) avoids full-screen `memmove` on linefeeds |
 
 ### Runtime Memory (`VmRSS` / `Pss` / `RssAnon`) Breakdown

@@ -10,6 +10,24 @@ enum Arm {
     Double,
 }
 
+#[derive(Clone, Copy)]
+struct CellBox {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    light: usize,
+    heavy: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Arms {
+    left: Arm,
+    right: Arm,
+    up: Arm,
+    down: Arm,
+}
+
 /// Renders Unicode Box Drawing (`U+2500..=U+257F`), Block Elements (`U+2580..=U+259F`),
 /// and Braille Patterns (`U+2800..=U+28FF`) with exact integer pixel alignment.
 ///
@@ -24,6 +42,9 @@ pub fn draw_box_char(
     ch: char,
     fg: Rgb,
 ) -> bool {
+    if w == 0 || h == 0 {
+        return true;
+    }
     let code = ch as u32;
     match code {
         0x2500..=0x257F => draw_box_drawing(canvas, x, y, w, h, scale, code, fg),
@@ -101,25 +122,42 @@ fn draw_box_drawing(
         return false;
     };
 
-    draw_junction(canvas, x, y, w, h, light, heavy, left, right, up, down, fg);
+    draw_junction(
+        canvas,
+        CellBox {
+            x,
+            y,
+            w,
+            h,
+            light,
+            heavy,
+        },
+        Arms {
+            left,
+            right,
+            up,
+            down,
+        },
+        fg,
+    );
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_junction(
-    canvas: &mut Canvas<'_>,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    light: usize,
-    heavy: usize,
-    left: Arm,
-    right: Arm,
-    up: Arm,
-    down: Arm,
-    fg: Rgb,
-) {
+fn draw_junction(canvas: &mut Canvas<'_>, cell: CellBox, arms: Arms, fg: Rgb) {
+    let CellBox {
+        x,
+        y,
+        w,
+        h,
+        light,
+        heavy,
+    } = cell;
+    let Arms {
+        left,
+        right,
+        up,
+        down,
+    } = arms;
     let cx = w.saturating_sub(light) / 2;
     let cy = h.saturating_sub(light) / 2;
     let hcx = w.saturating_sub(heavy) / 2;

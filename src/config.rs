@@ -1,5 +1,6 @@
 use std::env;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::term::color::{DEFAULT_BG, DEFAULT_FG, Rgb};
@@ -74,14 +75,23 @@ pub fn load_config_file(explicit_path: Option<&Path>) -> Result<AppConfig, Strin
 }
 
 fn read_bounded_config(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    // Open first and inspect `fstat` on the open FD + bounded `take` read (prevents TOCTOU).
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("path is not a regular file".to_string());
     }
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(format!("config file exceeds {MAX_CONFIG_FILE_BYTES} bytes"));
     }
-    fs::read_to_string(path).map_err(|e| e.to_string())
+    let mut text = String::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(format!("config file exceeds {MAX_CONFIG_FILE_BYTES} bytes"));
+    }
+    Ok(text)
 }
 
 /// Parses a zero-dependency `key = value` configuration document.

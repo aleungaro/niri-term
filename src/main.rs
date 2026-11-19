@@ -9,6 +9,7 @@ mod term;
 mod wayland;
 
 use std::process;
+use std::time::Instant;
 
 use smithay_client_toolkit::{
     activation::{ActivationState, RequestData},
@@ -140,6 +141,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         default_font_px: cfg.font_size,
         configured: false,
         dirty: true,
+        frame_pending: false,
         exit: false,
         keyboard: None,
         focused: false,
@@ -158,6 +160,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         topbar: TopbarTracker::with_initial_cwd(initial_cwd),
         fg_timer_armed: false,
         idle_poll_ticks_left: 0,
+        last_proc_poll: Some(Instant::now()),
     };
 
     while !app.exit {
@@ -169,7 +172,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
             break;
         }
 
-        if app.configured && app.dirty {
+        if app.configured && app.dirty && !app.frame_pending {
             app.draw();
             let _ = conn.flush();
         }

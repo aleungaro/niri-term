@@ -34,10 +34,7 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
     let default_bg = term.default_bg;
     let has_selection = term.selection.is_some_and(|s| !s.is_empty());
 
-    // 1. Clear full window surface to the configured terminal background color.
-    canvas.clear(default_bg);
-
-    // 2. Render flat top bar (left CWD, centered app/command, right scrollback badge).
+    // 1. Render flat top bar (paints full `0..topbar_h`), then clear terminal area below.
     let topbar_h = draw_topbar(
         canvas,
         font,
@@ -49,50 +46,75 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
             scale,
         },
     );
+    canvas.fill_rect(
+        0,
+        topbar_h,
+        canvas.width,
+        canvas.height.saturating_sub(topbar_h),
+        default_bg,
+    );
     let grid_origin_y = topbar_h + padding;
     let grid_origin_x = padding;
 
     let cell_w = font.cell_width;
     let cell_h = font.cell_height;
 
-    // 3. Pass 1: Non-default cell backgrounds + active mouse selection highlight.
+    // 2. Pass 1: Coalesced horizontal runs of non-default cell backgrounds & mouse selection.
+    let max_visible_cols = if grid_origin_x < canvas.width && cell_w > 0 {
+        term.cols
+            .min((canvas.width - grid_origin_x).div_ceil(cell_w))
+    } else {
+        0
+    };
     for row in 0..term.rows {
         let py = grid_origin_y + row * cell_h;
         if py >= canvas.height {
             break;
         }
         let row_cells = term.visible_row(row);
-        let col_limit = term.cols.min(row_cells.len());
+        let col_limit = max_visible_cols.min(row_cells.len());
+        let row_end_col = if has_selection {
+            max_visible_cols
+        } else {
+            col_limit
+        };
 
-        for (col, cell) in row_cells[..col_limit].iter().enumerate() {
-            let px = grid_origin_x + col * cell_w;
-            if px >= canvas.width {
-                break;
-            }
+        let mut run_start = 0usize;
+        let mut run_bg = default_bg;
+        for col in 0..row_end_col {
             let bg = if has_selection && term.is_screen_cell_selected(row, col) {
                 SELECTION_BG
-            } else {
+            } else if let Some(cell) = row_cells.get(col) {
                 cell.bg
+            } else {
+                default_bg
             };
-            if bg != default_bg {
-                canvas.fill_rect(px, py, cell_w, cell_h, bg);
+            if bg != run_bg {
+                if run_bg != default_bg {
+                    canvas.fill_rect(
+                        grid_origin_x + run_start * cell_w,
+                        py,
+                        (col - run_start) * cell_w,
+                        cell_h,
+                        run_bg,
+                    );
+                }
+                run_start = col;
+                run_bg = bg;
             }
         }
-
-        if has_selection && col_limit < term.cols {
-            for col in col_limit..term.cols {
-                let px = grid_origin_x + col * cell_w;
-                if px >= canvas.width {
-                    break;
-                }
-                if term.is_screen_cell_selected(row, col) {
-                    canvas.fill_rect(px, py, cell_w, cell_h, SELECTION_BG);
-                }
-            }
+        if run_bg != default_bg {
+            canvas.fill_rect(
+                grid_origin_x + run_start * cell_w,
+                py,
+                (row_end_col - run_start) * cell_w,
+                cell_h,
+                run_bg,
+            );
         }
     }
 
-    // 4. Contrast-aware cursor block (shifted down by `display_offset` when viewing scrollback).
+    // 3. Contrast-aware cursor block (shifted down by `display_offset` when viewing scrollback).
     let (cursor_bg, cursor_text_fg) = if default_bg.is_light() {
         (CURSOR_COLOR_DARK, DEFAULT_FG)
     } else {
@@ -112,22 +134,19 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
         }
     }
 
-    // 5. Pass 2: Procedural pixel-exact box/block/braille drawing or font glyph blitting.
+    // 4. Pass 2: Procedural pixel-exact box/block/braille drawing or font glyph blitting.
     for row in 0..term.rows {
         let cell_y = grid_origin_y + row * cell_h;
         if cell_y >= canvas.height {
             break;
         }
         let row_cells = term.visible_row(row);
-        let col_limit = term.cols.min(row_cells.len());
+        let col_limit = max_visible_cols.min(row_cells.len());
         for (col, cell) in row_cells[..col_limit].iter().enumerate() {
-            let cell_x = grid_origin_x + col * cell_w;
-            if cell_x >= canvas.width {
-                break;
-            }
             if cell.ch == ' ' || cell.ch == '\0' {
                 continue;
             }
+            let cell_x = grid_origin_x + col * cell_w;
 
             let fg = if cursor_visible
                 && params.focused
@@ -141,7 +160,9 @@ pub fn render_frame(canvas: &mut Canvas<'_>, font: &mut FontRenderer, params: Fr
                 cell.fg
             };
 
-            if !boxdraw::draw_box_char(canvas, cell_x, cell_y, cell_w, cell_h, scale, cell.ch, fg) {
+            if cell.ch < '\u{2500}'
+                || !boxdraw::draw_box_char(canvas, cell_x, cell_y, cell_w, cell_h, scale, cell.ch, fg)
+            {
                 font.draw_grid_char(canvas, cell_x, cell_y, cell.ch, fg);
             }
         }

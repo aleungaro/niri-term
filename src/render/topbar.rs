@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::term::color::{
-    TOPBAR_BG, TOPBAR_BORDER, TOPBAR_CWD_TEXT, TOPBAR_SCROLL_BADGE, TOPBAR_TEXT_ACTIVE,
+    Rgb, TOPBAR_BG, TOPBAR_BORDER, TOPBAR_CWD_TEXT, TOPBAR_SCROLL_BADGE, TOPBAR_TEXT_ACTIVE,
     TOPBAR_TEXT_IDLE,
 };
 
@@ -97,7 +97,17 @@ pub struct TopbarParams<'a> {
     pub scale: usize,
 }
 
+#[derive(Clone, Copy)]
+struct TextRunStyle {
+    start_y: usize,
+    char_w: usize,
+    baseline: isize,
+    font_px: f32,
+    color: Rgb,
+}
+
 /// Renders the minimal flat top bar: shortened CWD on the left, app/command centered, `[↑ N]` on right.
+/// Performs zero heap allocations per frame.
 pub fn draw_topbar(
     canvas: &mut Canvas<'_>,
     font: &mut FontRenderer,
@@ -127,24 +137,30 @@ pub fn draw_topbar(
     let content_h = bar_height.saturating_sub(border_px);
     let start_y = content_h.saturating_sub(char_h) / 2;
     let margin = 10 * scale;
+    let base_style = TextRunStyle {
+        start_y,
+        char_w,
+        baseline,
+        font_px,
+        color: TOPBAR_TEXT_IDLE,
+    };
 
     // 1. Right-aligned scrollback badge (`[↑ N]`) when viewing history.
     let badge_reserve_px = if params.scroll_offset > 0 {
-        let badge = format!("[↑ {}]", params.scroll_offset);
-        let badge_chars: Vec<char> = badge.chars().collect();
-        let badge_w = badge_chars.len() * char_w;
+        let mut badge_buf = [' '; 28];
+        let badge = format_scroll_badge(params.scroll_offset, &mut badge_buf);
+        let badge_w = badge.len() * char_w;
         if badge_w + margin * 2 < canvas.width {
             let bx = canvas.width - badge_w - margin;
-            draw_chars(
+            draw_text_iter(
                 canvas,
                 font,
                 bx,
-                start_y,
-                char_w,
-                baseline,
-                font_px,
-                &badge_chars,
-                TOPBAR_SCROLL_BADGE,
+                badge.iter().copied(),
+                TextRunStyle {
+                    color: TOPBAR_SCROLL_BADGE,
+                    ..base_style
+                },
             );
             (badge_w + margin * 2) * 2
         } else {
@@ -160,135 +176,184 @@ pub fn draw_topbar(
     }
 
     // 2. Centered app name (`niri-term`) or active foreground command (`nvim`, `cargo`, ...).
-    let label_chars: Vec<char> = params.label.chars().collect();
-    let display_label: Vec<char> = if label_chars.len() > max_center_chars {
-        let mut truncated: Vec<char> = label_chars
-            .into_iter()
-            .take(max_center_chars.saturating_sub(1))
-            .collect();
-        truncated.push('…');
-        truncated
-    } else {
-        label_chars
-    };
-
-    let text_w = display_label.len() * char_w;
+    let label_len = params.label.chars().count();
+    let truncated = label_len > max_center_chars;
+    let display_len = label_len.min(max_center_chars);
+    let text_w = display_len * char_w;
     let center_x = (canvas.width.saturating_sub(text_w)) / 2;
-    let label_color = if params.has_active_command {
-        TOPBAR_TEXT_ACTIVE
-    } else {
-        TOPBAR_TEXT_IDLE
+    let label_style = TextRunStyle {
+        color: if params.has_active_command {
+            TOPBAR_TEXT_ACTIVE
+        } else {
+            TOPBAR_TEXT_IDLE
+        },
+        ..base_style
     };
-    draw_chars(
-        canvas,
-        font,
-        center_x,
-        start_y,
-        char_w,
-        baseline,
-        font_px,
-        &display_label,
-        label_color,
-    );
+    if truncated {
+        let keep = max_center_chars.saturating_sub(1);
+        draw_text_iter(
+            canvas,
+            font,
+            center_x,
+            params.label.chars().take(keep).chain(std::iter::once('…')),
+            label_style,
+        );
+    } else {
+        draw_text_iter(canvas, font, center_x, params.label.chars(), label_style);
+    }
 
     // 3. Left-aligned working directory (smart-shortened so it never collides with centered title).
     if let Some(cwd) = params.cwd {
         let left_budget_px = center_x.saturating_sub(margin + 12 * scale);
         let max_cwd_chars = left_budget_px / char_w;
         if max_cwd_chars >= 3 {
-            let shortened = shorten_cwd(cwd, max_cwd_chars);
-            let cwd_chars: Vec<char> = shortened.chars().collect();
-            draw_chars(
-                canvas,
-                font,
-                margin,
-                start_y,
-                char_w,
-                baseline,
-                font_px,
-                &cwd_chars,
-                TOPBAR_CWD_TEXT,
-            );
+            let cwd_style = TextRunStyle {
+                color: TOPBAR_CWD_TEXT,
+                ..base_style
+            };
+            if cwd.chars().count() <= max_cwd_chars {
+                draw_text_iter(canvas, font, margin, cwd.chars(), cwd_style);
+            } else {
+                let mut cwd_buf = [' '; 256];
+                let len = shorten_cwd_into(cwd, max_cwd_chars, &mut cwd_buf);
+                draw_text_iter(canvas, font, margin, cwd_buf[..len].iter().copied(), cwd_style);
+            }
         }
     }
 
     bar_height
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_chars(
+fn draw_text_iter(
     canvas: &mut Canvas<'_>,
     font: &mut FontRenderer,
     start_x: usize,
-    start_y: usize,
-    char_w: usize,
-    baseline: isize,
-    font_px: f32,
-    chars: &[char],
-    color: crate::term::color::Rgb,
+    chars: impl IntoIterator<Item = char>,
+    style: TextRunStyle,
 ) {
-    for (i, &ch) in chars.iter().enumerate() {
+    for (i, ch) in chars.into_iter().enumerate() {
         if ch != ' ' {
             font.draw_char_with_metrics(
                 canvas,
-                start_x + i * char_w,
-                start_y,
-                baseline,
-                font_px,
+                start_x + i * style.char_w,
+                style.start_y,
+                style.baseline,
+                style.font_px,
                 ch,
-                color,
+                style.color,
             );
         }
     }
 }
 
+fn format_scroll_badge(mut offset: usize, buf: &mut [char; 28]) -> &[char] {
+    let mut digits = [0u8; 20];
+    let mut dlen = 0usize;
+    if offset == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while offset > 0 && dlen < digits.len() {
+            digits[dlen] = b'0' + (offset % 10) as u8;
+            offset /= 10;
+            dlen += 1;
+        }
+    }
+
+    buf[0] = '[';
+    buf[1] = '↑';
+    buf[2] = ' ';
+    let mut pos = 3;
+    for &d in digits[..dlen].iter().rev() {
+        buf[pos] = d as char;
+        pos += 1;
+    }
+    buf[pos] = ']';
+    pos += 1;
+    &buf[..pos]
+}
+
+fn visit_abbreviated_cwd(path: &str, mut f: impl FnMut(char)) {
+    let leading_slash = path.starts_with('/');
+    let part_count = path.split('/').filter(|s| !s.is_empty()).count();
+    if part_count < 2 {
+        for c in path.chars() {
+            f(c);
+        }
+        return;
+    }
+
+    if leading_slash {
+        f('/');
+    }
+    for (idx, part) in path.split('/').filter(|s| !s.is_empty()).enumerate() {
+        if idx > 0 {
+            f('/');
+        }
+        let is_last = idx + 1 == part_count;
+        if is_last || part == "~" {
+            for c in part.chars() {
+                f(c);
+            }
+        } else if let Some(first) = part.chars().next() {
+            f(first);
+        }
+    }
+}
+
+/// Zero-allocation directory shortener writing into a caller-provided stack buffer.
+fn shorten_cwd_into(path: &str, max_chars: usize, out: &mut [char]) -> usize {
+    let limit = max_chars.min(out.len());
+    if limit == 0 {
+        return 0;
+    }
+
+    let raw_len = path.chars().count();
+    if raw_len <= limit {
+        for (slot, c) in out.iter_mut().zip(path.chars()) {
+            *slot = c;
+        }
+        return raw_len;
+    }
+
+    let mut cand_len = 0usize;
+    visit_abbreviated_cwd(path, |_| cand_len += 1);
+
+    if cand_len <= limit {
+        let mut idx = 0usize;
+        visit_abbreviated_cwd(path, |c| {
+            if idx < limit {
+                out[idx] = c;
+                idx += 1;
+            }
+        });
+        idx
+    } else if limit == 1 {
+        out[0] = '…';
+        1
+    } else {
+        let skip = cand_len - (limit - 1);
+        out[0] = '…';
+        let mut seen = 0usize;
+        let mut idx = 1usize;
+        visit_abbreviated_cwd(path, |c| {
+            if seen >= skip && idx < limit {
+                out[idx] = c;
+                idx += 1;
+            }
+            seen += 1;
+        });
+        idx
+    }
+}
+
 /// Fits a directory path into `max_chars` by abbreviating intermediate segments first
 /// (`~/Projects/niri-term/src` -> `~/P/n/src`), then left-truncating with `…` if still wide.
+#[cfg(test)]
 pub fn shorten_cwd(path: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if path.chars().count() <= max_chars {
-        return path.to_string();
-    }
-
-    let leading_slash = path.starts_with('/');
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let candidate = if parts.len() >= 2 {
-        let mut out = String::new();
-        if leading_slash {
-            out.push('/');
-        }
-        for (idx, part) in parts.iter().enumerate() {
-            if idx > 0 {
-                out.push('/');
-            }
-            let is_last = idx + 1 == parts.len();
-            if is_last || *part == "~" {
-                out.push_str(part);
-            } else if let Some(first) = part.chars().next() {
-                out.push(first);
-            }
-        }
-        out
-    } else {
-        path.to_string()
-    };
-
-    let chars: Vec<char> = candidate.chars().collect();
-    if chars.len() <= max_chars {
-        candidate
-    } else if max_chars == 1 {
-        "…".to_string()
-    } else {
-        let tail_start = chars.len() - (max_chars - 1);
-        let mut out = String::with_capacity(max_chars + 3);
-        out.push('…');
-        for &c in &chars[tail_start..] {
-            out.push(c);
-        }
-        out
-    }
+    let mut buf = [' '; 256];
+    let len = shorten_cwd_into(path, max_chars, &mut buf);
+    buf[..len].iter().collect()
 }
 
 #[cfg(test)]

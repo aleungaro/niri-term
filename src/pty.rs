@@ -193,36 +193,48 @@ impl Pty {
         }
     }
 
-    /// Returns the sanitized name of the active foreground console command, or `None` when idle.
-    pub fn foreground_command(&self) -> Option<String> {
+    /// Captures both the active foreground command (if any) and sanitized working directory
+    /// using a single `tcgetpgrp` syscall and session-verified `/proc` reads.
+    pub fn foreground_snapshot(&self) -> (Option<String>, Option<String>) {
         // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if fg_pgrp <= 0 || fg_pgrp == self.child_pid {
-            return None;
-        }
 
-        if let Ok(comm) = fs::read_to_string(format!("/proc/{fg_pgrp}/comm")) {
-            let clean = sanitize_label(&comm);
-            if !clean.is_empty() {
-                return Some(clean);
+        let (cmd, cwd_pid) = if fg_pgrp > 0 && fg_pgrp != self.child_pid {
+            if let Some(comm) = read_session_comm(fg_pgrp, self.child_pid) {
+                (Some(comm), fg_pgrp)
+            } else if let Some((pid, comm)) = find_process_in_pgrp(fg_pgrp, self.child_pid) {
+                (Some(comm), pid)
+            } else {
+                (None, self.child_pid)
             }
-        }
+        } else {
+            (None, self.child_pid)
+        };
 
-        // Pipeline fallback: find an active member in the same PTY session (`sid == child_pid`).
-        find_process_in_pgrp(fg_pgrp, self.child_pid)
+        let cwd = self.read_display_cwd(cwd_pid).or_else(|| {
+            if cwd_pid != self.child_pid {
+                self.read_display_cwd(self.child_pid)
+            } else {
+                None
+            }
+        });
+
+        (cmd, cwd)
     }
 
     /// Returns the sanitized working directory of the foreground process (or login shell),
     /// with `$HOME` shortened to `~`.
     pub fn working_directory(&self) -> Option<String> {
-        // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
-        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        self.foreground_snapshot().1
+    }
 
-        let path = (fg_pgrp > 0)
-            .then(|| fs::read_link(format!("/proc/{fg_pgrp}/cwd")).ok())
-            .flatten()
-            .or_else(|| fs::read_link(format!("/proc/{}/cwd", self.child_pid)).ok())?;
+    #[cfg(test)]
+    pub fn foreground_command(&self) -> Option<String> {
+        self.foreground_snapshot().0
+    }
 
+    fn read_display_cwd(&self, pid: libc::pid_t) -> Option<String> {
+        let path = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
         let raw = path.to_string_lossy();
         let formatted = format_display_cwd(&raw, self.home_dir.as_deref());
         if formatted.is_empty() {
@@ -236,20 +248,32 @@ impl Pty {
 /// Replaces a matching `$HOME` directory prefix with `~` and strips control/Bidi characters.
 pub fn format_display_cwd(raw_path: &str, home_dir: Option<&str>) -> String {
     const MAX_PATH_CHARS: usize = 256;
-    let shortened = match home_dir {
-        Some(home) if raw_path == home => "~".to_string(),
-        Some(home) => match raw_path.strip_prefix(home) {
-            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-            _ => raw_path.to_string(),
+    let trimmed = raw_path.trim();
+    let (prefix_tilde, rest) = match home_dir {
+        Some(home) if trimmed == home => (true, ""),
+        Some(home) => match trimmed.strip_prefix(home) {
+            Some(tail) if tail.starts_with('/') => (true, tail),
+            _ => (false, trimmed),
         },
-        None => raw_path.to_string(),
+        None => (false, trimmed),
     };
-    shortened
-        .trim()
-        .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_override(c))
-        .take(MAX_PATH_CHARS)
-        .collect()
+
+    let mut out = String::with_capacity((usize::from(prefix_tilde) + rest.len()).min(MAX_PATH_CHARS));
+    let mut count = 0usize;
+    if prefix_tilde {
+        out.push('~');
+        count += 1;
+    }
+    for c in rest.chars() {
+        if count >= MAX_PATH_CHARS {
+            break;
+        }
+        if !c.is_control() && !is_bidi_override(c) {
+            out.push(c);
+            count += 1;
+        }
+    }
+    out
 }
 
 /// Sanitizes untrusted process or terminal labels by stripping control & Unicode Bidi characters.
@@ -288,7 +312,39 @@ fn build_child_env() -> Vec<CString> {
     vars
 }
 
-fn find_process_in_pgrp(target_pgrp: libc::pid_t, session_id: libc::pid_t) -> Option<String> {
+/// Parses `/proc/<pid>/stat` (`pid (comm) state ppid pgrp session ...`) safely even when
+/// `comm` contains spaces or nested parentheses.
+fn parse_proc_stat(stat: &str) -> Option<(&str, libc::pid_t, libc::pid_t)> {
+    let open_paren = stat.find('(')?;
+    let close_paren = stat.rfind(')')?;
+    if close_paren <= open_paren {
+        return None;
+    }
+    let comm = &stat[open_paren + 1..close_paren];
+    let after = stat.get(close_paren + 2..)?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
+    let sid: libc::pid_t = fields.next()?.parse().ok()?;
+    Some((comm, pgrp, sid))
+}
+
+/// Reads `comm` for `pid` only if it belongs to `expected_sid` (prevents PID-reuse spoofing).
+fn read_session_comm(pid: libc::pid_t, expected_sid: libc::pid_t) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (comm, _pgrp, sid) = parse_proc_stat(&stat)?;
+    if sid != expected_sid {
+        return None;
+    }
+    let clean = sanitize_label(comm);
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn find_process_in_pgrp(
+    target_pgrp: libc::pid_t,
+    session_id: libc::pid_t,
+) -> Option<(libc::pid_t, String)> {
     let entries = fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -298,24 +354,19 @@ fn find_process_in_pgrp(target_pgrp: libc::pid_t, session_id: libc::pid_t) -> Op
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid_str}/stat")) else {
             continue;
         };
-        // `/proc/<pid>/stat`: `pid (comm) state ppid pgrp session ...`
-        let Some(close_paren) = stat.rfind(')') else {
+        let Some((comm, pgrp, sid)) = parse_proc_stat(&stat) else {
             continue;
         };
-        let open_paren = stat.find('(')?;
-        let after = stat.get(close_paren + 2..)?;
-        let mut fields = after.split_whitespace();
-        let _state = fields.next()?;
-        let _ppid = fields.next()?;
-        let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
-        let sid: libc::pid_t = fields.next()?.parse().ok()?;
         if pgrp == target_pgrp && sid == session_id {
-            let clean = sanitize_label(&stat[open_paren + 1..close_paren]);
+            let clean = sanitize_label(comm);
             if !clean.is_empty() {
-                return Some(clean);
+                return Some((pid, clean));
             }
         }
     }
@@ -396,5 +447,12 @@ mod tests {
         let _ = pty.read(&mut drain);
 
         assert_eq!(pty.working_directory().as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parentheses() {
+        let stat = "1234 (Web (Content)) S 1000 1234 999 0 -1";
+        assert_eq!(parse_proc_stat(stat), Some(("Web (Content)", 1234, 999)));
+        assert_eq!(parse_proc_stat("malformed"), None);
     }
 }

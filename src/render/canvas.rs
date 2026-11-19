@@ -17,6 +17,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Fills the entire surface with a solid color using slice-wide 32-bit stores (`rep stosd` / AVX2).
+    #[cfg(test)]
     #[inline]
     pub fn clear(&mut self, color: Rgb) {
         let px = color.to_argb8888().to_le_bytes();
@@ -27,14 +28,18 @@ impl<'a> Canvas<'a> {
     /// Draws a solid axis-aligned rectangle using contiguous row slice fills.
     #[inline]
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
-        let x_end = (x + w).min(self.width);
-        let y_end = (y + h).min(self.height);
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.height);
         if x >= x_end || y >= y_end {
             return;
         }
 
         let px = color.to_argb8888().to_le_bytes();
         let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        if x == 0 && x_end == self.width {
+            pixels[y * self.width..y_end * self.width].fill(px);
+            return;
+        }
         for py in y..y_end {
             let row_start = py * self.width;
             pixels[row_start + x..row_start + x_end].fill(px);
@@ -58,8 +63,8 @@ impl<'a> Canvas<'a> {
             self.fill_rect(x, y, w, h, color);
             return;
         }
-        let x_end = (x + w).min(self.width);
-        let y_end = (y + h).min(self.height);
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.height);
         if x >= x_end || y >= y_end {
             return;
         }
@@ -90,6 +95,8 @@ impl<'a> Canvas<'a> {
     }
 
     /// Alpha-blends an 8-bit coverage bitmap (glyph mask) onto the canvas without integer division.
+    /// Pre-clips source and destination bounds outside the loops so the inner pixel blend is
+    /// branch-minimal and bounds-check-free.
     pub fn blend_bitmap(
         &mut self,
         x0: isize,
@@ -101,28 +108,41 @@ impl<'a> Canvas<'a> {
     ) {
         let width = self.width;
         let height = self.height;
-        let solid_px = [fg.2, fg.1, fg.0, 0xFF];
+        if bmp_w == 0 || bmp_h == 0 || width == 0 || height == 0 {
+            return;
+        }
+
         let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        let eff_height = height.min(pixels.len() / width);
+        let max_rows = bmp_h.min(bitmap.len() / bmp_w);
 
-        for row in 0..bmp_h {
-            let py = y0 + row as isize;
-            if py < 0 || py >= height as isize {
-                continue;
-            }
-            let dst_row = (py as usize) * width;
-            let bmp_row = row * bmp_w;
+        let row_start = y0.saturating_neg().max(0) as usize;
+        let row_end = (eff_height as isize)
+            .saturating_sub(y0)
+            .clamp(0, max_rows as isize) as usize;
+        let col_start = x0.saturating_neg().max(0) as usize;
+        let col_end = (width as isize)
+            .saturating_sub(x0)
+            .clamp(0, bmp_w as isize) as usize;
+        if row_start >= row_end || col_start >= col_end {
+            return;
+        }
 
-            for col in 0..bmp_w {
-                let alpha = bitmap[bmp_row + col];
+        let solid_px = [fg.2, fg.1, fg.0, 0xFF];
+        let span = col_end - col_start;
+        let dst_x_start = (x0 + col_start as isize) as usize;
+
+        for row in row_start..row_end {
+            let py = (y0 + row as isize) as usize;
+            let dst_base = py * width + dst_x_start;
+            let bmp_base = row * bmp_w + col_start;
+            let dst_slice = &mut pixels[dst_base..dst_base + span];
+            let src_slice = &bitmap[bmp_base..bmp_base + span];
+
+            for (dst, &alpha) in dst_slice.iter_mut().zip(src_slice) {
                 if alpha == 0 {
                     continue;
                 }
-                let px = x0 + col as isize;
-                if px < 0 || px >= width as isize {
-                    continue;
-                }
-
-                let dst = &mut pixels[dst_row + px as usize];
                 if alpha == 255 {
                     *dst = solid_px;
                 } else {
@@ -138,9 +158,39 @@ impl<'a> Canvas<'a> {
     }
 }
 
-/// Exact division by 255 for `v` in `0..=65025` (`(v + 1 + (v >> 8)) >> 8`), avoiding hardware `div`.
+/// Exact division by 255 for `v` in `0..=65025` (`(v + 128 + ((v + 128) >> 8)) >> 8`), avoiding hardware `div`.
 #[inline(always)]
 const fn fast_div255(v: u32) -> u8 {
     let t = v + 128;
     ((t + (t >> 8)) >> 8) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_bitmap_clips_safely_on_all_edges() {
+        let mut raw = vec![0u8; 8 * 8 * 4];
+        let mut canvas = Canvas::new(&mut raw, 8, 8);
+        canvas.clear(Rgb(0, 0, 0));
+
+        let mask = [255u8; 4 * 4];
+        let white = Rgb(0xFF, 0xFF, 0xFF);
+        // Partially off top-left
+        canvas.blend_bitmap(-2, -2, 4, 4, &mask, white);
+        // Partially off bottom-right
+        canvas.blend_bitmap(6, 6, 4, 4, &mask, white);
+        // Completely off-screen
+        canvas.blend_bitmap(-20, 20, 4, 4, &mask, white);
+        canvas.blend_bitmap(100, -100, 4, 4, &mask, white);
+
+        let lit = canvas
+            .bytes
+            .chunks_exact(4)
+            .filter(|px| *px == [0xFF, 0xFF, 0xFF, 0xFF])
+            .count();
+        // 2x2 top-left + 2x2 bottom-right = 8 pixels
+        assert_eq!(lit, 8);
+    }
 }

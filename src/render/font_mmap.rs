@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::File;
 
 use memmap2::Mmap;
 
@@ -11,14 +11,15 @@ pub struct MappedFont {
 
 impl MappedFont {
     pub fn open(path: &str) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
+        // Open first and inspect `fstat` on the open FD to avoid a stat-then-open TOCTOU race.
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
             return None;
         }
-        let file = File::open(path).ok()?;
         // SAFETY: `file` is a verified regular, non-empty read-only font file (`<= 64 MiB`),
         // mapped privately (`MAP_PRIVATE`, `PROT_READ`). System font files in `/usr/share/fonts`
-        // are immutable during normal operation (`package upgrades` unlink and replace inodes).
+        // are immutable during normal operation (package upgrades unlink and replace inodes).
         let mmap = unsafe { Mmap::map(&file).ok()? };
         Some(Self { mmap })
     }
