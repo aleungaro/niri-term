@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::mem;
 use std::process::Command;
 
 use ttf_parser::{Face, GlyphId};
@@ -8,10 +9,12 @@ use crate::term::color::Rgb;
 
 use super::canvas::Canvas;
 use super::font_mmap::MappedFont;
-use super::raster::{RasterizedGlyph, rasterize_glyph};
+use super::raster::{RasterizedGlyph, empty_glyph, rasterize_glyph};
 
-/// Maximum cached glyph bitmaps before eviction (prevents unbounded RAM on random Unicode streams).
-const MAX_CACHED_GLYPHS: usize = 4096;
+/// Strict 2 MiB ceiling across the 2-generation (`hot` + `cold`) non-ASCII/UI glyph cache.
+const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const ASCII_FIRST: usize = 0x20;
+const ASCII_COUNT: usize = 95; // Printable ASCII 0x20..=0x7E
 const FALLBACK_FONT_PATH: &str = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf";
 
 enum FallbackFont {
@@ -20,18 +23,100 @@ enum FallbackFont {
     Unavailable,
 }
 
-/// Manages memory-mapped TrueType parsing, cached DPI metrics, and lazy glyph rasterization.
+/// Optional synthetic glyph styling applied during bitmap blitting (zero extra cache memory).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlyphStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub bold_dx: usize,
+}
+
+/// Per-frame glyph drawing session that lazily parses the primary TrueType `Face` at most once
+/// across all cache misses in a frame, while providing O(1) direct-indexed ASCII lookups.
+pub struct GlyphBatch<'a> {
+    primary_bytes: &'a [u8],
+    primary_face: Option<Face<'a>>,
+    fallback: &'a mut FallbackFont,
+    px: f32,
+    baseline: isize,
+    ascii_cache: &'a mut [Option<RasterizedGlyph>; ASCII_COUNT],
+    hot_cache: &'a mut HashMap<(char, u16), RasterizedGlyph>,
+    cold_cache: &'a mut HashMap<(char, u16), RasterizedGlyph>,
+    hot_bytes: &'a mut usize,
+    cold_bytes: &'a mut usize,
+    max_cache_bytes: usize,
+}
+
+impl<'a> GlyphBatch<'a> {
+    /// Draws a grid character at `(cell_x, cell_y)` with optional bold/italic styling.
+    pub fn draw_grid_char_styled(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        cell_x: usize,
+        cell_y: usize,
+        ch: char,
+        fg: Rgb,
+        style: GlyphStyle,
+    ) {
+        let baseline = self.baseline;
+        let glyph = self.grid_glyph(ch);
+        blit_glyph(canvas, cell_x, cell_y, baseline, glyph, fg, style);
+    }
+
+    fn grid_glyph(&mut self, ch: char) -> &RasterizedGlyph {
+        if (' '..='~').contains(&ch) {
+            let idx = (ch as usize) - ASCII_FIRST;
+            let primary_face = &mut self.primary_face;
+            let primary_bytes = self.primary_bytes;
+            let fallback = &mut *self.fallback;
+            let px = self.px;
+            return self.ascii_cache[idx].get_or_insert_with(|| {
+                let face = ensure_primary_face(primary_face, primary_bytes);
+                rasterize_with_face(face, fallback, ch, px)
+            });
+        }
+
+        let key = (ch, px_key(self.px));
+        if !self.hot_cache.contains_key(&key) {
+            let glyph = if let Some(promoted) = self.cold_cache.remove(&key) {
+                *self.cold_bytes = self.cold_bytes.saturating_sub(glyph_bytes(&promoted));
+                promoted
+            } else {
+                let primary_face = ensure_primary_face(&mut self.primary_face, self.primary_bytes);
+                rasterize_with_face(primary_face, self.fallback, ch, self.px)
+            };
+            insert_hot(
+                self.hot_cache,
+                self.cold_cache,
+                self.hot_bytes,
+                self.cold_bytes,
+                self.max_cache_bytes,
+                key,
+                glyph,
+            );
+        }
+        self.hot_cache.entry(key).or_insert_with(empty_glyph)
+    }
+}
+
+/// Manages memory-mapped TrueType parsing, cached DPI metrics, direct-indexed ASCII cache,
+/// and a byte-budgeted 2-generation (`hot` + `cold`) glyph bitmap cache.
 pub struct FontRenderer {
     primary: MappedFont,
     fallback: FallbackFont,
     base_px: f32,
-    scale: i32,
+    scale_120: u32,
     px: f32,
     pub cell_width: usize,
     pub cell_height: usize,
     baseline: isize,
     metrics_cache: HashMap<u16, (usize, usize, isize)>,
-    cache: HashMap<(char, u16), RasterizedGlyph>,
+    ascii_cache: Box<[Option<RasterizedGlyph>; ASCII_COUNT]>,
+    hot_cache: HashMap<(char, u16), RasterizedGlyph>,
+    cold_cache: HashMap<(char, u16), RasterizedGlyph>,
+    hot_bytes: usize,
+    cold_bytes: usize,
+    max_cache_bytes: usize,
 }
 
 impl FontRenderer {
@@ -48,22 +133,28 @@ impl FontRenderer {
             primary,
             fallback: FallbackFont::Unloaded,
             base_px,
-            scale: 1,
+            scale_120: 120,
             px: base_px,
             cell_width: 9,
             cell_height: 18,
             baseline: 14,
             metrics_cache: HashMap::new(),
-            cache: HashMap::new(),
+            ascii_cache: Box::new(std::array::from_fn(|_| None)),
+            hot_cache: HashMap::new(),
+            cold_cache: HashMap::new(),
+            hot_bytes: 0,
+            cold_bytes: 0,
+            max_cache_bytes: MAX_CACHE_BYTES,
         };
         renderer.recompute_metrics();
         Ok(renderer)
     }
 
-    pub fn set_scale(&mut self, scale: i32) {
-        let scale = scale.max(1);
-        if self.scale != scale {
-            self.scale = scale;
+    /// Sets fractional scale in 1/120th increments (120 = 1.0x, 150 = 1.25x, 180 = 1.5x, 240 = 2.0x).
+    pub fn set_scale_120(&mut self, scale_120: u32) {
+        let scale_120 = scale_120.clamp(120, 960);
+        if self.scale_120 != scale_120 {
+            self.scale_120 = scale_120;
             self.recompute_metrics();
         }
     }
@@ -79,9 +170,32 @@ impl FontRenderer {
         self.base_px
     }
 
+    /// Starts a per-frame glyph rendering batch sharing a single lazily-parsed primary `Face`.
+    pub fn begin_frame(&mut self) -> GlyphBatch<'_> {
+        GlyphBatch {
+            primary_bytes: self.primary.as_bytes(),
+            primary_face: None,
+            fallback: &mut self.fallback,
+            px: self.px,
+            baseline: self.baseline,
+            ascii_cache: &mut self.ascii_cache,
+            hot_cache: &mut self.hot_cache,
+            cold_cache: &mut self.cold_cache,
+            hot_bytes: &mut self.hot_bytes,
+            cold_bytes: &mut self.cold_bytes,
+            max_cache_bytes: self.max_cache_bytes,
+        }
+    }
+
     fn recompute_metrics(&mut self) {
-        self.px = self.base_px * (self.scale as f32);
-        self.cache.clear();
+        self.px = self.base_px * (self.scale_120 as f32 / 120.0);
+        for slot in self.ascii_cache.iter_mut() {
+            *slot = None;
+        }
+        self.hot_cache.clear();
+        self.cold_cache.clear();
+        self.hot_bytes = 0;
+        self.cold_bytes = 0;
         self.metrics_cache.clear();
 
         let (cell_w, cell_h, baseline) = self.metrics_for_px(self.px);
@@ -91,7 +205,7 @@ impl FontRenderer {
     }
 
     pub fn metrics_for_px(&mut self, px: f32) -> (usize, usize, isize) {
-        let key = (px * 10.0).round() as u16;
+        let key = px_key(px);
         if let Some(&cached) = self.metrics_cache.get(&key) {
             return cached;
         }
@@ -101,18 +215,29 @@ impl FontRenderer {
     }
 
     fn glyph_at(&mut self, ch: char, px: f32) -> &RasterizedGlyph {
-        let key = (ch, (px * 10.0).round() as u16);
-        if self.cache.len() >= MAX_CACHED_GLYPHS && !self.cache.contains_key(&key) {
-            self.cache.clear();
+        let key = (ch, px_key(px));
+        if !self.hot_cache.contains_key(&key) {
+            let glyph = if let Some(promoted) = self.cold_cache.remove(&key) {
+                self.cold_bytes = self.cold_bytes.saturating_sub(glyph_bytes(&promoted));
+                promoted
+            } else {
+                rasterize_uncached(self.primary.as_bytes(), &mut self.fallback, ch, px)
+            };
+            insert_hot(
+                &mut self.hot_cache,
+                &mut self.cold_cache,
+                &mut self.hot_bytes,
+                &mut self.cold_bytes,
+                self.max_cache_bytes,
+                key,
+                glyph,
+            );
         }
-        let primary_bytes = self.primary.as_bytes();
-        let fallback = &mut self.fallback;
-        self.cache
-            .entry(key)
-            .or_insert_with(|| rasterize_uncached(primary_bytes, fallback, ch, px))
+        self.hot_cache.entry(key).or_insert_with(empty_glyph)
     }
 
     /// Draws a single character cell using the active terminal grid font size.
+    #[cfg(test)]
     pub fn draw_grid_char(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -121,9 +246,8 @@ impl FontRenderer {
         ch: char,
         fg: Rgb,
     ) {
-        let px = self.px;
-        let baseline = self.baseline;
-        self.draw_char_with_metrics(canvas, cell_x, cell_y, baseline, px, ch, fg);
+        let mut batch = self.begin_frame();
+        batch.draw_grid_char_styled(canvas, cell_x, cell_y, ch, fg, GlyphStyle::default());
     }
 
     /// Draws a character at an explicit pixel size and baseline (used by UI chrome like the top bar).
@@ -138,14 +262,89 @@ impl FontRenderer {
         fg: Rgb,
     ) {
         let glyph = self.glyph_at(ch, px);
-        if glyph.width == 0 || glyph.height == 0 {
-            return;
-        }
-        let x0 = cell_x as isize + glyph.xmin as isize;
-        let y0 = cell_y as isize + baseline - glyph.height as isize - glyph.ymin as isize;
-
-        canvas.blend_bitmap(x0, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+        blit_glyph(
+            canvas,
+            cell_x,
+            cell_y,
+            baseline,
+            glyph,
+            fg,
+            GlyphStyle::default(),
+        );
     }
+}
+
+#[inline]
+fn px_key(px: f32) -> u16 {
+    (px * 10.0).round().clamp(0.0, u16::MAX as f32) as u16
+}
+
+#[inline]
+fn glyph_bytes(glyph: &RasterizedGlyph) -> usize {
+    glyph.bitmap.len() + size_of::<RasterizedGlyph>()
+}
+
+fn insert_hot(
+    hot_cache: &mut HashMap<(char, u16), RasterizedGlyph>,
+    cold_cache: &mut HashMap<(char, u16), RasterizedGlyph>,
+    hot_bytes: &mut usize,
+    cold_bytes: &mut usize,
+    max_cache_bytes: usize,
+    key: (char, u16),
+    glyph: RasterizedGlyph,
+) {
+    let gbytes = glyph_bytes(&glyph);
+    let half_budget = (max_cache_bytes / 2).max(1);
+    if (*hot_bytes >= half_budget || hot_bytes.saturating_add(gbytes) > half_budget)
+        && !hot_cache.is_empty()
+    {
+        *cold_cache = mem::take(hot_cache);
+        *cold_bytes = *hot_bytes;
+        *hot_bytes = 0;
+    }
+    *hot_bytes = hot_bytes.saturating_add(gbytes);
+    hot_cache.insert(key, glyph);
+}
+
+#[inline]
+fn blit_glyph(
+    canvas: &mut Canvas<'_>,
+    cell_x: usize,
+    cell_y: usize,
+    baseline: isize,
+    glyph: &RasterizedGlyph,
+    fg: Rgb,
+    style: GlyphStyle,
+) {
+    if glyph.width == 0 || glyph.height == 0 {
+        return;
+    }
+    let x0 = cell_x as isize + glyph.xmin as isize;
+    let y0 = cell_y as isize + baseline - glyph.height as isize - glyph.ymin as isize;
+
+    if style.italic {
+        canvas.blend_bitmap_italic(x0, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+        if style.bold {
+            let dx = style.bold_dx.max(1) as isize;
+            canvas.blend_bitmap_italic(x0 + dx, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+        }
+    } else {
+        canvas.blend_bitmap(x0, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+        if style.bold {
+            let dx = style.bold_dx.max(1) as isize;
+            canvas.blend_bitmap(x0 + dx, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+        }
+    }
+}
+
+fn ensure_primary_face<'a, 'b>(
+    slot: &'b mut Option<Face<'a>>,
+    primary_bytes: &'a [u8],
+) -> Option<&'b Face<'a>> {
+    if slot.is_none() {
+        *slot = Face::parse(primary_bytes, 0).ok();
+    }
+    slot.as_ref()
 }
 
 fn compute_face_metrics(font_bytes: &[u8], px: f32) -> (usize, usize, isize) {
@@ -176,15 +375,27 @@ fn rasterize_uncached(
     ch: char,
     px: f32,
 ) -> RasterizedGlyph {
-    if let Ok(primary) = Face::parse(primary_bytes, 0) {
-        if let Some(gid) = primary.glyph_index(ch) {
-            return rasterize_glyph(&primary, gid, px);
+    let primary = Face::parse(primary_bytes, 0).ok();
+    rasterize_with_face(primary.as_ref(), fallback, ch, px)
+}
+
+fn rasterize_with_face(
+    primary: Option<&Face<'_>>,
+    fallback: &mut FallbackFont,
+    ch: char,
+    px: f32,
+) -> RasterizedGlyph {
+    if let Some(face) = primary {
+        if let Some(gid) = face.glyph_index(ch) {
+            return rasterize_glyph(face, gid, px);
         }
     }
 
     if matches!(fallback, FallbackFont::Unloaded) {
         *fallback = match MappedFont::open(FALLBACK_FONT_PATH) {
-            Some(mapped) if Face::parse(mapped.as_bytes(), 0).is_ok() => FallbackFont::Loaded(mapped),
+            Some(mapped) if Face::parse(mapped.as_bytes(), 0).is_ok() => {
+                FallbackFont::Loaded(mapped)
+            }
             _ => FallbackFont::Unavailable,
         };
     }
@@ -197,17 +408,11 @@ fn rasterize_uncached(
         }
     }
 
-    if let Ok(primary) = Face::parse(primary_bytes, 0) {
-        return rasterize_glyph(&primary, GlyphId(0), px);
+    if let Some(face) = primary {
+        return rasterize_glyph(face, GlyphId(0), px);
     }
 
-    RasterizedGlyph {
-        xmin: 0,
-        ymin: 0,
-        width: 0,
-        height: 0,
-        bitmap: Box::default(),
-    }
+    empty_glyph()
 }
 
 fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, String> {
@@ -265,6 +470,109 @@ mod tests {
         assert!(o.width >= 8 && o.height >= 12);
         let center_idx = (o.height / 2) * o.width + (o.width / 2);
         assert_eq!(o.bitmap[center_idx], 0, "expected hollow counter inside 'O'");
-        assert!(o.bitmap.iter().any(|&a| a > 200), "expected opaque stroke on 'O'");
+        assert!(
+            o.bitmap.iter().any(|&a| a > 200),
+            "expected opaque stroke on 'O'"
+        );
+    }
+
+    #[test]
+    fn fractional_scale_120_updates_metrics_and_clamps_bounds() {
+        let mut renderer = FontRenderer::new(16.0).expect("init font");
+        let w1 = renderer.cell_width;
+        let h1 = renderer.cell_height;
+
+        renderer.set_scale_120(180); // 1.5x
+        assert!(renderer.cell_width > w1);
+        assert!(renderer.cell_height > h1);
+
+        renderer.set_scale_120(240); // 2.0x
+        assert!(renderer.cell_height >= h1 * 2 - 2);
+
+        // Below 120 clamps to 120 (1.0x)
+        renderer.set_scale_120(60);
+        assert_eq!(renderer.scale_120, 120);
+        assert_eq!(renderer.cell_width, w1);
+        assert_eq!(renderer.cell_height, h1);
+
+        // Above 960 clamps to 960 (8.0x)
+        renderer.set_scale_120(5000);
+        assert_eq!(renderer.scale_120, 960);
+    }
+
+    #[test]
+    fn ascii_grid_cache_bypasses_hashmap_and_clears_on_scale_change() {
+        let mut renderer = FontRenderer::new(16.0).expect("init font");
+        let mut raw = vec![0u8; 32 * 32 * 4];
+        let mut canvas = Canvas::new(&mut raw, 32, 32);
+
+        renderer.draw_grid_char(&mut canvas, 0, 0, 'A', Rgb(0xFF, 0xFF, 0xFF));
+        assert!(
+            renderer.ascii_cache[('A' as usize) - ASCII_FIRST].is_some(),
+            "printable ASCII must populate direct-indexed table"
+        );
+        assert!(
+            renderer.hot_cache.is_empty(),
+            "printable ASCII grid draws must not touch HashMap"
+        );
+
+        // Non-ASCII grid char goes into 2-gen HashMap
+        renderer.draw_grid_char(&mut canvas, 0, 0, 'é', Rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(renderer.hot_cache.len(), 1);
+
+        // Scale change clears both caches
+        renderer.set_scale_120(180);
+        assert!(renderer.ascii_cache[('A' as usize) - ASCII_FIRST].is_none());
+        assert!(renderer.hot_cache.is_empty());
+        assert_eq!(renderer.hot_bytes, 0);
+        assert_eq!(renderer.cold_bytes, 0);
+    }
+
+    #[test]
+    fn two_gen_byte_budgeted_cache_rotates_promotes_and_enforces_ceiling() {
+        let mut renderer = FontRenderer::new(16.0).expect("init font");
+        // Small budget so a handful of glyphs triggers hot -> cold rotation cleanly
+        renderer.max_cache_bytes = 1200;
+
+        let sample_chars = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
+        for &ch in &sample_chars[..6] {
+            let _ = renderer.glyph_at(ch, 20.0);
+        }
+        assert!(
+            !renderer.cold_cache.is_empty(),
+            "expected hot -> cold rotation once half-budget exceeded"
+        );
+        assert!(
+            renderer.hot_bytes + renderer.cold_bytes <= renderer.max_cache_bytes + 512,
+            "byte budget should bound combined generations (hot={}, cold={})",
+            renderer.hot_bytes,
+            renderer.cold_bytes
+        );
+
+        // Pick a glyph currently in cold_cache and verify accessing it promotes it back to hot_cache
+        let cold_key = *renderer
+            .cold_cache
+            .keys()
+            .next()
+            .expect("at least one cold glyph");
+        let _ = renderer.glyph_at(cold_key.0, 20.0);
+        assert!(
+            renderer.hot_cache.contains_key(&cold_key),
+            "accessing cold glyph must promote it to hot generation"
+        );
+        assert!(
+            !renderer.cold_cache.contains_key(&cold_key),
+            "promoted glyph must be removed from cold generation"
+        );
+
+        // Keep inserting more glyphs to verify old cold entries are evicted without clearing hot
+        for &ch in &sample_chars[6..] {
+            let _ = renderer.glyph_at(ch, 20.0);
+        }
+        assert!(
+            renderer.hot_bytes <= renderer.max_cache_bytes / 2 + 512
+                && renderer.cold_bytes <= renderer.max_cache_bytes / 2 + 512,
+            "both generations stay bounded under continuous churn"
+        );
     }
 }

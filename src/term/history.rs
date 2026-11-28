@@ -1,6 +1,6 @@
 use crate::clipboard::{GridPoint, MAX_PASTE_BYTES, Selection, word_bounds_at};
 
-use super::{Cell, Terminal};
+use super::{CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WRAP, Cell, Terminal};
 
 impl Terminal {
     /// Maps a 0-based visible `screen_row` (`0..rows`) to an absolute virtual buffer row index.
@@ -53,15 +53,24 @@ impl Terminal {
         if cells.is_empty() {
             return;
         }
+        let mut click_col = col.min(cells.len() - 1);
+        if cells[click_col].is_wide_spacer() && click_col > 0 {
+            click_col -= 1;
+        }
         let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
-        let (left, right) = word_bounds_at(&chars, col);
+        let (left, mut right) = word_bounds_at(&chars, click_col);
+        if cells[right].is_wide() && right + 1 < cells.len() {
+            right += 1;
+        }
         self.selection = Some(Selection::range(
             GridPoint { abs_row, col: left },
             GridPoint { abs_row, col: right },
         ));
+        self.mark_all_dirty();
     }
 
     /// Extracts currently selected text across scrollback + live rows, bounded by `MAX_PASTE_BYTES`.
+    /// Skips wide-character spacer cells and joins soft-wrapped rows (`CELL_WRAP`) without `\n`.
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         if sel.is_empty() {
@@ -69,18 +78,20 @@ impl Terminal {
         }
         let (start, end) = sel.ordered();
         let mut out = String::new();
+        let mut prev_row_wrapped = false;
 
         for abs_row in start.abs_row..=end.abs_row {
             let Some(cells) = self.abs_row_cells(abs_row) else {
                 break;
             };
-            if abs_row > start.abs_row {
+            if abs_row > start.abs_row && !prev_row_wrapped {
                 if out.len() >= MAX_PASTE_BYTES {
                     break;
                 }
                 out.push('\n');
             }
             if cells.is_empty() {
+                prev_row_wrapped = false;
                 continue;
             }
             let c0 = if abs_row == start.abs_row { start.col } else { 0 };
@@ -89,14 +100,25 @@ impl Terminal {
             } else {
                 cells.len() - 1
             };
+            let row_wrapped = cells.last().is_some_and(|c| c.is_wrapped());
             if c0 <= c1 && c0 < cells.len() {
-                let raw: String = cells[c0..=c1].iter().map(|c| c.ch).collect();
-                let trimmed = raw.trim_end_matches(' ');
-                let remaining = MAX_PASTE_BYTES.saturating_sub(out.len());
-                if trimmed.len() <= remaining {
-                    out.push_str(trimmed);
+                let raw: String = cells[c0..=c1]
+                    .iter()
+                    .filter(|c| !c.is_wide_spacer())
+                    .map(|c| c.ch)
+                    .collect();
+                let keep_trailing_spaces =
+                    row_wrapped && abs_row < end.abs_row && c1 == cells.len() - 1;
+                let piece = if keep_trailing_spaces {
+                    raw.as_str()
                 } else {
-                    for ch in trimmed.chars() {
+                    raw.trim_end_matches(' ')
+                };
+                let remaining = MAX_PASTE_BYTES.saturating_sub(out.len());
+                if piece.len() <= remaining {
+                    out.push_str(piece);
+                } else {
+                    for ch in piece.chars() {
                         if out.len() + ch.len_utf8() > MAX_PASTE_BYTES {
                             break;
                         }
@@ -105,6 +127,7 @@ impl Terminal {
                     break;
                 }
             }
+            prev_row_wrapped = row_wrapped;
         }
 
         if out.is_empty() { None } else { Some(out) }
@@ -122,6 +145,7 @@ impl Terminal {
         };
         if next != self.display_offset {
             self.display_offset = next;
+            self.mark_all_dirty();
             true
         } else {
             false
@@ -135,6 +159,7 @@ impl Terminal {
         let max_off = self.scrollback.len();
         if self.display_offset != max_off {
             self.display_offset = max_off;
+            self.mark_all_dirty();
             true
         } else {
             false
@@ -144,6 +169,7 @@ impl Terminal {
     pub fn scroll_to_bottom(&mut self) -> bool {
         if self.display_offset != 0 {
             self.display_offset = 0;
+            self.mark_all_dirty();
             true
         } else {
             false
@@ -154,6 +180,7 @@ impl Terminal {
         self.scrollback.clear();
         self.display_offset = 0;
         self.selection = None;
+        self.mark_all_dirty();
     }
 
     pub(crate) fn shift_selection_after_eviction(&mut self, min_abs_row: usize) {
@@ -164,6 +191,7 @@ impl Terminal {
                 sel.anchor.abs_row -= 1;
                 sel.end.abs_row -= 1;
             }
+            self.mark_all_dirty();
         }
     }
 
@@ -174,10 +202,11 @@ impl Terminal {
             return;
         }
         let default_bg = self.default_bg;
+        let keep_flags = CELL_WRAP | CELL_UNDERLINE | CELL_UNDERCURL | CELL_STRIKETHROUGH;
         let row_slice = self.row_cells(grid_row);
         let trimmed_len = row_slice
             .iter()
-            .rposition(|c| c.ch != ' ' || c.bg != default_bg)
+            .rposition(|c| c.ch != ' ' || c.bg != default_bg || (c.flags & keep_flags) != 0)
             .map_or(0, |idx| idx + 1);
 
         let compact: Box<[Cell]> = Box::from(&row_slice[..trimmed_len]);

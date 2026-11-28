@@ -122,9 +122,88 @@ pub fn word_bounds_at(chars: &[char], col: usize) -> (usize, usize) {
     (left, right)
 }
 
+/// Pure-Rust standard Base64 decoder capped at `max_bytes` decoded output (used by OSC 52).
+pub fn decode_base64_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4 * 3).min(max_bytes));
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut saw_pad = false;
+
+    for &b in input {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf[len] = val;
+        len += 1;
+        if len == 4 {
+            let decoded = [
+                (buf[0] << 2) | (buf[1] >> 4),
+                (buf[1] << 4) | (buf[2] >> 2),
+                (buf[2] << 6) | buf[3],
+            ];
+            for byte in decoded {
+                if out.len() >= max_bytes {
+                    return Some(out);
+                }
+                out.push(byte);
+            }
+            len = 0;
+        }
+    }
+
+    match len {
+        0 => Some(out),
+        1 => None,
+        2 => {
+            if out.len() < max_bytes {
+                out.push((buf[0] << 2) | (buf[1] >> 4));
+            }
+            Some(out)
+        }
+        3 => {
+            if out.len() < max_bytes {
+                out.push((buf[0] << 2) | (buf[1] >> 4));
+            }
+            if out.len() < max_bytes {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_base64_and_enforces_bound() {
+        assert_eq!(decode_base64_bounded(b"", 64), Some(Vec::new()));
+        assert_eq!(decode_base64_bounded(b"aGVsbG8=", 64), Some(b"hello".to_vec()));
+        assert_eq!(decode_base64_bounded(b"aGk=", 64), Some(b"hi".to_vec()));
+        assert_eq!(decode_base64_bounded(b"YQ==", 64), Some(b"a".to_vec()));
+        assert_eq!(decode_base64_bounded(b"aGVs\nbG8", 64), Some(b"hello".to_vec()));
+        assert_eq!(decode_base64_bounded(b"aGVsbG8=", 3), Some(b"hel".to_vec()));
+        assert_eq!(decode_base64_bounded(b"!!!", 64), None);
+        assert_eq!(decode_base64_bounded(b"a", 64), None);
+        assert_eq!(decode_base64_bounded(b"YQ==a", 64), None);
+    }
 
     #[test]
     fn neutralizes_bracketed_paste_escape_breakout() {

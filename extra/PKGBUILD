@@ -1,6 +1,6 @@
 # Maintainer: ungaro
 pkgname=niri-term
-pkgver=1.0.2
+pkgver=1.8.0
 pkgrel=1
 pkgdesc='Minimal, lightweight native Wayland terminal emulator tailored for niri'
 arch=('x86_64' 'aarch64')

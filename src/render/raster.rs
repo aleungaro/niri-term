@@ -61,7 +61,7 @@ pub fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, px: f32) -> Rasterize
     }
 }
 
-fn empty_glyph() -> RasterizedGlyph {
+pub(crate) fn empty_glyph() -> RasterizedGlyph {
     RasterizedGlyph {
         xmin: 0,
         ymin: 0,

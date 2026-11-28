@@ -9,13 +9,23 @@ use smithay_client_toolkit::{
     },
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
-    reexports::client::{
-        Connection, QueueHandle,
-        protocol::{
-            wl_data_device::WlDataDevice,
-            wl_data_device_manager::DndAction,
-            wl_data_source::WlDataSource,
-            wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
+    primary_selection::{
+        device::PrimarySelectionDeviceHandler,
+        selection::PrimarySelectionSourceHandler,
+    },
+    reexports::{
+        client::{
+            Connection, QueueHandle,
+            protocol::{
+                wl_data_device::WlDataDevice,
+                wl_data_device_manager::DndAction,
+                wl_data_source::WlDataSource,
+                wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
+            },
+        },
+        protocols::wp::primary_selection::zv1::client::{
+            zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+            zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -23,7 +33,9 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
-        pointer::{BTN_LEFT, BTN_MIDDLE, PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{
+            BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
+        },
     },
     shell::{
         WaylandSurface,
@@ -32,8 +44,21 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
 };
 
+use crate::input::{MouseButton, MouseEventKind, encode_mouse_event};
+use crate::term::MouseMode;
+
 use super::clipboard_state::CLIPBOARD_MIMES;
+use super::pointer_state::SelectionEnd;
 use super::{App, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
+
+fn map_wayland_button(button: u32) -> Option<MouseButton> {
+    match button {
+        BTN_LEFT => Some(MouseButton::Left),
+        BTN_MIDDLE => Some(MouseButton::Middle),
+        BTN_RIGHT => Some(MouseButton::Right),
+        _ => None,
+    }
+}
 
 impl CompositorHandler for App {
     fn scale_factor_changed(
@@ -43,12 +68,11 @@ impl CompositorHandler for App {
         _surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        let new_factor = new_factor.clamp(1, MAX_SCALE_FACTOR);
-        if self.scale_factor != new_factor {
-            self.scale_factor = new_factor;
-            self.font.set_scale(new_factor);
-            self.update_grid_geometry();
+        if self.fractional_scale.has_fractional_scale() {
+            return;
         }
+        let next_scale_120 = (new_factor.clamp(1, MAX_SCALE_FACTOR) as u32) * 120;
+        self.apply_scale_120(next_scale_120);
     }
 
     fn transform_changed(
@@ -162,6 +186,9 @@ impl SeatHandler for App {
 
         if capability == Capability::Pointer && self.pointer_state.pointer.is_none() {
             if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                if let Some(ref mgr) = self.cursor_shape_manager {
+                    self.pointer_state.cursor_shape_device = Some(mgr.get_shape_device(&ptr, qh));
+                }
                 self.pointer_state.pointer = Some(ptr);
             }
         }
@@ -180,6 +207,13 @@ impl SeatHandler for App {
             }
         }
         if capability == Capability::Pointer {
+            if let Some(dev) = self.pointer_state.cursor_shape_device.take() {
+                dev.destroy();
+            }
+            self.pointer_state.pointer_inside = false;
+            self.pointer_state.enter_serial = None;
+            self.pointer_state.current_shape = None;
+            self.pointer_state.cancel_drag();
             if let Some(ptr) = self.pointer_state.pointer.take() {
                 ptr.release();
             }
@@ -204,6 +238,9 @@ impl KeyboardHandler for App {
     ) {
         if self.window.wl_surface() == surface {
             self.last_serial = serial;
+            if !self.focused && self.term.focus_reporting {
+                self.write_pty(b"\x1b[I");
+            }
             self.focused = true;
             self.dirty = true;
         }
@@ -218,6 +255,9 @@ impl KeyboardHandler for App {
         _: u32,
     ) {
         if self.window.wl_surface() == surface {
+            if self.focused && self.term.focus_reporting {
+                self.write_pty(b"\x1b[O");
+            }
             self.focused = false;
             self.pointer_state.cancel_drag();
             self.dirty = true;
@@ -269,7 +309,11 @@ impl KeyboardHandler for App {
         _raw_modifiers: RawModifiers,
         _layout: u32,
     ) {
+        let shift_changed = self.modifiers.shift != modifiers.shift;
         self.modifiers = modifiers;
+        if shift_changed {
+            self.update_cursor_shape(false);
+        }
     }
 }
 
@@ -288,28 +332,116 @@ impl PointerHandler for App {
             self.pointer_state.pos = event.position;
 
             match event.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.last_serial = serial;
+                    self.pointer_state.pointer_inside = true;
+                    self.pointer_state.enter_serial = Some(serial);
+                    self.pointer_state.current_shape = None;
+                    self.update_cursor_shape(true);
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_state.pointer_inside = false;
+                    self.pointer_state.enter_serial = None;
+                    self.pointer_state.current_shape = None;
+                    self.pointer_state.last_reported_cell = None;
+                }
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
-                    if button == BTN_LEFT && (!self.term.mouse_reporting || self.modifiers.shift) {
+                    let mouse_active =
+                        self.term.mouse_mode != MouseMode::None && !self.modifiers.shift;
+                    if mouse_active {
+                        if let Some(mb) = map_wayland_button(button) {
+                            let (col, row) = self.pointer_grid_cell();
+                            self.pointer_state.pressed_mouse_button = Some(mb);
+                            self.pointer_state.last_reported_cell = Some((col, row));
+                            let seq = encode_mouse_event(
+                                MouseEventKind::Press(mb),
+                                col,
+                                row,
+                                self.modifiers,
+                                self.term.sgr_mouse,
+                            );
+                            self.write_pty(&seq);
+                        }
+                    } else if button == BTN_LEFT {
                         let (col, row) = self.pointer_grid_cell();
-                        self.pointer_state.begin_selection(&mut self.term, col, row);
+                        let word_selected =
+                            self.pointer_state.begin_selection(&mut self.term, col, row);
                         self.dirty = true;
-                    } else if button == BTN_MIDDLE
-                        && (!self.term.mouse_reporting || self.modifiers.shift)
-                    {
-                        self.paste_from_clipboard();
+                        if word_selected {
+                            if let Some(text) = self.term.selected_text() {
+                                self.clipboard
+                                    .copy_primary(text, &self.qh, &self.conn, serial);
+                            }
+                        }
+                    } else if button == BTN_MIDDLE {
+                        self.paste_from_primary();
                     }
                 }
                 PointerEventKind::Motion { .. } => {
+                    self.update_cursor_shape(false);
                     let (col, row) = self.pointer_grid_cell();
-                    if self.pointer_state.update_selection(&mut self.term, col, row) {
-                        self.dirty = true;
+                    if self.pointer_state.is_selecting() {
+                        if self.pointer_state.update_selection(&mut self.term, col, row) {
+                            self.dirty = true;
+                        }
+                    } else if self.term.mouse_mode != MouseMode::None && !self.modifiers.shift {
+                        let should_report = match self.term.mouse_mode {
+                            MouseMode::AnyMotion => true,
+                            MouseMode::ButtonMotion => {
+                                self.pointer_state.pressed_mouse_button.is_some()
+                            }
+                            MouseMode::Normal | MouseMode::None => false,
+                        };
+                        if should_report
+                            && self.pointer_state.last_reported_cell != Some((col, row))
+                        {
+                            self.pointer_state.last_reported_cell = Some((col, row));
+                            let seq = encode_mouse_event(
+                                MouseEventKind::Motion(self.pointer_state.pressed_mouse_button),
+                                col,
+                                row,
+                                self.modifiers,
+                                self.term.sgr_mouse,
+                            );
+                            self.write_pty(&seq);
+                        }
                     }
                 }
                 PointerEventKind::Release { button, serial, .. } => {
                     self.last_serial = serial;
-                    if button == BTN_LEFT && self.pointer_state.end_selection(&mut self.term) {
-                        self.dirty = true;
+                    if button == BTN_LEFT && self.pointer_state.is_selecting() {
+                        match self.pointer_state.end_selection(&mut self.term) {
+                            SelectionEnd::Cleared => {
+                                self.dirty = true;
+                            }
+                            SelectionEnd::Completed => {
+                                if let Some(text) = self.term.selected_text() {
+                                    self.clipboard
+                                        .copy_primary(text, &self.qh, &self.conn, serial);
+                                }
+                            }
+                            SelectionEnd::None => {}
+                        }
+                    } else if let Some(mb) = map_wayland_button(button) {
+                        let was_pressed = self.pointer_state.pressed_mouse_button == Some(mb);
+                        if was_pressed {
+                            self.pointer_state.pressed_mouse_button = None;
+                        }
+                        if self.term.mouse_mode != MouseMode::None
+                            && (!self.modifiers.shift || was_pressed)
+                        {
+                            let (col, row) = self.pointer_grid_cell();
+                            self.pointer_state.last_reported_cell = None;
+                            let seq = encode_mouse_event(
+                                MouseEventKind::Release(mb),
+                                col,
+                                row,
+                                self.modifiers,
+                                self.term.sgr_mouse,
+                            );
+                            self.write_pty(&seq);
+                        }
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -317,7 +449,6 @@ impl PointerHandler for App {
                         self.handle_vertical_scroll(vertical);
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -397,6 +528,43 @@ impl DataSourceHandler for App {
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
 
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}
+
+impl PrimarySelectionDeviceHandler for App {
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &ZwpPrimarySelectionDeviceV1,
+    ) {
+    }
+}
+
+impl PrimarySelectionSourceHandler for App {
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &ZwpPrimarySelectionSourceV1,
+        mime: String,
+        write_pipe: WritePipe,
+    ) {
+        if self.clipboard.owns_primary_source(source) && CLIPBOARD_MIMES.contains(&mime.as_str()) {
+            self.clipboard
+                .serve_primary_pipe(write_pipe, &self.loop_handle);
+        }
+    }
+
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &ZwpPrimarySelectionSourceV1,
+    ) {
+        // Dropping `PrimarySelectionSource` inside `clear_primary_source_if_matches`
+        // automatically sends `zwp_primary_selection_source_v1.destroy`.
+        self.clipboard.clear_primary_source_if_matches(source);
+    }
 }
 
 impl ShmHandler for App {

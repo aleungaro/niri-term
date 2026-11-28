@@ -1,9 +1,14 @@
-.TH NIRI-TERM 1 "2026-11-28" "niri-term 1.0.2" "User Commands"
+.TH NIRI-TERM 1 "2026-11-28" "niri-term 1.8.0" "User Commands"
 .SH NAME
 niri-term \- minimal native Wayland terminal emulator tailored for niri
 .SH SYNOPSIS
 .B niri-term
 .RI [ OPTIONS ]
+.RI [ "\-e CMD " [ ARGS ...]]
+.br
+.B niri-term
+.RI [ OPTIONS ]
+.RI [ "\-\- CMD " [ ARGS ...]]
 .SH DESCRIPTION
 .B niri-term
 is a lightweight, single-threaded native Wayland terminal emulator written in
@@ -25,6 +30,25 @@ Set terminal background color (default: \fB#181825\fR). Accepts \fB#RRGGBB\fR,
 .BR \-s ", " \-\-scrollback " " \fILINES\fR
 Set maximum scrollback history lines (default: \fB3000\fR, max: \fB100000\fR).
 .TP
+.BR \-D ", " \-\-working\-directory " " \fIDIR\fR
+Start the shell or command in \fIDIR\fR (expands leading \fB~/\fR via \fBHOME\fR).
+.TP
+.BR \-t ", " \-\-title " " \fITITLE\fR
+Set the initial window title.
+.TP
+.BR \-\-app\-id ", " \-\-class " " \fIID\fR
+Set the Wayland \fBapp_id\fR (window class) for compositor window rules.
+.TP
+.B \-\-no\-topbar
+Hide the top header bar.
+.TP
+.BI \-e " CMD " [ ARGS ...]
+Execute \fICMD\fR with optional \fIARGS\fR instead of the default shell.
+Stops option parsing and captures all remaining arguments verbatim.
+.TP
+.BI \-\- " CMD " [ ARGS ...]
+Stop option parsing and execute \fICMD\fR with optional \fIARGS\fR verbatim.
+.TP
 .BR \-h ", " \-\-help
 Show application name, version, and usage information, then exit.
 .TP
@@ -41,6 +65,23 @@ Background color (default: \fB#181825\fR).
 .TP
 .BR foreground ", " fg
 Foreground text color (default: \fB#cdd6f4\fR).
+.TP
+.BR color0 " .. " color15
+Override individual 16-color ANSI palette entries (\fBcolor0\fR\-\fBcolor7\fR
+normal, \fBcolor8\fR\-\fBcolor15\fR bright). Accepts \fB#RRGGBB\fR, \fB#RGB\fR,
+or named presets.
+.TP
+.B cursor_color
+Override the cursor color (\fB#RRGGBB\fR, \fB#RGB\fR, or named preset).
+When unset, adapts automatically to light/dark backgrounds.
+.TP
+.B cursor_style
+Default cursor shape: \fBblock\fR, \fBbeam\fR, or \fBunderline\fR
+(default: \fBblock\fR).
+.TP
+.B topbar
+Show or hide the top header bar: \fBon\fR, \fBoff\fR, \fBtrue\fR, or
+\fBfalse\fR (default: \fBon\fR).
 .TP
 .B font
 Path to a TrueType font file (expands leading \fB~/\fR via \fBHOME\fR).

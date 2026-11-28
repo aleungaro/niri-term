@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::term::color::{DEFAULT_BG, DEFAULT_FG, Rgb};
+use crate::term::color::{DEFAULT_BG, DEFAULT_FG, Rgb, ansi_256_to_rgb};
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 3_000;
 pub const MAX_SCROLLBACK_LINES: usize = 100_000;
@@ -12,15 +12,45 @@ pub const DEFAULT_FONT_PX: f32 = 15.0;
 pub const DEFAULT_PADDING_LOGICAL: usize = 8;
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 
+/// Default cursor shape configured via `cursor_style`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+impl CursorStyle {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "block" => Ok(Self::Block),
+            "beam" => Ok(Self::Beam),
+            "underline" => Ok(Self::Underline),
+            _ => Err(format!(
+                "invalid cursor_style '{raw}' (expected 'block', 'beam', or 'underline')"
+            )),
+        }
+    }
+}
+
 /// Effective runtime configuration merged from defaults, config file, and CLI flags.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppConfig {
     pub background: Rgb,
     pub foreground: Rgb,
+    pub palette: [Rgb; 16],
+    pub cursor_color: Option<Rgb>,
+    pub cursor_style: CursorStyle,
+    pub topbar: bool,
     pub font_path: Option<String>,
     pub font_size: f32,
     pub scrollback_lines: usize,
     pub padding_logical: usize,
+    pub title: Option<String>,
+    pub app_id: Option<String>,
+    pub working_dir: Option<String>,
+    pub command: Option<Vec<String>>,
 }
 
 impl Default for AppConfig {
@@ -28,10 +58,18 @@ impl Default for AppConfig {
         Self {
             background: DEFAULT_BG,
             foreground: DEFAULT_FG,
+            palette: std::array::from_fn(|i| ansi_256_to_rgb(i as u8)),
+            cursor_color: None,
+            cursor_style: CursorStyle::default(),
+            topbar: true,
             font_path: None,
             font_size: DEFAULT_FONT_PX,
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             padding_logical: DEFAULT_PADDING_LOGICAL,
+            title: None,
+            app_id: None,
+            working_dir: None,
+            command: None,
         }
     }
 }
@@ -182,8 +220,25 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
                 }
                 cfg.padding_logical = pad;
             }
+            "cursor_color" => {
+                cfg.cursor_color =
+                    Some(Rgb::parse(val).map_err(|e| format!("line {line_no}: {e}"))?);
+            }
+            "cursor_style" => {
+                cfg.cursor_style =
+                    CursorStyle::parse(val).map_err(|e| format!("line {line_no}: {e}"))?;
+            }
+            "topbar" => {
+                cfg.topbar = parse_bool_value("topbar", val)
+                    .map_err(|e| format!("line {line_no}: {e}"))?;
+            }
             _ => {
-                return Err(format!("line {line_no}: unknown config key '{key}'"));
+                if let Some(idx) = parse_palette_key(key) {
+                    cfg.palette[idx] =
+                        Rgb::parse(val).map_err(|e| format!("line {line_no}: {e}"))?;
+                } else {
+                    return Err(format!("line {line_no}: unknown config key '{key}'"));
+                }
             }
         }
     }
@@ -191,7 +246,29 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
     Ok(cfg)
 }
 
-fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
+fn parse_palette_key(key: &str) -> Option<usize> {
+    let suffix = key.strip_prefix("color")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if suffix.len() > 1 && suffix.starts_with('0') {
+        return None;
+    }
+    let idx: usize = suffix.parse().ok()?;
+    (idx < 16).then_some(idx)
+}
+
+fn parse_bool_value(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => Err(format!(
+            "invalid {key} value '{raw}' (expected 'on', 'off', 'true', or 'false')"
+        )),
+    }
+}
+
+pub(crate) fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
     let Some(home) = home.map(str::trim).filter(|h| !h.is_empty()) else {
         return path.to_string();
     };
@@ -269,6 +346,65 @@ mod tests {
         assert!(parse_config_str("mystery_option = 1").is_err());
         assert!(parse_config_str("font_size = 200").is_err());
         assert!(parse_config_str("padding = 500").is_err());
+        assert!(parse_config_str("color16 = #ffffff").is_err());
+        assert!(parse_config_str("color01 = #ffffff").is_err());
+        assert!(parse_config_str("color = #ffffff").is_err());
+        assert!(parse_config_str("color0 = not-a-color").is_err());
+        assert!(parse_config_str("cursor_color = nope").is_err());
+        assert!(parse_config_str("cursor_style = blinking").is_err());
+        assert!(parse_config_str("topbar = maybe").is_err());
+        assert!(parse_config_str("topbar = 1").is_err());
+    }
+
+    #[test]
+    fn parses_palette_cursor_and_topbar_keys() {
+        let doc = r##"
+            color0 = #010203
+            color1 = #110000
+            color2 = #002200
+            color3 = #333300
+            color4 = #000044
+            color5 = #550055
+            color6 = #006666
+            color7 = #777777
+            color8 = #888888
+            color9 = #ff1111
+            color10 = #11ff11
+            color11 = #ffff11
+            color12 = #1111ff
+            color13 = #ff11ff
+            color14 = #11ffff
+            color15 = white
+            cursor_color = #f5e0dc
+            cursor_style = beam
+            topbar = off
+        "##;
+
+        let cfg = parse_config_str(doc).expect("parse palette/cursor/topbar config");
+        assert_eq!(cfg.palette[0], Rgb(0x01, 0x02, 0x03));
+        assert_eq!(cfg.palette[1], Rgb(0x11, 0x00, 0x00));
+        assert_eq!(cfg.palette[7], Rgb(0x77, 0x77, 0x77));
+        assert_eq!(cfg.palette[8], Rgb(0x88, 0x88, 0x88));
+        assert_eq!(cfg.palette[14], Rgb(0x11, 0xff, 0xff));
+        assert_eq!(cfg.palette[15], Rgb(0xff, 0xff, 0xff));
+        assert_eq!(cfg.cursor_color, Some(Rgb(0xf5, 0xe0, 0xdc)));
+        assert_eq!(cfg.cursor_style, CursorStyle::Beam);
+        assert!(!cfg.topbar);
+
+        let underline = parse_config_str("cursor_style = UNDERLINE\ntopbar = true\n")
+            .expect("parse uppercase underline and true");
+        assert_eq!(underline.cursor_style, CursorStyle::Underline);
+        assert!(underline.topbar);
+
+        let block_false = parse_config_str("cursor_style = block\ntopbar = false\n")
+            .expect("parse block and false");
+        assert_eq!(block_false.cursor_style, CursorStyle::Block);
+        assert!(!block_false.topbar);
+
+        let named_cursor = parse_config_str("cursor_color = dracula\ntopbar = ON\n")
+            .expect("parse named cursor color and on");
+        assert_eq!(named_cursor.cursor_color, Some(Rgb(0x28, 0x2a, 0x36)));
+        assert!(named_cursor.topbar);
     }
 
     #[test]

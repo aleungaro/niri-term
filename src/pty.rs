@@ -15,19 +15,35 @@ pub struct Pty {
 }
 
 impl Pty {
-    /// Spawns `$SHELL` (or `/bin/sh`) attached to a new pseudo-terminal.
-    pub fn spawn(cols: u16, rows: u16) -> io::Result<(Self, OwnedFd)> {
-        let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        Self::spawn_program(&shell, &[], cols, rows)
-    }
-
     /// Spawns a specific program and arguments attached to a new pseudo-terminal.
+    #[cfg(test)]
     pub fn spawn_program(
         program: &str,
         extra_args: &[&str],
         cols: u16,
         rows: u16,
     ) -> io::Result<(Self, OwnedFd)> {
+        Self::spawn_with_options(Some(program), extra_args, None, cols, rows)
+    }
+
+    /// Spawns `program` (or `$SHELL` / `/bin/sh` when `None`) with optional arguments and
+    /// initial working directory attached to a new pseudo-terminal.
+    pub fn spawn_with_options(
+        program: Option<&str>,
+        extra_args: &[&str],
+        working_dir: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<(Self, OwnedFd)> {
+        let resolved_shell;
+        let program = match program {
+            Some(p) => p,
+            None => {
+                resolved_shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                resolved_shell.as_str()
+            }
+        };
+
         // Prepare all CStrings and environment arrays BEFORE fork() so the child
         // performs zero heap allocations and never mutates global `environ`.
         let prog_c = CString::new(program).map_err(|_| {
@@ -36,6 +52,22 @@ impl Pty {
                 "program path contains interior NUL byte",
             )
         })?;
+        let cwd_c = match working_dir {
+            Some(dir) => {
+                let cs = CString::new(dir).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "working directory contains interior NUL byte",
+                    )
+                })?;
+                let meta = fs::metadata(dir)?;
+                if !meta.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                Some(cs)
+            }
+            None => None,
+        };
         let mut arg_cstrings = Vec::with_capacity(extra_args.len());
         for arg in extra_args {
             let cs = CString::new(*arg).map_err(|_| {
@@ -112,7 +144,7 @@ impl Pty {
 
         if pid == 0 {
             // SAFETY: Child process executes strictly async-signal-safe POSIX/Linux calls
-            // using pre-allocated `prog_c`, `argv`, and `envp` pointers.
+            // using pre-allocated `prog_c`, `cwd_c`, `argv`, and `envp` pointers.
             unsafe {
                 libc::close(master_raw);
                 libc::setsid();
@@ -134,6 +166,12 @@ impl Pty {
                     libc::c_uint::MAX,
                     flags,
                 );
+
+                if let Some(ref dir) = cwd_c {
+                    if libc::chdir(dir.as_ptr()) != 0 {
+                        libc::_exit(126);
+                    }
+                }
 
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
@@ -588,6 +626,48 @@ mod tests {
             .err()
             .expect("NUL in arg should fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = Pty::spawn_with_options(Some("/bin/sh"), &[], Some("/tmp\0evil"), 80, 24)
+            .err()
+            .expect("NUL in working_dir should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn spawn_with_options_sets_working_directory_and_rejects_missing_dir() {
+        let err = Pty::spawn_with_options(
+            Some("/bin/sh"),
+            &["-c", "pwd"],
+            Some("/nonexistent/niri-term-missing-dir"),
+            80,
+            24,
+        )
+        .err()
+        .expect("missing working_dir should fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let (pty, _poll_fd) =
+            Pty::spawn_with_options(Some("/bin/sh"), &["-c", "pwd"], Some("/tmp"), 80, 24)
+                .expect("spawn with working_dir /tmp");
+
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match pty.read(&mut buf) {
+                Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
+                Ok(None) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("unexpected PTY read error: {e}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.lines().any(|line| line.trim() == "/tmp"),
+            "expected child pwd '/tmp', got: {text:?}"
+        );
     }
 
     #[test]

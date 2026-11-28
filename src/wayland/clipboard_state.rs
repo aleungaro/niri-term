@@ -6,9 +6,14 @@ use std::time::Duration;
 
 use smithay_client_toolkit::{
     data_device_manager::{
-        DataDeviceManagerState, WritePipe,
+        DataDeviceManagerState, ReadPipe, WritePipe,
         data_device::DataDevice,
         data_source::CopyPasteSource,
+    },
+    primary_selection::{
+        PrimarySelectionManagerState,
+        device::PrimarySelectionDevice,
+        selection::PrimarySelectionSource,
     },
     reexports::{
         calloop::{
@@ -19,6 +24,7 @@ use smithay_client_toolkit::{
             Connection, QueueHandle,
             protocol::{wl_data_source::WlDataSource, wl_seat::WlSeat},
         },
+        protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
     },
 };
 
@@ -48,24 +54,38 @@ impl Drop for SendSlotGuard {
     }
 }
 
-/// Encapsulates Wayland `wl_data_device` copy/paste state with bounded pipe concurrency.
+/// Encapsulates Wayland `wl_data_device` clipboard and `zwp_primary_selection_v1` state
+/// with bounded non-blocking pipe concurrency and 5s stall timeouts.
 pub struct WaylandClipboard {
     manager: Option<DataDeviceManagerState>,
     device: Option<DataDevice>,
     source: Option<CopyPasteSource>,
     owned_bytes: Option<Arc<[u8]>>,
+
+    primary_manager: Option<PrimarySelectionManagerState>,
+    primary_device: Option<PrimarySelectionDevice>,
+    primary_source: Option<PrimarySelectionSource>,
+    primary_owned_bytes: Option<Arc<[u8]>>,
+
     active_paste_token: Option<RegistrationToken>,
     active_paste_timer: Option<RegistrationToken>,
     active_sends: Rc<Cell<usize>>,
 }
 
 impl WaylandClipboard {
-    pub fn new(manager: Option<DataDeviceManagerState>) -> Self {
+    pub fn new(
+        manager: Option<DataDeviceManagerState>,
+        primary_manager: Option<PrimarySelectionManagerState>,
+    ) -> Self {
         Self {
             manager,
             device: None,
             source: None,
             owned_bytes: None,
+            primary_manager,
+            primary_device: None,
+            primary_source: None,
+            primary_owned_bytes: None,
             active_paste_token: None,
             active_paste_timer: None,
             active_sends: Rc::new(Cell::new(0)),
@@ -78,10 +98,16 @@ impl WaylandClipboard {
                 self.device = Some(mgr.get_data_device(qh, seat));
             }
         }
+        if self.primary_device.is_none() {
+            if let Some(ref mgr) = self.primary_manager {
+                self.primary_device = Some(mgr.get_selection_device(qh, seat));
+            }
+        }
     }
 
     pub fn clear_device(&mut self) {
         self.device = None;
+        self.primary_device = None;
     }
 
     pub fn owns_source(&self, wl_source: &WlDataSource) -> bool {
@@ -94,7 +120,19 @@ impl WaylandClipboard {
         }
     }
 
-    /// Publishes `text` as the active Wayland clipboard selection.
+    pub fn owns_primary_source(&self, wl_source: &ZwpPrimarySelectionSourceV1) -> bool {
+        self.primary_source
+            .as_ref()
+            .is_some_and(|s| s.inner() == wl_source)
+    }
+
+    pub fn clear_primary_source_if_matches(&mut self, wl_source: &ZwpPrimarySelectionSourceV1) {
+        if self.owns_primary_source(wl_source) {
+            self.primary_source = None;
+        }
+    }
+
+    /// Publishes `text` as the active Wayland regular clipboard selection.
     pub fn copy(
         &mut self,
         text: String,
@@ -113,13 +151,50 @@ impl WaylandClipboard {
         let _ = conn.flush();
     }
 
-    /// Streams owned clipboard bytes non-blockingly into a requesting client's pipe with a 5s timeout.
+    /// Publishes `text` as the active Wayland primary selection (middle-click buffer).
+    pub fn copy_primary(
+        &mut self,
+        text: String,
+        qh: &QueueHandle<App>,
+        conn: &Connection,
+        serial: u32,
+    ) {
+        self.primary_owned_bytes = Some(Arc::from(text.into_bytes()));
+        let (Some(mgr), Some(device)) = (&self.primary_manager, &self.primary_device) else {
+            return;
+        };
+
+        let source = mgr.create_selection_source(qh, CLIPBOARD_MIMES);
+        source.set_selection(device, serial);
+        self.primary_source = Some(source);
+        let _ = conn.flush();
+    }
+
+    /// Streams owned regular clipboard bytes non-blockingly into a requesting client's pipe.
     pub fn serve_pipe(&self, write_pipe: WritePipe, loop_handle: &LoopHandle<'static, App>) {
+        self.serve_bytes_pipe(&self.owned_bytes, write_pipe, loop_handle);
+    }
+
+    /// Streams owned primary selection bytes non-blockingly into a requesting client's pipe.
+    pub fn serve_primary_pipe(
+        &self,
+        write_pipe: WritePipe,
+        loop_handle: &LoopHandle<'static, App>,
+    ) {
+        self.serve_bytes_pipe(&self.primary_owned_bytes, write_pipe, loop_handle);
+    }
+
+    fn serve_bytes_pipe(
+        &self,
+        source_bytes: &Option<Arc<[u8]>>,
+        write_pipe: WritePipe,
+        loop_handle: &LoopHandle<'static, App>,
+    ) {
         if self.active_sends.get() >= MAX_CONCURRENT_SENDS {
             // Drop `write_pipe` immediately (closing FD) if too many slow readers are stalled.
             return;
         }
-        let Some(ref shared_bytes) = self.owned_bytes else {
+        let Some(ref shared_bytes) = *source_bytes else {
             return;
         };
 
@@ -194,8 +269,8 @@ impl WaylandClipboard {
         }
     }
 
-    /// Returns owned text directly if `niri-term` holds the selection, or starts a single
-    /// bounded non-blocking `ReadPipe` transfer with a 5s timeout from the external clipboard owner.
+    /// Returns owned text directly if `niri-term` holds the regular clipboard, or starts a single
+    /// bounded non-blocking `ReadPipe` transfer with a 5s timeout from the external owner.
     pub fn request_paste(
         &mut self,
         conn: &Connection,
@@ -211,16 +286,47 @@ impl WaylandClipboard {
         self.cancel_active_paste(loop_handle);
 
         let offer = self.device.as_ref()?.data().selection_offer()?;
-        let mime = offer.with_mime_types(|offered| {
-            CLIPBOARD_MIMES
-                .iter()
-                .find(|&&pref| offered.iter().any(|m| m == pref))
-                .map(|&s| s.to_string())
-        })?;
+        let mime = offer.with_mime_types(|offered| pick_preferred_mime(offered))?;
 
         let read_pipe = offer.receive(mime).ok()?;
         let _ = conn.flush();
+        self.start_read_pipe_paste(read_pipe, loop_handle);
+        None
+    }
 
+    /// Pastes from primary selection when the compositor supports `zwp_primary_selection_v1`,
+    /// falling back to the regular clipboard only if primary selection is unavailable.
+    pub fn request_primary_paste(
+        &mut self,
+        conn: &Connection,
+        loop_handle: &LoopHandle<'static, App>,
+    ) -> Option<String> {
+        if self.primary_manager.is_none() || self.primary_device.is_none() {
+            return self.request_paste(conn, loop_handle);
+        }
+
+        if self.primary_source.is_some() {
+            if let Some(ref bytes) = self.primary_owned_bytes {
+                return Some(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+
+        self.cancel_active_paste(loop_handle);
+
+        let offer = self.primary_device.as_ref()?.data().selection_offer()?;
+        let mime = offer.with_mime_types(|offered| pick_preferred_mime(offered))?;
+
+        let read_pipe = offer.receive(mime).ok()?;
+        let _ = conn.flush();
+        self.start_read_pipe_paste(read_pipe, loop_handle);
+        None
+    }
+
+    fn start_read_pipe_paste(
+        &mut self,
+        read_pipe: ReadPipe,
+        loop_handle: &LoopHandle<'static, App>,
+    ) {
         let mut collected = Vec::new();
         if let Ok(token) = loop_handle.insert_source(read_pipe, move |(), file, state| {
             let mut chunk = [0u8; 8192];
@@ -268,9 +374,14 @@ impl WaylandClipboard {
                 self.active_paste_timer = Some(timer_tok);
             }
         }
-
-        None
     }
+}
+
+fn pick_preferred_mime(offered: &[String]) -> Option<String> {
+    CLIPBOARD_MIMES
+        .iter()
+        .find(|&&pref| offered.iter().any(|m| m == pref))
+        .map(|&s| s.to_string())
 }
 
 /// Drops a trailing incomplete multi-byte UTF-8 sequence when a byte stream was truncated at a byte cap.

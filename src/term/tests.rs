@@ -1,7 +1,7 @@
 use crate::clipboard::{GridPoint, Selection};
 
-use super::color::{DEFAULT_BG, DEFAULT_FG, Rgb};
-use super::{Cell, Terminal};
+use super::color::{ANSI_16, DEFAULT_BG, DEFAULT_FG, Rgb};
+use super::{Cell, CursorShape, MouseMode, Terminal};
 
 fn row_text(cells: &[Cell]) -> String {
     cells.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()
@@ -188,11 +188,11 @@ fn handles_rep_da2_and_decrqm() {
     // DECRQM (`CSI ? Ps $ p`) across supported modes (reset & set) and unknown mode.
     parser.advance(
         &mut term,
-        b"\x1b[?25$p\x1b[?2004$p\x1b[?2004h\x1b[?2004$p\x1b[?1h\x1b[?1$p\x1b[?1000h\x1b[?1002$p\x1b[?1006h\x1b[?1006$p\x1b[?1049h\x1b[?1049$p\x1b[?9999$p",
+        b"\x1b[?25$p\x1b[?2004$p\x1b[?2004h\x1b[?2004$p\x1b[?1h\x1b[?1$p\x1b[?1000h\x1b[?1000$p\x1b[?1002$p\x1b[?1006h\x1b[?1006$p\x1b[?1049h\x1b[?1049$p\x1b[?9999$p",
     );
     assert_eq!(
         String::from_utf8_lossy(&term.pending_reply),
-        "\x1b[?25;1$y\x1b[?2004;2$y\x1b[?2004;1$y\x1b[?1;1$y\x1b[?1002;1$y\x1b[?1006;1$y\x1b[?1049;1$y\x1b[?9999;0$y"
+        "\x1b[?25;1$y\x1b[?2004;2$y\x1b[?2004;1$y\x1b[?1;1$y\x1b[?1000;1$y\x1b[?1002;2$y\x1b[?1006;1$y\x1b[?1049;1$y\x1b[?9999;0$y"
     );
 }
 
@@ -357,4 +357,287 @@ fn deterministic_vte_fuzz_and_resize_never_panics() {
         assert!(term.cursor_y < term.rows);
         assert!(term.pending_reply.len() <= 256);
     }
+}
+
+#[test]
+fn cell_is_exact_12_bytes_and_ansi16_brights_are_distinct() {
+    assert_eq!(size_of::<Cell>(), 12);
+    for i in 0..8 {
+        assert_ne!(
+            ANSI_16[i],
+            ANSI_16[i + 8],
+            "ANSI_16[{i}] and bright ANSI_16[{}] must be distinct",
+            i + 8
+        );
+    }
+}
+
+#[test]
+fn sgr_flags_bold_bright_ordering_and_custom_palette() {
+    let mut term = Terminal::new(20, 4);
+    let mut custom = ANSI_16;
+    custom[1] = Rgb(0xAA, 0x11, 0x22);
+    custom[9] = Rgb(0xFF, 0x33, 0x44);
+    custom[4] = Rgb(0x10, 0x20, 0xAA);
+    custom[12] = Rgb(0x30, 0x60, 0xFF);
+    term.set_palette(custom);
+
+    let mut parser = vte::Parser::new();
+    // 1;31 and 31;1 must produce identical bold + bright red fg.
+    parser.advance(
+        &mut term,
+        b"\x1b[1;31mA\x1b[0m\x1b[31;1mB\x1b[22mC\x1b[2;3;4;8;9mD\x1b[4:3mE\x1b[4:0;23;28;29mF\x1b[38;5;4;48;5;12mG",
+    );
+
+    let row = term.visible_row(0);
+    assert_eq!(row[0].ch, 'A');
+    assert_eq!(row[0].fg, custom[9]);
+    assert!(row[0].is_bold());
+
+    assert_eq!(row[1].ch, 'B');
+    assert_eq!(row[1].fg, custom[9]);
+    assert!(row[1].is_bold());
+
+    // 22 clears bold and dim -> returns to normal ANSI 1
+    assert_eq!(row[2].ch, 'C');
+    assert_eq!(row[2].fg, custom[1]);
+    assert!(!row[2].is_bold());
+    assert!(!row[2].is_dim());
+
+    // 2;3;4;8;9 -> dim, italic, underline, hidden, strikethrough
+    assert_eq!(row[3].ch, 'D');
+    assert!(row[3].is_dim());
+    assert!(row[3].is_italic());
+    assert!(row[3].is_underline());
+    assert!(!row[3].is_undercurl());
+    assert!(row[3].is_hidden());
+    assert!(row[3].is_strikethrough());
+
+    // 4:3 -> undercurl replaces underline
+    assert_eq!(row[4].ch, 'E');
+    assert!(row[4].is_undercurl());
+    assert!(!row[4].is_underline());
+
+    // 4:0;23;28;29 clears undercurl, italic, hidden, strikethrough
+    assert_eq!(row[5].ch, 'F');
+    assert!(!row[5].is_undercurl());
+    assert!(!row[5].is_underline());
+    assert!(!row[5].is_italic());
+    assert!(!row[5].is_hidden());
+    assert!(!row[5].is_strikethrough());
+
+    // 38;5;4 and 48;5;12 use custom palette
+    assert_eq!(row[6].ch, 'G');
+    assert_eq!(row[6].fg, custom[4]);
+    assert_eq!(row[6].bg, custom[12]);
+}
+
+#[test]
+fn unicode_wide_combining_wrap_overwrite_and_selection() {
+    let mut term = Terminal::new(5, 4);
+    let mut parser = vte::Parser::new();
+
+    // Combining accent is zero-width and does not advance cursor.
+    parser.advance(&mut term, "e\u{0301}ab".as_bytes());
+    assert_eq!(term.cursor_x, 3);
+    assert_eq!(term.visible_row(0)[0].ch, 'e');
+    assert_eq!(term.visible_row(0)[1].ch, 'a');
+    assert_eq!(term.visible_row(0)[2].ch, 'b');
+
+    // Wide char at col 4 (last column) forces soft wrap to row 1.
+    parser.advance(&mut term, "c中!".as_bytes());
+    assert!(term.visible_row(0)[4].is_wrapped());
+    assert!(term.visible_row(0)[4].is_wide_spacer());
+    assert_eq!(term.visible_row(1)[0].ch, '中');
+    assert!(term.visible_row(1)[0].is_wide());
+    assert!(term.visible_row(1)[1].is_wide_spacer());
+    assert_eq!(term.visible_row(1)[2].ch, '!');
+
+    // Selecting across wrapped rows 0..=1 omits `\n` and skips spacers.
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: 0, col: 0 },
+        GridPoint { abs_row: 1, col: 2 },
+    )));
+    assert_eq!(term.selected_text().as_deref(), Some("eabc中!"));
+
+    // Overwriting right spacer of wide char blanks lead cell (no orphan wide).
+    parser.advance(&mut term, b"\x1b[2;2HX");
+    assert_eq!(term.visible_row(1)[0].ch, ' ');
+    assert!(!term.visible_row(1)[0].is_wide());
+    assert_eq!(term.visible_row(1)[1].ch, 'X');
+    assert!(!term.visible_row(1)[1].is_wide_spacer());
+
+    // Write wide char again, then overwrite left lead -> blanks spacer.
+    parser.advance(&mut term, "\x1b[2;1H漢\x1b[2;1HY".as_bytes());
+    assert_eq!(term.visible_row(1)[0].ch, 'Y');
+    assert!(!term.visible_row(1)[0].is_wide());
+    assert_eq!(term.visible_row(1)[1].ch, ' ');
+    assert!(!term.visible_row(1)[1].is_wide_spacer());
+}
+
+#[test]
+fn soft_wrap_vs_hard_newline_copy() {
+    let mut term = Terminal::new(6, 4);
+    let mut parser = vte::Parser::new();
+
+    // Soft-wrapped URL across rows 0 and 1, then hard newline to row 2.
+    parser.advance(&mut term, b"abcdefghij\r\nnext");
+    assert!(term.visible_row(0)[5].is_wrapped());
+    assert!(!term.visible_row(1)[5].is_wrapped());
+
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: 0, col: 0 },
+        GridPoint { abs_row: 2, col: 3 },
+    )));
+    assert_eq!(term.selected_text().as_deref(), Some("abcdefghij\nnext"));
+}
+
+#[test]
+fn decscusr_mouse_modes_dec_modes_and_decrqm() {
+    let mut term = Terminal::new(10, 6);
+    let mut parser = vte::Parser::new();
+
+    // Default cursor shape & DECSCUSR
+    term.set_default_cursor_shape(CursorShape::Beam);
+    assert_eq!(term.cursor_shape, CursorShape::Beam);
+    parser.advance(&mut term, b"\x1b[2 q");
+    assert_eq!(term.cursor_shape, CursorShape::Block);
+    parser.advance(&mut term, b"\x1b[4 q");
+    assert_eq!(term.cursor_shape, CursorShape::Underline);
+    parser.advance(&mut term, b"\x1b[5 q");
+    assert_eq!(term.cursor_shape, CursorShape::Beam);
+    parser.advance(&mut term, b"\x1b[1 q\x1b[0 q");
+    assert_eq!(term.cursor_shape, CursorShape::Beam);
+
+    // Distinct mouse modes (?1000, ?1002, ?1003) & synced mouse_reporting
+    parser.advance(&mut term, b"\x1b[?1000h");
+    assert_eq!(term.mouse_mode, MouseMode::Normal);
+    assert!(term.mouse_reporting);
+    parser.advance(&mut term, b"\x1b[?1002h");
+    assert_eq!(term.mouse_mode, MouseMode::ButtonMotion);
+    assert!(term.mouse_reporting);
+    parser.advance(&mut term, b"\x1b[?1003h");
+    assert_eq!(term.mouse_mode, MouseMode::AnyMotion);
+    assert!(term.mouse_reporting);
+    parser.advance(&mut term, b"\x1b[?1003l");
+    assert_eq!(term.mouse_mode, MouseMode::None);
+    assert!(!term.mouse_reporting);
+
+    // ?2026 sync update, ?1004 focus reporting, ?7 DECAWM, ?6 DECOM + DECRQM
+    parser.advance(&mut term, b"\x1b[?2026h\x1b[?1004h\x1b[?7l");
+    assert!(term.sync_update);
+    assert!(term.focus_reporting);
+    assert!(!term.auto_wrap);
+
+    // With DECAWM off, printing past last column overwrites last column without wrapping.
+    parser.advance(&mut term, b"\x1b[1;1H1234567890XYZ");
+    assert_eq!(term.cursor_y, 0);
+    assert_eq!(term.cursor_x, 9);
+    assert_eq!(term.visible_row(0)[9].ch, 'Z');
+
+    // DECOM (?6) constrains CUP & DSR 6 to scroll region [2..5] (1-based)
+    parser.advance(&mut term, b"\x1b[2;5r\x1b[?6h");
+    assert!(term.origin_mode);
+    assert_eq!((term.cursor_x, term.cursor_y), (0, 1));
+    parser.advance(&mut term, b"\x1b[99;1H");
+    assert_eq!(term.cursor_y, 4); // clamped to scroll_bottom (row index 4)
+    term.pending_reply.clear();
+    parser.advance(&mut term, b"\x1b[6n");
+    assert_eq!(term.pending_reply, b"\x1b[4;1R");
+
+    // DECRQM for ?6, ?7, ?1004, ?2026
+    term.pending_reply.clear();
+    parser.advance(
+        &mut term,
+        b"\x1b[?6$p\x1b[?7$p\x1b[?1004$p\x1b[?2026$p\x1b[?2026l\x1b[?2026$p",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&term.pending_reply),
+        "\x1b[?6;1$y\x1b[?7;2$y\x1b[?1004;1$y\x1b[?2026;1$y\x1b[?2026;2$y"
+    );
+}
+
+#[test]
+fn osc_color_queries_osc52_write_only_bel_and_dec_special_graphics() {
+    let fg = Rgb(0x12, 0x34, 0x56);
+    let bg = Rgb(0xaa, 0xbb, 0xcc);
+    let mut term = Terminal::with_config(20, 4, fg, bg, 10);
+    let mut custom = ANSI_16;
+    custom[2] = Rgb(0x01, 0x23, 0x45);
+    term.set_palette(custom);
+    let mut parser = vte::Parser::new();
+
+    // OSC 10, 11, 4 queries
+    parser.advance(
+        &mut term,
+        b"\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]4;2;?\x1b\\",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&term.pending_reply),
+        "\x1b]10;rgb:1212/3434/5656\x1b\\\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\\x1b]4;2;rgb:0101/2323/4545\x1b\\"
+    );
+
+    // OSC 52 write succeeds; `?` read query is strictly ignored (no reply, no overwrite).
+    term.pending_reply.clear();
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\");
+    assert_eq!(term.take_pending_clipboard().as_deref(), Some("hello world"));
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    parser.advance(&mut term, b"\x1b]52;c;?\x1b\\");
+    assert!(term.pending_reply.is_empty());
+    assert_eq!(term.pending_clipboard, None);
+
+    // Invalid base64 is ignored
+    parser.advance(&mut term, b"\x1b]52;c;***invalid***\x1b\\");
+    assert_eq!(term.pending_clipboard, None);
+
+    // BEL (0x07)
+    assert!(!term.take_bell());
+    parser.advance(&mut term, b"\x07");
+    assert!(term.bell_rung);
+    assert!(term.take_bell());
+    assert!(!term.take_bell());
+
+    // DEC Special Graphics via G0 (`ESC ( 0` / `ESC ( B`) and G1 (`ESC ) 0` + SO/SI)
+    parser.advance(&mut term, b"\x1b(0lqqk\x1b(BA\x1b)0\x0exmjn\x0fB");
+    assert_eq!(row_text(term.visible_row(0)), "┌──┐A│└┘┼B");
+}
+
+#[test]
+fn dirty_row_tracking_marks_exact_rows_and_falls_back_above_256() {
+    let mut term = Terminal::new(10, 6);
+    let mut parser = vte::Parser::new();
+
+    // Fresh terminal starts all-dirty.
+    assert!(term.is_all_dirty());
+    let init = term.take_dirty_state();
+    assert!(init.all);
+    assert!(term.take_dirty_state().is_empty());
+
+    // Printing on row 0 marks only row 0 dirty.
+    parser.advance(&mut term, b"hi");
+    let d1 = term.take_dirty_state();
+    assert!(!d1.all);
+    assert!(d1.is_row_dirty(0));
+    assert!(!d1.is_row_dirty(1));
+    assert!(!d1.is_row_dirty(2));
+
+    // Moving cursor from row 0 to row 3 marks rows 0 and 3 dirty.
+    parser.advance(&mut term, b"\x1b[4;1H");
+    let d2 = term.take_dirty_state();
+    assert!(!d2.all);
+    assert!(d2.is_row_dirty(0));
+    assert!(!d2.is_row_dirty(1));
+    assert!(d2.is_row_dirty(3));
+
+    // Full-screen clear marks all dirty.
+    parser.advance(&mut term, b"\x1b[2J");
+    let d3 = term.take_dirty_state();
+    assert!(d3.all);
+
+    // >256 rows falls back to `all = true`.
+    let mut tall = Terminal::new(10, 260);
+    let _ = tall.take_dirty_state();
+    tall.mark_row_dirty(5);
+    assert!(tall.take_dirty_state().all);
 }

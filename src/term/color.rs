@@ -96,14 +96,35 @@ fn parse_named_color(name: &str) -> Option<Rgb> {
     }
 }
 
+/// Default 16-color ANSI palette (Catppuccin Mocha inspired, with visibly distinct bright variants).
+pub const ANSI_16: [Rgb; 16] = [
+    Rgb(0x45, 0x47, 0x5a), // 0 Black
+    Rgb(0xf3, 0x8b, 0xa8), // 1 Red
+    Rgb(0xa6, 0xe3, 0xa1), // 2 Green
+    Rgb(0xf9, 0xe2, 0xaf), // 3 Yellow
+    Rgb(0x89, 0xb4, 0xfa), // 4 Blue
+    Rgb(0xf5, 0xc2, 0xe7), // 5 Magenta
+    Rgb(0x94, 0xe2, 0xd5), // 6 Cyan
+    Rgb(0xba, 0xc2, 0xde), // 7 White
+    Rgb(0x58, 0x5b, 0x70), // 8 Bright Black
+    Rgb(0xff, 0xa4, 0xbe), // 9 Bright Red
+    Rgb(0xc0, 0xf2, 0xbb), // 10 Bright Green
+    Rgb(0xff, 0xf0, 0xca), // 11 Bright Yellow
+    Rgb(0xa8, 0xca, 0xff), // 12 Bright Blue
+    Rgb(0xff, 0xd9, 0xf5), // 13 Bright Magenta
+    Rgb(0xb2, 0xf2, 0xe7), // 14 Bright Cyan
+    Rgb(0xcd, 0xd6, 0xf4), // 15 Bright White
+];
+
 /// Parses 256-color (`38;5;N` / `38:5:N`) or 24-bit TrueColor (`38;2;R;G;B` / `38:2::R:G:B`) SGR sequences.
 pub fn parse_extended_color<'a>(
     sub: &[u16],
     iter: &mut impl Iterator<Item = &'a [u16]>,
+    palette: &[Rgb; 16],
 ) -> Option<Rgb> {
     if sub.len() >= 3 {
         return match sub[1] {
-            5 => Some(ansi_256_to_rgb(sub[2] as u8)),
+            5 => Some(ansi_256_to_rgb_with_palette(sub[2] as u8, palette)),
             2 if sub.len() >= 6 => Some(Rgb(sub[3] as u8, sub[4] as u8, sub[5] as u8)),
             2 if sub.len() == 5 => Some(Rgb(sub[2] as u8, sub[3] as u8, sub[4] as u8)),
             _ => None,
@@ -114,7 +135,7 @@ pub fn parse_extended_color<'a>(
     match kind {
         5 => {
             let idx = iter.next()?.first().copied()?;
-            Some(ansi_256_to_rgb(idx as u8))
+            Some(ansi_256_to_rgb_with_palette(idx as u8, palette))
         }
         2 => {
             let r = iter.next()?.first().copied()? as u8;
@@ -126,29 +147,15 @@ pub fn parse_extended_color<'a>(
     }
 }
 
-/// Converts a standard 8-bit xterm color index (0..=255) into `Rgb`.
+/// Converts a standard 8-bit xterm color index (0..=255) into `Rgb` using the default `ANSI_16` palette.
 pub fn ansi_256_to_rgb(idx: u8) -> Rgb {
-    const ANSI_16: [Rgb; 16] = [
-        Rgb(0x45, 0x47, 0x5a), // 0 Black
-        Rgb(0xf3, 0x8b, 0xa8), // 1 Red
-        Rgb(0xa6, 0xe3, 0xa1), // 2 Green
-        Rgb(0xf9, 0xe2, 0xaf), // 3 Yellow
-        Rgb(0x89, 0xb4, 0xfa), // 4 Blue
-        Rgb(0xf5, 0xc2, 0xe7), // 5 Magenta
-        Rgb(0x94, 0xe2, 0xd5), // 6 Cyan
-        Rgb(0xba, 0xc2, 0xde), // 7 White
-        Rgb(0x58, 0x5b, 0x70), // 8 Bright Black
-        Rgb(0xf3, 0x8b, 0xa8), // 9 Bright Red
-        Rgb(0xa6, 0xe3, 0xa1), // 10 Bright Green
-        Rgb(0xf9, 0xe2, 0xaf), // 11 Bright Yellow
-        Rgb(0x89, 0xb4, 0xfa), // 12 Bright Blue
-        Rgb(0xf5, 0xc2, 0xe7), // 13 Bright Magenta
-        Rgb(0x94, 0xe2, 0xd5), // 14 Bright Cyan
-        Rgb(0xa6, 0xad, 0xc8), // 15 Bright White
-    ];
+    ansi_256_to_rgb_with_palette(idx, &ANSI_16)
+}
 
+/// Converts a standard 8-bit xterm color index (0..=255) into `Rgb`, using `palette` for `0..16`.
+pub fn ansi_256_to_rgb_with_palette(idx: u8, palette: &[Rgb; 16]) -> Rgb {
     match idx {
-        0..=15 => ANSI_16[idx as usize],
+        0..=15 => palette[idx as usize],
         16..=231 => {
             let c = idx - 16;
             let r = c / 36;

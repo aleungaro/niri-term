@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process;
 
 use crate::config::{
-    AppConfig, DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, load_config_file,
-    parse_scrollback_value,
+    AppConfig, DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, expand_tilde_with_home,
+    load_config_file, parse_scrollback_value,
 };
 use crate::term::color::Rgb;
 
@@ -40,15 +40,22 @@ pub fn help_message() -> String {
 Minimal native Wayland terminal emulator for niri
 
 USAGE:
-    {PKG_NAME} [OPTIONS]
+    {PKG_NAME} [OPTIONS] [-e <CMD> [ARGS...] | -- <CMD> [ARGS...]]
 
 OPTIONS:
     -c, --config <PATH>               Load config file (default: ~/.config/niri-term/config)
     -b, --bg, --background <COLOR>    Set terminal background color (default: #181825)
                                       Accepts #RRGGBB, #RGB, or presets:
-                                      black, charcoal, slate, navy, mocha, dracula,
-                                      nord, gruvbox, solarized-dark, solarized-light, white
+                                      default, mocha, black, charcoal, slate, navy,
+                                      dracula, nord, gruvbox, solarized-dark,
+                                      solarized-light, white
     -s, --scrollback <LINES>          Set maximum scrollback history lines (default: {DEFAULT_SCROLLBACK_LINES}, max: {MAX_SCROLLBACK_LINES})
+    -D, --working-directory <DIR>     Set initial working directory (expands leading ~/)
+    -t, --title <TITLE>               Set initial window title
+        --app-id, --class <ID>        Set Wayland app_id / window class
+        --no-topbar                   Hide the top header bar
+    -e <CMD> [ARGS...]                Execute command instead of the default shell
+    -- <CMD> [ARGS...]                Stop option parsing and execute command with remaining args
     -h, --help                        Show application name, version, and this help message
     -V, --version                     Show application name and version
 "
@@ -64,22 +71,29 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    parse_args_with_options(args, true)
+    let home = env::var("HOME").ok();
+    parse_args_with_options(args, true, home.as_deref())
 }
 
-fn parse_args_with_options<I, S>(args: I, load_default_config: bool) -> Result<CliOutcome, String>
+fn parse_args_with_options<I, S>(
+    args: I,
+    load_default_config: bool,
+    home: Option<&str>,
+) -> Result<CliOutcome, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
 
-    // Pass 1: Check help/version and extract optional `-c` / `--config` path first.
+    // Pass 1: Check help/version and extract optional `-c` / `--config` path first,
+    // stopping immediately at `-e` or `--` so child command arguments are never inspected.
     let mut explicit_config: Option<PathBuf> = None;
     let mut idx = 0;
     while idx < collected.len() {
         let arg = collected[idx].as_str();
         match arg {
+            "-e" | "--" => break,
             "-h" | "--help" => return Ok(CliOutcome::ShowHelp(help_message())),
             "-V" | "--version" => return Ok(CliOutcome::ShowVersion(version_message())),
             "-c" | "--config" => {
@@ -87,7 +101,15 @@ where
                 let path = collected
                     .get(idx)
                     .ok_or_else(|| format!("option '{arg}' requires a <PATH> value"))?;
+                if path.is_empty() {
+                    return Err("config file path cannot be empty".to_string());
+                }
                 explicit_config = Some(PathBuf::from(path));
+            }
+            "-b" | "--bg" | "--background" | "-s" | "--scrollback" | "-D"
+            | "--working-directory" | "-t" | "--title" | "--app-id" | "--class" => {
+                // Skip the option's value token so values like `-h` or `-e` are not misparsed.
+                idx += 1;
             }
             _ => {
                 if let Some(val) = arg
@@ -130,6 +152,47 @@ where
                     .ok_or_else(|| format!("option '{arg}' requires a <LINES> number"))?;
                 cfg.scrollback_lines = parse_scrollback_value(val)?;
             }
+            "-D" | "--working-directory" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| format!("option '{arg}' requires a <DIR> value"))?;
+                if val.is_empty() {
+                    return Err(format!("option '{arg}' directory cannot be empty"));
+                }
+                cfg.working_dir = Some(expand_tilde_with_home(val, home));
+            }
+            "-t" | "--title" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| format!("option '{arg}' requires a <TITLE> value"))?;
+                if val.is_empty() {
+                    return Err(format!("option '{arg}' title cannot be empty"));
+                }
+                cfg.title = Some(val.to_string());
+            }
+            "--app-id" | "--class" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| format!("option '{arg}' requires an <ID> value"))?;
+                if val.is_empty() {
+                    return Err(format!("option '{arg}' value cannot be empty"));
+                }
+                cfg.app_id = Some(val.to_string());
+            }
+            "--no-topbar" => {
+                cfg.topbar = false;
+            }
+            "-e" | "--" => {
+                let cmd: Vec<String> = iter.map(str::to_string).collect();
+                if cmd.is_empty() || cmd[0].is_empty() {
+                    return Err(match arg {
+                        "-e" => "option '-e' requires a <CMD> to execute".to_string(),
+                        _ => "expected a <CMD> after '--'".to_string(),
+                    });
+                }
+                cfg.command = Some(cmd);
+                break;
+            }
             _ => {
                 if arg.starts_with("--config=") || arg.starts_with("-c=") {
                     continue;
@@ -144,6 +207,30 @@ where
                     .or_else(|| arg.strip_prefix("-s="))
                 {
                     cfg.scrollback_lines = parse_scrollback_value(val)?;
+                } else if let Some(val) = arg
+                    .strip_prefix("--working-directory=")
+                    .or_else(|| arg.strip_prefix("-D="))
+                {
+                    if val.is_empty() {
+                        return Err("working directory cannot be empty".to_string());
+                    }
+                    cfg.working_dir = Some(expand_tilde_with_home(val, home));
+                } else if let Some(val) = arg
+                    .strip_prefix("--title=")
+                    .or_else(|| arg.strip_prefix("-t="))
+                {
+                    if val.is_empty() {
+                        return Err("window title cannot be empty".to_string());
+                    }
+                    cfg.title = Some(val.to_string());
+                } else if let Some(val) = arg
+                    .strip_prefix("--app-id=")
+                    .or_else(|| arg.strip_prefix("--class="))
+                {
+                    if val.is_empty() {
+                        return Err("app-id value cannot be empty".to_string());
+                    }
+                    cfg.app_id = Some(val.to_string());
                 } else {
                     return Err(format!("unrecognized option '{arg}'"));
                 }
@@ -161,13 +248,20 @@ mod tests {
     #[test]
     fn help_contains_app_name_and_version() {
         for flag in ["-h", "--help"] {
-            let out = parse_args_with_options([flag], false).expect("parse help");
+            let out = parse_args_with_options([flag], false, None).expect("parse help");
             match out {
                 CliOutcome::ShowHelp(msg) => {
                     assert!(msg.starts_with(&format!("{PKG_NAME} {PKG_VERSION}\n")));
                     assert!(msg.contains("--config"));
                     assert!(msg.contains("--background"));
                     assert!(msg.contains("--scrollback"));
+                    assert!(msg.contains("--working-directory"));
+                    assert!(msg.contains("--title"));
+                    assert!(msg.contains("--app-id"));
+                    assert!(msg.contains("--class"));
+                    assert!(msg.contains("--no-topbar"));
+                    assert!(msg.contains("-e <CMD>"));
+                    assert!(msg.contains("-- <CMD>"));
                 }
                 other => panic!("unexpected outcome: {other:?}"),
             }
@@ -177,14 +271,14 @@ mod tests {
     #[test]
     fn version_contains_app_name_and_version() {
         for flag in ["-V", "--version"] {
-            let out = parse_args_with_options([flag], false).expect("parse version");
+            let out = parse_args_with_options([flag], false, None).expect("parse version");
             assert_eq!(out, CliOutcome::ShowVersion(format!("{PKG_NAME} {PKG_VERSION}\n")));
         }
     }
 
     #[test]
     fn parses_background_and_scrollback_variants() {
-        let out = parse_args_with_options(["-b", "#112233", "-s", "5000"], false)
+        let out = parse_args_with_options(["-b", "#112233", "-s", "5000"], false, None)
             .expect("parse flags");
         match out {
             CliOutcome::Run(cfg) => {
@@ -198,6 +292,118 @@ mod tests {
     }
 
     #[test]
+    fn parses_new_window_and_runtime_flags() {
+        let out = parse_args_with_options(
+            [
+                "-D",
+                "~/projects/niri-term",
+                "-t",
+                "Dev Shell",
+                "--app-id",
+                "niri-term-dev",
+                "--no-topbar",
+            ],
+            false,
+            Some("/home/alice"),
+        )
+        .expect("parse new flags");
+        match out {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.working_dir.as_deref(), Some("/home/alice/projects/niri-term"));
+                assert_eq!(cfg.title.as_deref(), Some("Dev Shell"));
+                assert_eq!(cfg.app_id.as_deref(), Some("niri-term-dev"));
+                assert!(!cfg.topbar);
+                assert_eq!(cfg.command, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Also test `--class` alias and `=` forms.
+        let out_eq = parse_args_with_options(
+            [
+                "--working-directory=/tmp/work",
+                "--title=Build",
+                "--class=floating-term",
+            ],
+            false,
+            Some("/home/alice"),
+        )
+        .expect("parse equals variants");
+        match out_eq {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.working_dir.as_deref(), Some("/tmp/work"));
+                assert_eq!(cfg.title.as_deref(), Some("Build"));
+                assert_eq!(cfg.app_id.as_deref(), Some("floating-term"));
+                assert!(cfg.topbar);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn command_e_and_double_dash_capture_args_verbatim() {
+        // `-e ls -la` must pass `["ls", "-la"]` without parsing `-la` as a niri-term flag.
+        let out_e = parse_args_with_options(
+            ["--no-topbar", "-e", "ls", "-la", "--help", "-V", "-c", "ignored"],
+            false,
+            None,
+        )
+        .expect("parse -e command");
+        match out_e {
+            CliOutcome::Run(cfg) => {
+                assert!(!cfg.topbar);
+                assert_eq!(
+                    cfg.command,
+                    Some(vec![
+                        "ls".to_string(),
+                        "-la".to_string(),
+                        "--help".to_string(),
+                        "-V".to_string(),
+                        "-c".to_string(),
+                        "ignored".to_string(),
+                    ])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let out_dd = parse_args_with_options(
+            ["-t", "Monitor", "--", "htop", "-d", "10", "--help"],
+            false,
+            None,
+        )
+        .expect("parse -- command");
+        match out_dd {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.title.as_deref(), Some("Monitor"));
+                assert_eq!(
+                    cfg.command,
+                    Some(vec![
+                        "htop".to_string(),
+                        "-d".to_string(),
+                        "10".to_string(),
+                        "--help".to_string(),
+                    ])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn option_values_resembling_flags_do_not_trigger_help_or_version() {
+        let out = parse_args_with_options(["-t", "--help", "--class", "-V"], false, None)
+            .expect("parse flag-like values");
+        match out {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.title.as_deref(), Some("--help"));
+                assert_eq!(cfg.app_id.as_deref(), Some("-V"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
     fn explicit_config_is_overridden_by_cli_flags() {
         let path = env::temp_dir().join(format!(
             "niri-term-cli-test-{}.conf",
@@ -205,12 +411,16 @@ mod tests {
         ));
         std::fs::write(
             &path,
-            "background = #000000\nscrollback = 1200\npadding = 14\n",
+            "background = #000000\nscrollback = 1200\npadding = 14\ntopbar = on\n",
         )
         .expect("write temp config");
 
         let path_str = path.to_string_lossy().into_owned();
-        let res = parse_args_with_options(["-c", &path_str, "--bg=#223344"], false);
+        let res = parse_args_with_options(
+            ["-c", &path_str, "--bg=#223344", "--no-topbar"],
+            false,
+            None,
+        );
         let _ = std::fs::remove_file(&path);
 
         match res.expect("parse with explicit config") {
@@ -218,6 +428,7 @@ mod tests {
                 assert_eq!(cfg.background, Rgb(0x22, 0x33, 0x44));
                 assert_eq!(cfg.scrollback_lines, 1200);
                 assert_eq!(cfg.padding_logical, 14);
+                assert!(!cfg.topbar);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -225,14 +436,24 @@ mod tests {
 
     #[test]
     fn rejects_missing_or_invalid_options() {
-        assert!(parse_args_with_options(["--bg"], false).is_err());
-        assert!(parse_args_with_options(["--config"], false).is_err());
+        assert!(parse_args_with_options(["--bg"], false, None).is_err());
+        assert!(parse_args_with_options(["--config"], false, None).is_err());
         assert!(
-            parse_args_with_options(["--config", "/nonexistent/niri-term-missing.conf"], false)
+            parse_args_with_options(["--config", "/nonexistent/niri-term-missing.conf"], false, None)
                 .is_err()
         );
-        assert!(parse_args_with_options(["--scrollback", "9999999"], false).is_err());
-        assert!(parse_args_with_options(["--bg", "not-a-color"], false).is_err());
-        assert!(parse_args_with_options(["--unknown"], false).is_err());
+        assert!(parse_args_with_options(["--scrollback", "9999999"], false, None).is_err());
+        assert!(parse_args_with_options(["--bg", "not-a-color"], false, None).is_err());
+        assert!(parse_args_with_options(["--unknown"], false, None).is_err());
+        assert!(parse_args_with_options(["-e"], false, None).is_err());
+        assert!(parse_args_with_options(["--"], false, None).is_err());
+        assert!(parse_args_with_options(["-e", ""], false, None).is_err());
+        assert!(parse_args_with_options(["--", ""], false, None).is_err());
+        assert!(parse_args_with_options(["-D"], false, None).is_err());
+        assert!(parse_args_with_options(["--working-directory="], false, None).is_err());
+        assert!(parse_args_with_options(["-t"], false, None).is_err());
+        assert!(parse_args_with_options(["--title="], false, None).is_err());
+        assert!(parse_args_with_options(["--app-id"], false, None).is_err());
+        assert!(parse_args_with_options(["--class="], false, None).is_err());
     }
 }

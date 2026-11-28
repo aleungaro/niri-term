@@ -20,13 +20,18 @@ use smithay_client_toolkit::{
     compositor::CompositorState,
     data_device_manager::DataDeviceManagerState,
     output::OutputState,
+    primary_selection::PrimarySelectionManagerState,
     reexports::{
         calloop::{EventLoop, Interest, PostAction},
         calloop_wayland_source::WaylandSource,
         client::{Connection, globals::registry_queue_init},
     },
     registry::RegistryState,
-    seat::{SeatState, keyboard::Modifiers},
+    seat::{
+        SeatState,
+        keyboard::Modifiers,
+        pointer::cursor_shape::CursorShapeManager,
+    },
     shell::{
         WaylandSurface,
         xdg::{XdgShell, window::WindowDecorations},
@@ -34,14 +39,15 @@ use smithay_client_toolkit::{
     shm::{Shm, slot::SlotPool},
 };
 
-use config::AppConfig;
+use config::{AppConfig, CursorStyle};
 use pty::Pty;
 use render::{font::FontRenderer, topbar::TopbarTracker};
-use term::Terminal;
+use term::{CursorShape, Terminal};
 use wayland::{
-    APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH, PtyEventSource,
+    APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_SCALE_120, PtyEventSource,
     clipboard_state::WaylandClipboard,
     pointer_state::PointerState,
+    protocols::FractionalScaleState,
 };
 
 fn main() {
@@ -75,11 +81,32 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         XdgShell::bind(&globals, &qh).map_err(|e| format!("xdg_wm_base not available: {e}"))?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm not available: {e}"))?;
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+    let primary_selection_manager = PrimarySelectionManagerState::bind(&globals, &qh).ok();
+    let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
 
     let font = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())?;
-    let (init_cols, init_rows) = App::initial_grid_size(&font, cfg.padding_logical);
-    let (pty, pty_poll_fd) = Pty::spawn(init_cols as u16, init_rows as u16)
-        .map_err(|e| format!("failed to spawn shell PTY: {e}"))?;
+    let (init_cols, init_rows) =
+        App::initial_grid_size(&font, cfg.padding_logical, cfg.topbar);
+    let (pty, pty_poll_fd) = if let Some(ref cmd) = cfg.command {
+        let program = cmd.first().map(String::as_str);
+        let extra_args: Vec<&str> = cmd.iter().skip(1).map(String::as_str).collect();
+        Pty::spawn_with_options(
+            program,
+            &extra_args,
+            cfg.working_dir.as_deref(),
+            init_cols as u16,
+            init_rows as u16,
+        )
+    } else {
+        Pty::spawn_with_options(
+            None,
+            &[],
+            cfg.working_dir.as_deref(),
+            init_cols as u16,
+            init_rows as u16,
+        )
+    }
+    .map_err(|e| format!("failed to spawn shell PTY: {e}"))?;
 
     let pty_interest = Rc::new(Cell::new(Interest::READ));
     let pty_token = loop_handle
@@ -103,9 +130,12 @@ fn run(cfg: AppConfig) -> Result<(), String> {
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title(APP_NAME);
-    window.set_app_id(APP_NAME);
+    window.set_title(cfg.title.as_deref().unwrap_or(APP_NAME));
+    window.set_app_id(cfg.app_id.as_deref().unwrap_or(APP_NAME));
     window.set_min_size(Some((160, 100)));
+
+    let fractional_scale =
+        FractionalScaleState::bind_and_attach(&globals, &qh, window.wl_surface());
     window.commit();
 
     if let Ok(token) = env::var("XDG_ACTIVATION_TOKEN") {
@@ -119,29 +149,60 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let pool = SlotPool::new((INITIAL_WIDTH * INITIAL_HEIGHT * 4) as usize, &shm)
         .map_err(|e| format!("failed to allocate wl_shm SlotPool: {e}"))?;
 
-    let initial_cwd = pty.working_directory();
+    let initial_cwd = if cfg.topbar {
+        pty.working_directory()
+    } else {
+        None
+    };
+
+    let mut term = Terminal::with_config(
+        init_cols,
+        init_rows,
+        cfg.foreground,
+        cfg.background,
+        cfg.scrollback_lines,
+    );
+    term.set_palette(cfg.palette);
+    term.set_cursor_color(cfg.cursor_color);
+    term.set_default_cursor_shape(match cfg.cursor_style {
+        CursorStyle::Block => CursorShape::Block,
+        CursorStyle::Beam => CursorShape::Beam,
+        CursorStyle::Underline => CursorShape::Underline,
+    });
 
     let mut app = App {
         conn: conn.clone(),
         qh: qh.clone(),
         registry_state: RegistryState::new(&globals),
+        compositor,
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         shm,
-        clipboard: WaylandClipboard::new(data_device_manager),
+        fractional_scale,
+        cursor_shape_manager,
+        clipboard: WaylandClipboard::new(data_device_manager, primary_selection_manager),
         pointer_state: PointerState::default(),
         last_serial: 0,
         window,
         pool,
         buffer: None,
         buf_dimensions: (0, 0),
+        opaque_region_size: None,
         logical_width: INITIAL_WIDTH,
         logical_height: INITIAL_HEIGHT,
-        scale_factor: 1,
+        scale_120: MIN_SCALE_120,
         padding_logical: cfg.padding_logical,
         default_font_px: cfg.font_size,
+        show_topbar: cfg.topbar,
+        pinned_title: cfg.title,
+        osc_title: None,
         configured: false,
         dirty: true,
+        force_full_redraw: true,
+        dirty_topbar: true,
+        prev_cursor: None,
+        prev_focused: false,
+        prev_display_offset: 0,
         frame_pending: false,
         exit: false,
         keyboard: None,
@@ -149,13 +210,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         modifiers: Modifiers::default(),
         loop_handle,
         font,
-        term: Terminal::with_config(
-            init_cols,
-            init_rows,
-            cfg.foreground,
-            cfg.background,
-            cfg.scrollback_lines,
-        ),
+        term,
         parser: vte::Parser::new(),
         pty,
         pty_write_queue: VecDeque::new(),
@@ -165,6 +220,10 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         fg_timer_armed: false,
         idle_poll_ticks_left: 0,
         last_proc_poll: Some(Instant::now()),
+        bell_active: false,
+        bell_timer_token: None,
+        sync_timed_out: false,
+        sync_timer_token: None,
     };
 
     while !app.exit {
@@ -176,7 +235,11 @@ fn run(cfg: AppConfig) -> Result<(), String> {
             break;
         }
 
-        if app.configured && app.dirty && !app.frame_pending {
+        if app.configured
+            && app.dirty
+            && !app.frame_pending
+            && (!app.term.sync_update || app.sync_timed_out)
+        {
             app.draw();
             let _ = conn.flush();
         }

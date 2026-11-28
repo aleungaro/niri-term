@@ -1,6 +1,7 @@
 pub mod clipboard_state;
 mod handlers;
 pub mod pointer_state;
+pub mod protocols;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -11,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
-    compositor::FrameCallbackData,
+    compositor::{CompositorState, FrameCallbackData, Region},
     output::OutputState,
     reexports::{
         calloop::{
@@ -24,12 +25,13 @@ use smithay_client_toolkit::{
             Connection, QueueHandle,
             protocol::{wl_keyboard, wl_shm},
         },
+        protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     },
     registry::RegistryState,
     seat::{
         SeatState,
         keyboard::{KeyEvent, Modifiers},
-        pointer::AxisScroll,
+        pointer::{AxisScroll, cursor_shape::CursorShapeManager},
     },
     shell::{
         WaylandSurface,
@@ -43,31 +45,36 @@ use smithay_client_toolkit::{
 
 use crate::clipboard::format_paste_payload;
 use crate::input::{
-    KeyAction, encode_alt_scroll_key, encode_mouse_wheel, translate_key,
+    KeyAction, encode_alt_scroll_key, encode_mouse_wheel_with_mods, translate_key,
 };
-use crate::pty::Pty;
+use crate::pty::{Pty, sanitize_label};
 use crate::render::{
     FrameParams,
     canvas::Canvas,
     font::FontRenderer,
     render_frame,
-    topbar::{TOPBAR_HEIGHT_LOGICAL, TopbarTracker},
+    topbar::{TopbarTracker, topbar_height_phys},
 };
-use crate::term::Terminal;
+use crate::term::{MouseMode, Terminal};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
+use protocols::FractionalScaleState;
 
 pub const APP_NAME: &str = "niri-term";
 pub const INITIAL_WIDTH: u32 = 820;
 pub const INITIAL_HEIGHT: u32 = 540;
 pub const MAX_LOGICAL_DIM: u32 = 8192;
 pub const MAX_SCALE_FACTOR: i32 = 8;
+pub const MIN_SCALE_120: u32 = 120;
+pub const MAX_SCALE_120: u32 = 960;
 
 const ACTIVE_CMD_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const IDLE_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROC_POLL_MIN_INTERVAL: Duration = Duration::from_millis(25);
+const BELL_FLASH_DURATION: Duration = Duration::from_millis(120);
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Maximum bytes drained from the PTY per calloop dispatch so output floods cannot starve input or vsync.
 const MAX_PTY_READ_BYTES: usize = 256 * 1024;
@@ -76,6 +83,21 @@ const MAX_PTY_WRITE_QUEUE: usize = 2 * 1024 * 1024;
 
 const fn interest_eq(a: Interest, b: Interest) -> bool {
     a.readable == b.readable && a.writable == b.writable
+}
+
+/// Converts a logical pixel dimension to physical pixels using half-away-from-zero rounding
+/// per the Wayland `wp_fractional_scale_v1` specification (`120` = `1.0x`).
+#[inline]
+pub fn scale_logical_to_phys(logical: u32, scale_120: u32) -> u32 {
+    let scale = u64::from(scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120));
+    ((u64::from(logical) * scale + 60) / 120) as u32
+}
+
+/// Converts a logical `usize` metric (such as padding) to physical pixels at `scale_120 / 120`.
+#[inline]
+pub fn scale_logical_to_phys_usize(logical: usize, scale_120: u32) -> usize {
+    let scale = u64::from(scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120));
+    ((logical as u64 * scale + 60) / 120) as usize
 }
 
 /// Level-triggered PTY event source whose read/write interest updates dynamically without `RefCell` panics.
@@ -142,9 +164,12 @@ pub struct App {
     pub(crate) conn: Connection,
     pub(crate) qh: QueueHandle<App>,
     pub(crate) registry_state: RegistryState,
+    pub(crate) compositor: CompositorState,
     pub(crate) seat_state: SeatState,
     pub(crate) output_state: OutputState,
     pub(crate) shm: Shm,
+    pub(crate) fractional_scale: FractionalScaleState,
+    pub(crate) cursor_shape_manager: Option<CursorShapeManager>,
     pub(crate) clipboard: WaylandClipboard,
     pub(crate) pointer_state: PointerState,
     pub(crate) last_serial: u32,
@@ -153,13 +178,22 @@ pub struct App {
     pub(crate) pool: SlotPool,
     pub(crate) buffer: Option<Buffer>,
     pub(crate) buf_dimensions: (u32, u32),
+    pub(crate) opaque_region_size: Option<(u32, u32)>,
     pub(crate) logical_width: u32,
     pub(crate) logical_height: u32,
-    pub(crate) scale_factor: i32,
+    pub(crate) scale_120: u32,
     pub(crate) padding_logical: usize,
     pub(crate) default_font_px: f32,
+    pub(crate) show_topbar: bool,
+    pub(crate) pinned_title: Option<String>,
+    pub(crate) osc_title: Option<String>,
     pub(crate) configured: bool,
     pub(crate) dirty: bool,
+    pub(crate) force_full_redraw: bool,
+    pub(crate) dirty_topbar: bool,
+    pub(crate) prev_cursor: Option<(usize, usize)>,
+    pub(crate) prev_focused: bool,
+    pub(crate) prev_display_offset: usize,
     pub(crate) frame_pending: bool,
     pub(crate) exit: bool,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -178,19 +212,92 @@ pub struct App {
     pub(crate) fg_timer_armed: bool,
     pub(crate) idle_poll_ticks_left: u8,
     pub(crate) last_proc_poll: Option<Instant>,
+
+    pub(crate) bell_active: bool,
+    pub(crate) bell_timer_token: Option<RegistrationToken>,
+    pub(crate) sync_timed_out: bool,
+    pub(crate) sync_timer_token: Option<RegistrationToken>,
 }
 
 impl App {
-    pub fn initial_grid_size(font: &FontRenderer, padding_logical: usize) -> (usize, usize) {
+    pub fn initial_grid_size(
+        font: &FontRenderer,
+        padding_logical: usize,
+        show_topbar: bool,
+    ) -> (usize, usize) {
+        let topbar_h = topbar_height_phys(show_topbar, MIN_SCALE_120);
         let usable_w = (INITIAL_WIDTH as usize).saturating_sub(padding_logical * 2);
-        let usable_h = (INITIAL_HEIGHT as usize)
-            .saturating_sub(TOPBAR_HEIGHT_LOGICAL + padding_logical * 2);
+        let usable_h = (INITIAL_HEIGHT as usize).saturating_sub(topbar_h + padding_logical * 2);
         let cols = (usable_w / font.cell_width).max(2);
         let rows = (usable_h / font.cell_height).max(1);
         (cols, rows)
     }
 
+    pub(crate) fn on_fractional_scale_changed(&mut self, scale: u32) {
+        self.apply_scale_120(scale.clamp(MIN_SCALE_120, MAX_SCALE_120));
+    }
+
+    pub(crate) fn apply_scale_120(&mut self, next_scale_120: u32) {
+        let clamped = next_scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        if self.scale_120 != clamped {
+            self.scale_120 = clamped;
+            self.font.set_scale_120(clamped);
+            self.update_grid_geometry();
+            self.update_cursor_shape(false);
+        }
+    }
+
+    fn desired_cursor_shape(&self) -> Shape {
+        let over_topbar = self
+            .pointer_state
+            .is_over_topbar(self.scale_120, self.show_topbar);
+        let in_mouse_mode = self.term.mouse_mode != MouseMode::None && !self.modifiers.shift;
+        if over_topbar || in_mouse_mode {
+            Shape::Default
+        } else {
+            Shape::Text
+        }
+    }
+
+    pub(crate) fn update_cursor_shape(&mut self, force: bool) {
+        let (Some(dev), Some(serial)) = (
+            self.pointer_state.cursor_shape_device.as_ref(),
+            self.pointer_state.enter_serial,
+        ) else {
+            return;
+        };
+        if !self.pointer_state.pointer_inside {
+            return;
+        }
+        let shape = self.desired_cursor_shape();
+        if force || self.pointer_state.current_shape != Some(shape) {
+            dev.set_shape(serial, shape);
+            self.pointer_state.current_shape = Some(shape);
+        }
+    }
+
+    fn sync_window_title(&self) {
+        if self.pinned_title.is_some() {
+            return;
+        }
+        if let Some(ref osc) = self.osc_title {
+            self.window.set_title(osc);
+        } else if let Some(cmd) = self.topbar.active_command() {
+            self.window.set_title(format!("{APP_NAME} — {cmd}"));
+        } else {
+            self.window.set_title(APP_NAME);
+        }
+    }
+
+    #[inline]
+    fn needs_proc_polling(&self) -> bool {
+        self.show_topbar || (self.pinned_title.is_none() && self.osc_title.is_none())
+    }
+
     pub fn on_pty_readable(&mut self) {
+        let was_sync = self.term.sync_update;
+        let prev_mouse_mode = self.term.mouse_mode;
+
         let mut buf = [0u8; 16384];
         let mut total_read = 0usize;
         while total_read < MAX_PTY_READ_BYTES {
@@ -219,9 +326,98 @@ impl App {
             self.write_pty(&reply);
         }
 
-        let _ = self.term.osc_title.take();
-        self.refresh_foreground_command(false);
-        self.wake_foreground_monitor();
+        // DEC ?2026 synchronized output safety timer (one-shot, 0 idle wakeups).
+        if self.term.sync_update && !was_sync {
+            self.sync_timed_out = false;
+            self.arm_sync_timeout();
+        } else if !self.term.sync_update
+            && (was_sync || self.sync_timer_token.is_some() || self.sync_timed_out)
+        {
+            self.sync_timed_out = false;
+            if let Some(tok) = self.sync_timer_token.take() {
+                self.loop_handle.remove(tok);
+            }
+            self.dirty = true;
+        }
+
+        // Update pointer cursor shape if the child entered or exited mouse reporting mode.
+        if self.term.mouse_mode != prev_mouse_mode {
+            if self.term.mouse_mode == MouseMode::None {
+                self.pointer_state.pressed_mouse_button = None;
+                self.pointer_state.last_reported_cell = None;
+            }
+            self.update_cursor_shape(false);
+        }
+
+        // OSC 52 clipboard write-only integration.
+        if let Some(text) = self.term.take_pending_clipboard() {
+            self.clipboard
+                .copy(text, &self.qh, &self.conn, self.last_serial);
+        }
+
+        // BEL (0x07) one-shot visual indicator flash (120 ms, 0 idle wakeups).
+        if self.term.take_bell() {
+            self.trigger_bell();
+        }
+
+        // OSC 0 / OSC 2 dynamic title.
+        if let Some(raw_title) = self.term.osc_title.take() {
+            let clean = sanitize_label(&raw_title);
+            let next = if clean.is_empty() { None } else { Some(clean) };
+            if self.osc_title != next {
+                self.osc_title = next;
+                self.sync_window_title();
+                if self.show_topbar {
+                    self.dirty_topbar = true;
+                    self.dirty = true;
+                }
+            }
+        }
+
+        if self.needs_proc_polling() {
+            self.refresh_foreground_command(false);
+            self.wake_foreground_monitor();
+        }
+    }
+
+    fn arm_sync_timeout(&mut self) {
+        if let Some(old) = self.sync_timer_token.take() {
+            self.loop_handle.remove(old);
+        }
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(SYNC_OUTPUT_TIMEOUT),
+            |_instant, _, app| {
+                app.sync_timer_token = None;
+                app.sync_timed_out = true;
+                app.dirty = true;
+                TimeoutAction::Drop
+            },
+        ) {
+            self.sync_timer_token = Some(tok);
+        }
+    }
+
+    fn trigger_bell(&mut self) {
+        self.bell_active = true;
+        self.dirty_topbar = true;
+        self.dirty = true;
+        if let Some(old) = self.bell_timer_token.take() {
+            self.loop_handle.remove(old);
+        }
+        if let Ok(tok) = self.loop_handle.insert_source(
+            Timer::from_duration(BELL_FLASH_DURATION),
+            |_instant, _, app| {
+                app.bell_timer_token = None;
+                if app.bell_active {
+                    app.bell_active = false;
+                    app.dirty_topbar = true;
+                    app.dirty = true;
+                }
+                TimeoutAction::Drop
+            },
+        ) {
+            self.bell_timer_token = Some(tok);
+        }
     }
 
     /// Writes bytes to the PTY non-blockingly, queuing any remainder on `WouldBlock` and arming
@@ -293,6 +489,9 @@ impl App {
     }
 
     pub fn refresh_foreground_command(&mut self, force: bool) {
+        if !self.needs_proc_polling() {
+            return;
+        }
         let now = Instant::now();
         if !force
             && self
@@ -305,16 +504,17 @@ impl App {
 
         let (current_cmd, current_cwd) = self.pty.foreground_snapshot();
         let cmd_changed = self.topbar.observe(current_cmd, now);
-        let cwd_changed = self.topbar.update_cwd(current_cwd);
+        let cwd_changed = if self.show_topbar {
+            self.topbar.update_cwd(current_cwd)
+        } else {
+            false
+        };
 
         if cmd_changed {
-            let window_title = match self.topbar.active_command() {
-                Some(cmd) => format!("{APP_NAME} — {cmd}"),
-                None => APP_NAME.to_string(),
-            };
-            self.window.set_title(window_title);
+            self.sync_window_title();
         }
-        if cmd_changed || cwd_changed {
+        if (cmd_changed || cwd_changed) && self.show_topbar {
+            self.dirty_topbar = true;
             self.dirty = true;
         }
     }
@@ -322,6 +522,9 @@ impl App {
     /// Arms an on-demand foreground process timer that automatically drops itself once
     /// the shell settles at an idle prompt (achieving 0 background wakeups/sec at idle).
     pub fn wake_foreground_monitor(&mut self) {
+        if !self.needs_proc_polling() {
+            return;
+        }
         self.idle_poll_ticks_left = 3;
         if self.fg_timer_armed {
             return;
@@ -343,6 +546,10 @@ impl App {
     }
 
     fn on_foreground_timer_tick(&mut self) -> TimeoutAction {
+        if !self.needs_proc_polling() {
+            self.fg_timer_armed = false;
+            return TimeoutAction::Drop;
+        }
         self.refresh_foreground_command(true);
 
         if self.topbar.has_pending() {
@@ -362,11 +569,13 @@ impl App {
     }
 
     pub(crate) fn update_grid_geometry(&mut self) {
-        let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR) as usize;
-        let phys_w = self.logical_width.min(MAX_LOGICAL_DIM) as usize * scale;
-        let phys_h = self.logical_height.min(MAX_LOGICAL_DIM) as usize * scale;
-        let pad = self.padding_logical * scale;
-        let topbar_h = TOPBAR_HEIGHT_LOGICAL * scale;
+        let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let phys_w = scale_logical_to_phys(self.logical_width.min(MAX_LOGICAL_DIM), scale_120)
+            as usize;
+        let phys_h = scale_logical_to_phys(self.logical_height.min(MAX_LOGICAL_DIM), scale_120)
+            as usize;
+        let pad = scale_logical_to_phys_usize(self.padding_logical, scale_120);
+        let topbar_h = topbar_height_phys(self.show_topbar, scale_120);
 
         let usable_w = phys_w.saturating_sub(pad * 2);
         let usable_h = phys_h.saturating_sub(topbar_h + pad * 2);
@@ -383,6 +592,8 @@ impl App {
                 usable_h.min(u16::MAX as usize) as u16,
             );
         }
+        self.force_full_redraw = true;
+        self.dirty_topbar = true;
         self.dirty = true;
     }
 
@@ -397,12 +608,15 @@ impl App {
                 if self.term.scroll_to_bottom() {
                     self.dirty = true;
                 }
-                if self.term.selection.take().is_some() {
+                if self.term.selection.is_some() {
+                    self.term.set_selection(None);
                     self.dirty = true;
                 }
                 self.write_pty(&bytes);
-                self.refresh_foreground_command(false);
-                self.wake_foreground_monitor();
+                if self.needs_proc_polling() {
+                    self.refresh_foreground_command(false);
+                    self.wake_foreground_monitor();
+                }
             }
             KeyAction::Copy => {
                 if let Some(text) = self.term.selected_text() {
@@ -413,22 +627,26 @@ impl App {
             KeyAction::Paste => self.paste_from_clipboard(),
             KeyAction::ScrollLines(lines) => {
                 if self.term.scroll_display(lines) {
+                    self.dirty_topbar = true;
                     self.dirty = true;
                 }
             }
             KeyAction::ScrollPages(pages) => {
                 let page_rows = (self.term.rows.saturating_sub(2)).max(1) as isize;
                 if self.term.scroll_display(pages * page_rows) {
+                    self.dirty_topbar = true;
                     self.dirty = true;
                 }
             }
             KeyAction::ScrollTop => {
                 if self.term.scroll_to_top() {
+                    self.dirty_topbar = true;
                     self.dirty = true;
                 }
             }
             KeyAction::ScrollBottom => {
                 if self.term.scroll_to_bottom() {
+                    self.dirty_topbar = true;
                     self.dirty = true;
                 }
             }
@@ -451,21 +669,34 @@ impl App {
         }
     }
 
+    pub(crate) fn paste_from_primary(&mut self) {
+        if let Some(owned_text) = self
+            .clipboard
+            .request_primary_paste(&self.conn, &self.loop_handle)
+        {
+            self.send_pasted_text(&owned_text);
+        }
+    }
+
     pub(crate) fn send_pasted_text(&mut self, text: &str) {
         let payload = format_paste_payload(text, self.term.bracketed_paste);
         if payload.is_empty() {
             return;
         }
         if self.term.scroll_to_bottom() {
+            self.dirty_topbar = true;
             self.dirty = true;
         }
         self.write_pty(&payload);
-        self.wake_foreground_monitor();
+        if self.needs_proc_polling() {
+            self.wake_foreground_monitor();
+        }
     }
 
     pub(crate) fn pointer_grid_cell(&self) -> (usize, usize) {
         self.pointer_state.grid_cell(
-            self.scale_factor,
+            self.scale_120,
+            self.show_topbar,
             self.padding_logical,
             self.font.cell_width,
             self.font.cell_height,
@@ -477,11 +708,11 @@ impl App {
     pub(crate) fn handle_vertical_scroll(&mut self, vertical: AxisScroll) {
         let delta = self.pointer_state.accumulate_vertical_scroll(
             vertical,
-            self.scale_factor,
+            self.scale_120,
             self.font.cell_height,
         );
 
-        if self.term.mouse_reporting {
+        if self.term.mouse_mode != MouseMode::None {
             let events = if delta.wheel_notches != 0 {
                 delta.wheel_notches
             } else {
@@ -489,7 +720,13 @@ impl App {
             };
             if events != 0 {
                 let (col, row) = self.pointer_grid_cell();
-                let seq = encode_mouse_wheel(events > 0, col, row, self.term.sgr_mouse);
+                let seq = encode_mouse_wheel_with_mods(
+                    events > 0,
+                    col,
+                    row,
+                    self.modifiers,
+                    self.term.sgr_mouse,
+                );
                 for _ in 0..events.unsigned_abs().min(16) {
                     self.write_pty(&seq);
                 }
@@ -515,19 +752,19 @@ impl App {
         }
 
         if self.term.scroll_display(lines) {
+            self.dirty_topbar = true;
             self.dirty = true;
         }
     }
 
-    /// Renders the top bar + terminal grid into a Wayland shared-memory buffer without panicking.
+    /// Renders the top bar + dirty terminal rows into a Wayland shared-memory buffer with
+    /// partial `damage_buffer` rects, opaque region hint, and `SlotPool` high-water shrinking.
     pub fn draw(&mut self) {
-        let scale = self.scale_factor.clamp(1, MAX_SCALE_FACTOR);
-        let Some(width) = self.logical_width.min(MAX_LOGICAL_DIM).checked_mul(scale as u32) else {
-            return;
-        };
-        let Some(height) = self.logical_height.min(MAX_LOGICAL_DIM).checked_mul(scale as u32) else {
-            return;
-        };
+        let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let logical_w = self.logical_width.min(MAX_LOGICAL_DIM);
+        let logical_h = self.logical_height.min(MAX_LOGICAL_DIM);
+        let width = scale_logical_to_phys(logical_w, scale_120);
+        let height = scale_logical_to_phys(logical_h, scale_120);
         if width == 0 || height == 0 {
             return;
         }
@@ -537,6 +774,12 @@ impl App {
         let Ok(height_i32) = i32::try_from(height) else {
             return;
         };
+        let Ok(logical_w_i32) = i32::try_from(logical_w) else {
+            return;
+        };
+        let Ok(logical_h_i32) = i32::try_from(logical_h) else {
+            return;
+        };
         let Some(stride) = width_i32.checked_mul(4) else {
             return;
         };
@@ -544,6 +787,18 @@ impl App {
         if self.buf_dimensions != (width, height) {
             self.buffer = None;
             self.buf_dimensions = (width, height);
+            self.force_full_redraw = true;
+
+            if let Some(needed_bytes) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+            {
+                if self.pool.len() > needed_bytes.saturating_mul(4) {
+                    if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
+                        self.pool = new_pool;
+                    }
+                }
+            }
         }
 
         if self.buffer.is_none() {
@@ -554,6 +809,7 @@ impl App {
                 return;
             };
             self.buffer = Some(new_buf);
+            self.force_full_redraw = true;
         }
 
         let Some(buffer) = self.buffer.as_mut() else {
@@ -570,16 +826,45 @@ impl App {
                     return;
                 };
                 *buffer = next_buffer;
+                self.force_full_redraw = true;
                 slice
             }
         };
 
+        let mut dirty = self.term.take_dirty_state();
+        let cur_cursor = if self.term.cursor_visible {
+            let vy = self.term.cursor_y.saturating_add(self.term.display_offset);
+            (vy < self.term.rows).then_some((self.term.cursor_x, vy))
+        } else {
+            None
+        };
+
+        if self.force_full_redraw || self.prev_focused != self.focused {
+            dirty.all = true;
+        }
+        if self.prev_cursor != cur_cursor {
+            if let Some((_ox, oy)) = self.prev_cursor {
+                dirty.mark_row(oy);
+            }
+            if let Some((_nx, ny)) = cur_cursor {
+                dirty.mark_row(ny);
+            }
+        }
+        let dirty_topbar = self.dirty_topbar
+            || self.force_full_redraw
+            || self.prev_display_offset != self.term.display_offset;
+
         let mut canvas = Canvas::new(raw_slice, width as usize, height as usize);
         let active_cmd = self.topbar.active_command();
-        let topbar_label = active_cmd.unwrap_or(APP_NAME);
+        let topbar_label = self
+            .pinned_title
+            .as_deref()
+            .or(self.osc_title.as_deref())
+            .or(active_cmd)
+            .unwrap_or(APP_NAME);
         let topbar_cwd = self.topbar.cwd();
 
-        render_frame(
+        let rects = render_frame(
             &mut canvas,
             &mut self.font,
             FrameParams {
@@ -587,19 +872,58 @@ impl App {
                 topbar_label,
                 topbar_cwd,
                 has_active_command: active_cmd.is_some(),
+                show_topbar: self.show_topbar,
+                bell_active: self.bell_active,
                 focused: self.focused,
-                scale: scale as usize,
+                scale_120,
                 padding_logical: self.padding_logical,
+                dirty,
+                dirty_topbar,
             },
         );
 
         let surface = self.window.wl_surface();
-        surface.set_buffer_scale(scale);
-        surface.damage_buffer(0, 0, width_i32, height_i32);
+
+        if self.opaque_region_size != Some((logical_w, logical_h)) {
+            if let Ok(region) = Region::new(&self.compositor) {
+                region.add(0, 0, logical_w_i32, logical_h_i32);
+                surface.set_opaque_region(Some(region.wl_region()));
+                self.opaque_region_size = Some((logical_w, logical_h));
+            }
+        }
+
+        if let Some(viewport) = self.fractional_scale.viewport() {
+            viewport.set_destination(logical_w_i32, logical_h_i32);
+        } else {
+            let int_scale = (scale_120 / 120).clamp(1, MAX_SCALE_FACTOR as u32) as i32;
+            surface.set_buffer_scale(int_scale);
+        }
+
+        if rects.is_empty() {
+            self.force_full_redraw = false;
+            self.dirty_topbar = false;
+            self.prev_cursor = cur_cursor;
+            self.prev_focused = self.focused;
+            self.prev_display_offset = self.term.display_offset;
+            self.dirty = false;
+            return;
+        }
+
+        for rect in rects {
+            if rect.width > 0 && rect.height > 0 {
+                surface.damage_buffer(rect.x, rect.y, rect.width, rect.height);
+            }
+        }
+
         if buffer.attach_to(surface).is_ok() {
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             self.frame_pending = true;
             self.window.commit();
+            self.force_full_redraw = false;
+            self.dirty_topbar = false;
+            self.prev_cursor = cur_cursor;
+            self.prev_focused = self.focused;
+            self.prev_display_offset = self.term.display_offset;
             self.dirty = false;
         }
     }
@@ -609,6 +933,18 @@ impl App {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn scales_logical_dimensions_half_away_from_zero() {
+        assert_eq!(scale_logical_to_phys(820, 120), 820);
+        assert_eq!(scale_logical_to_phys(100, 150), 125);
+        assert_eq!(scale_logical_to_phys(100, 180), 150);
+        assert_eq!(scale_logical_to_phys(101, 180), 152); // 151.5 -> 152
+        assert_eq!(scale_logical_to_phys(820, 240), 1640);
+        // Clamps out-of-range scales safely.
+        assert_eq!(scale_logical_to_phys(100, 0), 100);
+        assert_eq!(scale_logical_to_phys(100, 5000), 800);
+    }
 
     #[test]
     fn pty_event_source_arms_and_disarms_write_interest_cleanly() {

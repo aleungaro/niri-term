@@ -83,15 +83,58 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws a 1px hollow rectangle outline (used for unfocused cursor).
-    pub fn stroke_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
+    /// Draws a hollow rectangle outline with configurable stroke thickness (for unfocused cursor).
+    pub fn stroke_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        thickness: usize,
+        color: Rgb,
+    ) {
         if w == 0 || h == 0 {
             return;
         }
-        self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h - 1, w, 1, color);
-        self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w - 1, y, 1, h, color);
+        let t = thickness.max(1).min(w).min(h);
+        self.fill_rect(x, y, w, t, color);
+        self.fill_rect(x, y + h - t, w, t, color);
+        self.fill_rect(x, y, t, h, color);
+        self.fill_rect(x + w - t, y, t, h, color);
+    }
+
+    /// Draws a crisp integer triangle-wave undercurl (`amplitude` px around center, period `4 * amplitude`).
+    pub fn draw_undercurl(
+        &mut self,
+        x: usize,
+        base_y: usize,
+        w: usize,
+        amplitude: usize,
+        stroke: usize,
+        color: Rgb,
+    ) {
+        let x_end = x.saturating_add(w).min(self.width);
+        if x >= x_end || base_y >= self.height {
+            return;
+        }
+        let amp = amplitude.max(1);
+        let stroke = stroke.max(1);
+        let period = 4 * amp;
+        let half = 2 * amp;
+        let px = color.to_argb8888().to_le_bytes();
+        let width = self.width;
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        let eff_height = self.height.min(pixels.len() / width.max(1));
+
+        for gx in x..x_end {
+            let phase = gx % period;
+            let dy = if phase < half { phase } else { period - phase };
+            let py_start = base_y.saturating_add(dy);
+            let py_end = py_start.saturating_add(stroke).min(eff_height);
+            for py in py_start..py_end {
+                pixels[py * width + gx] = px;
+            }
+        }
     }
 
     /// Alpha-blends an 8-bit coverage bitmap (glyph mask) onto the canvas without integer division.
@@ -139,21 +182,81 @@ impl<'a> Canvas<'a> {
             let dst_slice = &mut pixels[dst_base..dst_base + span];
             let src_slice = &bitmap[bmp_base..bmp_base + span];
 
-            for (dst, &alpha) in dst_slice.iter_mut().zip(src_slice) {
-                if alpha == 0 {
-                    continue;
-                }
-                if alpha == 255 {
-                    *dst = solid_px;
-                } else {
-                    let a = alpha as u32;
-                    let inv = 255 - a;
-                    dst[0] = fast_div255(fg.2 as u32 * a + dst[0] as u32 * inv);
-                    dst[1] = fast_div255(fg.1 as u32 * a + dst[1] as u32 * inv);
-                    dst[2] = fast_div255(fg.0 as u32 * a + dst[2] as u32 * inv);
-                    dst[3] = 0xFF;
-                }
+            blend_scanline(dst_slice, src_slice, fg, solid_px);
+        }
+    }
+
+    /// Alpha-blends an 8-bit coverage bitmap with a subtle ~14° synthetic italic horizontal shear.
+    /// Zero extra glyph cache memory is required; clipping is performed per scanline.
+    pub fn blend_bitmap_italic(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        fg: Rgb,
+    ) {
+        let width = self.width;
+        let height = self.height;
+        if bmp_w == 0 || bmp_h == 0 || width == 0 || height == 0 {
+            return;
+        }
+
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        let eff_height = height.min(pixels.len() / width);
+        let max_rows = bmp_h.min(bitmap.len() / bmp_w);
+
+        let row_start = y0.saturating_neg().max(0) as usize;
+        let row_end = (eff_height as isize)
+            .saturating_sub(y0)
+            .clamp(0, max_rows as isize) as usize;
+        if row_start >= row_end {
+            return;
+        }
+
+        let solid_px = [fg.2, fg.1, fg.0, 0xFF];
+        let half_h = (bmp_h / 2) as isize;
+
+        for row in row_start..row_end {
+            let shift = (half_h - row as isize) >> 2;
+            let row_x0 = x0 + shift;
+            let col_start = row_x0.saturating_neg().max(0) as usize;
+            let col_end = (width as isize)
+                .saturating_sub(row_x0)
+                .clamp(0, bmp_w as isize) as usize;
+            if col_start >= col_end {
+                continue;
             }
+
+            let py = (y0 + row as isize) as usize;
+            let dst_x_start = (row_x0 + col_start as isize) as usize;
+            let span = col_end - col_start;
+            let dst_base = py * width + dst_x_start;
+            let bmp_base = row * bmp_w + col_start;
+            let dst_slice = &mut pixels[dst_base..dst_base + span];
+            let src_slice = &bitmap[bmp_base..bmp_base + span];
+
+            blend_scanline(dst_slice, src_slice, fg, solid_px);
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_scanline(dst_slice: &mut [[u8; 4]], src_slice: &[u8], fg: Rgb, solid_px: [u8; 4]) {
+    for (dst, &alpha) in dst_slice.iter_mut().zip(src_slice) {
+        if alpha == 0 {
+            continue;
+        }
+        if alpha == 255 {
+            *dst = solid_px;
+        } else {
+            let a = alpha as u32;
+            let inv = 255 - a;
+            dst[0] = fast_div255(fg.2 as u32 * a + dst[0] as u32 * inv);
+            dst[1] = fast_div255(fg.1 as u32 * a + dst[1] as u32 * inv);
+            dst[2] = fast_div255(fg.0 as u32 * a + dst[2] as u32 * inv);
+            dst[3] = 0xFF;
         }
     }
 }
@@ -192,5 +295,48 @@ mod tests {
             .count();
         // 2x2 top-left + 2x2 bottom-right = 8 pixels
         assert_eq!(lit, 8);
+    }
+
+    #[test]
+    fn blend_bitmap_italic_shears_top_right_and_bottom_left_safely() {
+        let mut raw = vec![0u8; 16 * 16 * 4];
+        let mut canvas = Canvas::new(&mut raw, 16, 16);
+        canvas.clear(Rgb(0, 0, 0));
+
+        // 1px-wide vertical bar of height 12 drawn at x=6, y=2
+        let mask = [255u8; 12];
+        let white = Rgb(0xFF, 0xFF, 0xFF);
+        canvas.blend_bitmap_italic(6, 2, 1, 12, &mask, white);
+
+        let pixel_lit = |x: usize, y: usize| -> bool {
+            let idx = (y * 16 + x) * 4;
+            canvas.bytes[idx..idx + 4] == [0xFF, 0xFF, 0xFF, 0xFF]
+        };
+
+        // Top row (row=0, half_h=6 -> shift=(6-0)>>2 = +1) leans right to x=7
+        assert!(pixel_lit(7, 2), "top of italic stem should shear right");
+        // Bottom row (row=11, half_h=6 -> shift=(6-11)>>2 = -2) leans left to x=4
+        assert!(pixel_lit(4, 13), "bottom of italic stem should shear left");
+
+        // Edge clipping must never panic
+        canvas.blend_bitmap_italic(-1, -1, 1, 12, &mask, white);
+        canvas.blend_bitmap_italic(15, 10, 1, 12, &mask, white);
+    }
+
+    #[test]
+    fn draw_undercurl_produces_periodic_triangle_wave() {
+        let mut raw = vec![0u8; 16 * 8 * 4];
+        let mut canvas = Canvas::new(&mut raw, 16, 8);
+        canvas.clear(Rgb(0, 0, 0));
+
+        let red = Rgb(0xFF, 0x00, 0x00);
+        canvas.draw_undercurl(0, 4, 8, 1, 1, red);
+
+        let red_px = [0x00, 0x00, 0xFF, 0xFF];
+        let expected_y = [4usize, 5, 6, 5, 4, 5, 6, 5];
+        for (x, &ey) in expected_y.iter().enumerate() {
+            let idx = (ey * 16 + x) * 4;
+            assert_eq!(&canvas.bytes[idx..idx + 4], &red_px, "wave mismatch at x={x}, y={ey}");
+        }
     }
 }

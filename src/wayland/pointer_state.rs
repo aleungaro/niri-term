@@ -1,15 +1,21 @@
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
-    reexports::client::protocol::wl_pointer,
+    reexports::{
+        client::protocol::wl_pointer,
+        protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+            Shape, WpCursorShapeDeviceV1,
+        },
+    },
     seat::pointer::AxisScroll,
 };
 
 use crate::clipboard::{GridPoint, Selection};
-use crate::render::topbar::TOPBAR_HEIGHT_LOGICAL;
+use crate::input::MouseButton;
+use crate::render::topbar::topbar_height_phys;
 use crate::term::Terminal;
 
-use super::MAX_SCALE_FACTOR;
+use super::{MAX_SCALE_120, MIN_SCALE_120, scale_logical_to_phys_usize};
 
 const DOUBLE_CLICK_MS: u64 = 350;
 pub const WHEEL_LINES_PER_NOTCH: isize = 3;
@@ -21,44 +27,93 @@ pub struct ScrollDelta {
     pub smooth_lines: isize,
 }
 
-/// Encapsulates Wayland pointer handle, cursor coordinates, selection drag, and scroll accumulators.
+/// Result of ending a local mouse drag selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionEnd {
+    /// No local drag selection was active.
+    None,
+    /// Selection was a single click (empty) and was cleared.
+    Cleared,
+    /// Selection completed with non-empty text ready for primary selection.
+    Completed,
+}
+
+/// Encapsulates Wayland pointer handle, cursor shape device, selection drag, TUI mouse state,
+/// and scroll accumulators.
 #[derive(Default)]
 pub struct PointerState {
     pub pointer: Option<wl_pointer::WlPointer>,
+    pub cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    pub pointer_inside: bool,
+    pub enter_serial: Option<u32>,
+    pub current_shape: Option<Shape>,
     pub pos: (f64, f64),
+    pub pressed_mouse_button: Option<MouseButton>,
+    pub last_reported_cell: Option<(usize, usize)>,
     selecting: bool,
     last_click: Option<(Instant, usize, usize)>,
     scroll_px_accum: f64,
     scroll_v120_accum: i32,
 }
 
+impl Drop for PointerState {
+    fn drop(&mut self) {
+        if let Some(dev) = self.cursor_shape_device.take() {
+            dev.destroy();
+        }
+    }
+}
+
 impl PointerState {
+    #[inline]
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
+    }
+
     pub fn cancel_drag(&mut self) {
         self.selecting = false;
+        self.pressed_mouse_button = None;
+        self.last_reported_cell = None;
+    }
+
+    /// Returns `true` when the pointer is currently positioned over the rendered top bar.
+    pub fn is_over_topbar(&self, scale_120: u32, show_topbar: bool) -> bool {
+        if !show_topbar {
+            return false;
+        }
+        let scale_clamped = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let py = (self.pos.1 * (f64::from(scale_clamped) / 120.0)).max(0.0) as usize;
+        py < topbar_height_phys(true, scale_clamped)
     }
 
     pub fn grid_cell(
         &self,
-        scale_factor: i32,
+        scale_120: u32,
+        show_topbar: bool,
         padding_logical: usize,
         cell_width: usize,
         cell_height: usize,
         cols: usize,
         rows: usize,
     ) -> (usize, usize) {
-        let scale = scale_factor.clamp(1, MAX_SCALE_FACTOR) as f64;
+        let scale_clamped = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let scale = f64::from(scale_clamped) / 120.0;
         let px = (self.pos.0 * scale).max(0.0) as usize;
         let py = (self.pos.1 * scale).max(0.0) as usize;
 
-        let origin_x = padding_logical * (scale as usize);
-        let origin_y = (TOPBAR_HEIGHT_LOGICAL + padding_logical) * (scale as usize);
+        let pad_phys = scale_logical_to_phys_usize(padding_logical, scale_clamped);
+        let topbar_h = topbar_height_phys(show_topbar, scale_clamped);
+        let origin_x = pad_phys;
+        let origin_y = topbar_h + pad_phys;
 
         let col = (px.saturating_sub(origin_x) / cell_width.max(1)).min(cols.saturating_sub(1));
         let row = (py.saturating_sub(origin_y) / cell_height.max(1)).min(rows.saturating_sub(1));
         (col, row)
     }
 
-    pub fn begin_selection(&mut self, term: &mut Terminal, col: usize, screen_row: usize) {
+    /// Starts a drag selection or selects the word on double-click.
+    /// Returns `true` if a double-click word selection completed immediately.
+    pub fn begin_selection(&mut self, term: &mut Terminal, col: usize, screen_row: usize) -> bool {
         let now = Instant::now();
         let abs_row = term.screen_to_abs_row(screen_row);
         if let Some((prev_time, prev_col, prev_abs_row)) = self.last_click {
@@ -69,13 +124,14 @@ impl PointerState {
                 term.select_word_at(screen_row, col);
                 self.selecting = false;
                 self.last_click = None;
-                return;
+                return true;
             }
         }
 
         self.last_click = Some((now, col, abs_row));
-        term.selection = Some(Selection::new(GridPoint { abs_row, col }));
+        term.set_selection(Some(Selection::new(GridPoint { abs_row, col })));
         self.selecting = true;
+        false
     }
 
     pub fn update_selection(&self, term: &mut Terminal, col: usize, screen_row: usize) -> bool {
@@ -83,34 +139,39 @@ impl PointerState {
             return false;
         }
         let abs_row = term.screen_to_abs_row(screen_row);
-        if let Some(ref mut sel) = term.selection {
+        if let Some(mut sel) = term.selection {
             let next_end = GridPoint { abs_row, col };
             if sel.end != next_end {
                 sel.end = next_end;
                 sel.active = true;
+                term.set_selection(Some(sel));
                 return true;
             }
         }
         false
     }
 
-    pub fn end_selection(&mut self, term: &mut Terminal) -> bool {
+    pub fn end_selection(&mut self, term: &mut Terminal) -> SelectionEnd {
         if !self.selecting {
-            return false;
+            return SelectionEnd::None;
         }
         self.selecting = false;
         if term.selection.is_some_and(|s| s.is_empty()) {
-            term.selection = None;
-            return true;
+            term.set_selection(None);
+            return SelectionEnd::Cleared;
         }
-        false
+        if term.selection.is_some() {
+            SelectionEnd::Completed
+        } else {
+            SelectionEnd::None
+        }
     }
 
     /// Accumulates discrete (`value120`/`discrete`) or smooth touchpad (`absolute`) vertical motion.
     pub fn accumulate_vertical_scroll(
         &mut self,
         vertical: AxisScroll,
-        scale_factor: i32,
+        scale_120: u32,
         cell_height: usize,
     ) -> ScrollDelta {
         let mut out = ScrollDelta::default();
@@ -125,7 +186,7 @@ impl PointerState {
             self.scroll_px_accum = 0.0;
             out.wheel_notches = -(vertical.discrete as isize);
         } else if vertical.absolute.abs() > f64::EPSILON {
-            let scale = scale_factor.clamp(1, MAX_SCALE_FACTOR) as f64;
+            let scale = f64::from(scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120)) / 120.0;
             let cell_h = (cell_height.max(8)) as f64;
             self.scroll_px_accum += vertical.absolute * scale;
             let rows = (self.scroll_px_accum / cell_h).trunc() as isize;
@@ -145,31 +206,53 @@ impl PointerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::topbar::TOPBAR_HEIGHT_LOGICAL;
 
     #[test]
-    fn grid_cell_accounts_for_hidpi_scale_topbar_and_clamping() {
+    fn grid_cell_accounts_for_hidpi_fractional_scale_topbar_and_clamping() {
         let mut ptr = PointerState::default();
-        // Scale 2, padding 10 -> origin_x = 20, origin_y = (TOPBAR_HEIGHT_LOGICAL + 10) * 2
+        // Scale 2.0x (240), padding 10 -> origin_x = 20, origin_y = (TOPBAR_HEIGHT_LOGICAL + 10) * 2
         let padding = 10usize;
+        let scale_120 = 240u32;
         let scale = 2usize;
         let cell_w = 16usize;
         let cell_h = 32usize;
-        // Logical position matching cell (col=3, row=2):
-        // phys_x = 20 + 3*16 + 4 = 72 -> logical 36.0
-        // phys_y = (TOPBAR_HEIGHT_LOGICAL + 10)*2 + 2*32 + 8
         let logical_x = (padding * scale + 3 * cell_w + 4) as f64 / (scale as f64);
         let logical_y =
             ((TOPBAR_HEIGHT_LOGICAL + padding) * scale + 2 * cell_h + 8) as f64 / (scale as f64);
         ptr.pos = (logical_x, logical_y);
-        assert_eq!(ptr.grid_cell(2, padding, cell_w, cell_h, 80, 24), (3, 2));
+        assert_eq!(
+            ptr.grid_cell(scale_120, true, padding, cell_w, cell_h, 80, 24),
+            (3, 2)
+        );
+        assert!(!ptr.is_over_topbar(scale_120, true));
 
-        // Negative / above topbar clamps to (0, 0)
+        // Negative / above topbar clamps to (0, 0) and detects topbar hover
         ptr.pos = (-50.0, 0.0);
-        assert_eq!(ptr.grid_cell(2, padding, cell_w, cell_h, 80, 24), (0, 0));
+        assert_eq!(
+            ptr.grid_cell(scale_120, true, padding, cell_w, cell_h, 80, 24),
+            (0, 0)
+        );
+        assert!(ptr.is_over_topbar(scale_120, true));
+        assert!(!ptr.is_over_topbar(scale_120, false));
 
         // Beyond grid bounds clamps to (cols - 1, rows - 1)
         ptr.pos = (9999.0, 9999.0);
-        assert_eq!(ptr.grid_cell(2, padding, cell_w, cell_h, 80, 24), (79, 23));
+        assert_eq!(
+            ptr.grid_cell(scale_120, true, padding, cell_w, cell_h, 80, 24),
+            (79, 23)
+        );
+
+        // Fractional 1.5x (180) with topbar disabled (`--no-topbar`):
+        // pad_phys = (8 * 180 + 60) / 120 = 12, topbar_h = 0.
+        let frac_scale = 180u32;
+        let pad = 8usize;
+        let cw = 12usize;
+        let ch = 24usize;
+        // Cell (col=4, row=3) -> phys_x = 12 + 4*12 + 2 = 62 -> logical = 62 / 1.5
+        // phys_y = 12 + 3*24 + 5 = 89 -> logical = 89 / 1.5
+        ptr.pos = (62.0 / 1.5, 89.0 / 1.5);
+        assert_eq!(ptr.grid_cell(frac_scale, false, pad, cw, ch, 80, 24), (4, 3));
     }
 
     #[test]
@@ -182,7 +265,7 @@ mod tests {
                 value120: -60,
                 ..AxisScroll::default()
             },
-            1,
+            120,
             20,
         );
         assert_eq!(d1.wheel_notches, 0);
@@ -191,18 +274,18 @@ mod tests {
                 value120: -60,
                 ..AxisScroll::default()
             },
-            1,
+            120,
             20,
         );
         assert_eq!(d2.wheel_notches, 1);
 
-        // Smooth touchpad motion scaled by HiDPI (scale 2, cell_h 20 -> 10 logical px per line).
+        // Smooth touchpad motion scaled by HiDPI (scale 2.0x = 240, cell_h 20 -> 10 logical px per line).
         let s1 = ptr.accumulate_vertical_scroll(
             AxisScroll {
                 absolute: 6.0,
                 ..AxisScroll::default()
             },
-            2,
+            240,
             20,
         );
         assert_eq!(s1.smooth_lines, 0);
@@ -211,7 +294,7 @@ mod tests {
                 absolute: 6.0,
                 ..AxisScroll::default()
             },
-            2,
+            240,
             20,
         );
         assert_eq!(s2.smooth_lines, -1);
@@ -223,7 +306,7 @@ mod tests {
                 stop: true,
                 ..AxisScroll::default()
             },
-            2,
+            240,
             20,
         );
         let s3 = ptr.accumulate_vertical_scroll(
@@ -231,7 +314,7 @@ mod tests {
                 absolute: 6.0,
                 ..AxisScroll::default()
             },
-            2,
+            240,
             20,
         );
         assert_eq!(s3.smooth_lines, 0);
@@ -245,23 +328,23 @@ mod tests {
 
         let mut ptr = PointerState::default();
         // Click on 'c' at (col=6, screen_row=1) when display_offset=0 (abs_row=2).
-        ptr.begin_selection(&mut term, 6, 1);
-        assert!(ptr.end_selection(&mut term));
+        assert!(!ptr.begin_selection(&mut term, 6, 1));
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
         assert!(term.selection.is_none());
 
         // Scroll up 1 line: screen_row=1 is now abs_row=1 ("second b line"), NOT abs_row=2!
         assert!(term.scroll_display(1));
-        ptr.begin_selection(&mut term, 6, 1);
+        assert!(!ptr.begin_selection(&mut term, 6, 1));
         // Must NOT trigger false double-click word selection.
         assert!(term.selection.is_some_and(|s| s.is_empty()));
-        assert!(ptr.end_selection(&mut term));
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
         assert!(term.selection.is_none());
 
         // Now double-click the 1-char token 'b' at (col=7, screen_row=1) without scrolling between clicks.
-        ptr.begin_selection(&mut term, 7, 1);
-        assert!(ptr.end_selection(&mut term));
-        ptr.begin_selection(&mut term, 7, 1);
-        assert!(!ptr.end_selection(&mut term));
+        assert!(!ptr.begin_selection(&mut term, 7, 1));
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
+        assert!(ptr.begin_selection(&mut term, 7, 1));
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
         assert_eq!(term.selected_text().as_deref(), Some("b"));
         assert!(term.is_screen_cell_selected(1, 7));
         assert!(!term.is_screen_cell_selected(1, 6));
@@ -274,13 +357,13 @@ mod tests {
         parser.advance(&mut term, b"hello world");
 
         let mut ptr = PointerState::default();
-        ptr.begin_selection(&mut term, 0, 0);
+        assert!(!ptr.begin_selection(&mut term, 0, 0));
         assert!(ptr.update_selection(&mut term, 4, 0));
         assert_eq!(term.selected_text().as_deref(), Some("hello"));
 
         ptr.cancel_drag();
         assert!(!ptr.update_selection(&mut term, 10, 0));
-        assert!(!ptr.end_selection(&mut term));
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
         assert_eq!(term.selected_text().as_deref(), Some("hello"));
     }
 }

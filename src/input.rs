@@ -15,6 +15,22 @@ pub enum KeyAction {
     None,
 }
 
+/// Mouse button identity for xterm mouse reporting (`?1000`, `?1002`, `?1003`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Mouse pointer event kind for xterm mouse reporting (`?1000`, `?1002`, `?1003`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEventKind {
+    Press(MouseButton),
+    Release(MouseButton),
+    Motion(Option<MouseButton>),
+}
+
 /// Translates a Wayland `KeyEvent` + active `Modifiers` into a terminal action or ANSI byte sequence.
 pub fn translate_key(
     event: &KeyEvent,
@@ -42,12 +58,12 @@ pub fn translate_key(
     // Primary-screen scrollback navigation: Shift + PageUp/PageDown/Up/Down/Home/End
     if !is_alt_screen && modifiers.shift && !modifiers.ctrl && !modifiers.alt {
         match event.keysym {
-            Keysym::Page_Up => return KeyAction::ScrollPages(1),
-            Keysym::Page_Down => return KeyAction::ScrollPages(-1),
-            Keysym::Up => return KeyAction::ScrollLines(3),
-            Keysym::Down => return KeyAction::ScrollLines(-3),
-            Keysym::Home => return KeyAction::ScrollTop,
-            Keysym::End => return KeyAction::ScrollBottom,
+            Keysym::Page_Up | Keysym::KP_Page_Up => return KeyAction::ScrollPages(1),
+            Keysym::Page_Down | Keysym::KP_Page_Down => return KeyAction::ScrollPages(-1),
+            Keysym::Up | Keysym::KP_Up => return KeyAction::ScrollLines(3),
+            Keysym::Down | Keysym::KP_Down => return KeyAction::ScrollLines(-3),
+            Keysym::Home | Keysym::KP_Home => return KeyAction::ScrollTop,
+            Keysym::End | Keysym::KP_End => return KeyAction::ScrollBottom,
             _ => {}
         }
     }
@@ -62,29 +78,37 @@ pub fn translate_key(
             Some(if modifiers.alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() })
         }
         Keysym::BackSpace => Some(if modifiers.ctrl {
-            b"\x08".to_vec()
+            if modifiers.alt {
+                b"\x1b\x08".to_vec()
+            } else {
+                b"\x08".to_vec()
+            }
         } else if modifiers.alt {
             b"\x1b\x7f".to_vec()
         } else {
             b"\x7f".to_vec()
         }),
-        Keysym::Tab => Some(b"\t".to_vec()),
+        Keysym::Tab => Some(if modifiers.alt {
+            b"\x1b\t".to_vec()
+        } else {
+            b"\t".to_vec()
+        }),
         Keysym::ISO_Left_Tab => Some(b"\x1b[Z".to_vec()),
         Keysym::Escape => Some(b"\x1b".to_vec()),
-        Keysym::Up => Some(cursor_key_seq('A', app_cursor_keys, xterm_mod)),
-        Keysym::Down => Some(cursor_key_seq('B', app_cursor_keys, xterm_mod)),
-        Keysym::Right => Some(cursor_key_seq('C', app_cursor_keys, xterm_mod)),
-        Keysym::Left => Some(cursor_key_seq('D', app_cursor_keys, xterm_mod)),
-        Keysym::Home => Some(cursor_key_seq('H', app_cursor_keys, xterm_mod)),
-        Keysym::End => Some(cursor_key_seq('F', app_cursor_keys, xterm_mod)),
-        Keysym::Insert => Some(tilde_seq(2, xterm_mod)),
-        Keysym::Delete => Some(tilde_seq(3, xterm_mod)),
-        Keysym::Page_Up => Some(tilde_seq(5, xterm_mod)),
-        Keysym::Page_Down => Some(tilde_seq(6, xterm_mod)),
-        Keysym::F1 => Some(b"\x1bOP".to_vec()),
-        Keysym::F2 => Some(b"\x1bOQ".to_vec()),
-        Keysym::F3 => Some(b"\x1bOR".to_vec()),
-        Keysym::F4 => Some(b"\x1bOS".to_vec()),
+        Keysym::Up | Keysym::KP_Up => Some(cursor_key_seq('A', app_cursor_keys, xterm_mod)),
+        Keysym::Down | Keysym::KP_Down => Some(cursor_key_seq('B', app_cursor_keys, xterm_mod)),
+        Keysym::Right | Keysym::KP_Right => Some(cursor_key_seq('C', app_cursor_keys, xterm_mod)),
+        Keysym::Left | Keysym::KP_Left => Some(cursor_key_seq('D', app_cursor_keys, xterm_mod)),
+        Keysym::Home | Keysym::KP_Home => Some(cursor_key_seq('H', app_cursor_keys, xterm_mod)),
+        Keysym::End | Keysym::KP_End => Some(cursor_key_seq('F', app_cursor_keys, xterm_mod)),
+        Keysym::Insert | Keysym::KP_Insert => Some(tilde_seq(2, xterm_mod)),
+        Keysym::Delete | Keysym::KP_Delete => Some(tilde_seq(3, xterm_mod)),
+        Keysym::Page_Up | Keysym::KP_Page_Up => Some(tilde_seq(5, xterm_mod)),
+        Keysym::Page_Down | Keysym::KP_Page_Down => Some(tilde_seq(6, xterm_mod)),
+        Keysym::F1 => Some(ss3_or_csi_func_seq('P', xterm_mod)),
+        Keysym::F2 => Some(ss3_or_csi_func_seq('Q', xterm_mod)),
+        Keysym::F3 => Some(ss3_or_csi_func_seq('R', xterm_mod)),
+        Keysym::F4 => Some(ss3_or_csi_func_seq('S', xterm_mod)),
         Keysym::F5 => Some(tilde_seq(15, xterm_mod)),
         Keysym::F6 => Some(tilde_seq(17, xterm_mod)),
         Keysym::F7 => Some(tilde_seq(18, xterm_mod)),
@@ -93,12 +117,31 @@ pub fn translate_key(
         Keysym::F10 => Some(tilde_seq(21, xterm_mod)),
         Keysym::F11 => Some(tilde_seq(23, xterm_mod)),
         Keysym::F12 => Some(tilde_seq(24, xterm_mod)),
-        Keysym::space if modifiers.ctrl => Some(b"\x00".to_vec()),
         _ => None,
     };
 
     if let Some(bytes) = special {
         return KeyAction::SendBytes(bytes);
+    }
+
+    // Explicit Ctrl+<key> (and Ctrl+Alt+<key>) keysym handling, including symbols xkbcommon
+    // does not map to UTF-8 control bytes and non-Latin keyboard layout fallbacks.
+    if modifiers.ctrl {
+        let ctrl_byte = ctrl_keysym_byte(event.keysym).or_else(|| {
+            if is_non_latin_letter_keysym(event.keysym) {
+                evdev_ctrl_fallback(event.raw_code)
+            } else {
+                None
+            }
+        });
+        if let Some(byte) = ctrl_byte {
+            let out = if modifiers.alt {
+                vec![0x1b, byte]
+            } else {
+                vec![byte]
+            };
+            return KeyAction::SendBytes(out);
+        }
     }
 
     if let Some(ref text) = event.utf8 {
@@ -116,9 +159,131 @@ pub fn translate_key(
     KeyAction::None
 }
 
-/// Encodes a mouse wheel tick at 0-based grid `(col, row)` for TUI apps (`?1000h` / `?1006h`).
-pub fn encode_mouse_wheel(scroll_up: bool, col: usize, row: usize, sgr_mode: bool) -> Vec<u8> {
-    let btn: u8 = if scroll_up { 64 } else { 65 };
+fn ctrl_keysym_byte(keysym: Keysym) -> Option<u8> {
+    match keysym {
+        Keysym::space | Keysym::at | Keysym::_2 => Some(0x00),
+        Keysym::bracketleft => Some(0x1b),
+        Keysym::backslash => Some(0x1c),
+        Keysym::bracketright => Some(0x1d),
+        Keysym::asciicircum | Keysym::_6 => Some(0x1e),
+        Keysym::slash | Keysym::underscore => Some(0x1f),
+        Keysym::question => Some(0x7f),
+        _ => {
+            let raw = keysym.raw();
+            if (0x0061..=0x007a).contains(&raw) {
+                Some((raw - 0x0060) as u8)
+            } else if (0x0041..=0x005a).contains(&raw) {
+                Some((raw - 0x0040) as u8)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_non_latin_letter_keysym(keysym: Keysym) -> bool {
+    let raw = keysym.raw();
+    (0x0100..=0x1fff).contains(&raw) || (0x0100_0000..=0x0110_ffff).contains(&raw)
+}
+
+/// Fallback mapping from Linux evdev keycode to Ctrl+a..z when a non-Latin layout is active.
+fn evdev_ctrl_fallback(raw_code: u32) -> Option<u8> {
+    let letter = match raw_code {
+        16 => b'q',
+        17 => b'w',
+        18 => b'e',
+        19 => b'r',
+        20 => b't',
+        21 => b'y',
+        22 => b'u',
+        23 => b'i',
+        24 => b'o',
+        25 => b'p',
+        30 => b'a',
+        31 => b's',
+        32 => b'd',
+        33 => b'f',
+        34 => b'g',
+        35 => b'h',
+        36 => b'j',
+        37 => b'k',
+        38 => b'l',
+        44 => b'z',
+        45 => b'x',
+        46 => b'c',
+        47 => b'v',
+        48 => b'b',
+        49 => b'n',
+        50 => b'm',
+        _ => return None,
+    };
+    Some(letter - b'a' + 1)
+}
+
+#[inline]
+fn mouse_modifier_bits(modifiers: Modifiers) -> u8 {
+    (if modifiers.shift { 4 } else { 0 })
+        | (if modifiers.alt { 8 } else { 0 })
+        | (if modifiers.ctrl { 16 } else { 0 })
+}
+
+#[inline]
+fn mouse_button_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+/// Encodes a mouse press, release, or motion event at 0-based grid `(col, row)`.
+/// Supports Shift (`+4`), Alt (`+8`), Ctrl (`+16`), motion (`+32`), SGR (`?1006`) and X10/normal encoding.
+pub fn encode_mouse_event(
+    kind: MouseEventKind,
+    col: usize,
+    row: usize,
+    modifiers: Modifiers,
+    sgr: bool,
+) -> Vec<u8> {
+    let mods = mouse_modifier_bits(modifiers);
+    let cx = col.saturating_add(1);
+    let cy = row.saturating_add(1);
+
+    if sgr {
+        let (code, suffix) = match kind {
+            MouseEventKind::Press(btn) => (mouse_button_code(btn) | mods, 'M'),
+            MouseEventKind::Release(btn) => (mouse_button_code(btn) | mods, 'm'),
+            MouseEventKind::Motion(Some(btn)) => (mouse_button_code(btn) | 32 | mods, 'M'),
+            MouseEventKind::Motion(None) => (3 | 32 | mods, 'M'),
+        };
+        format!("\x1b[<{code};{cx};{cy}{suffix}").into_bytes()
+    } else {
+        let code = match kind {
+            MouseEventKind::Press(btn) => mouse_button_code(btn) | mods,
+            MouseEventKind::Release(_) => 3 | mods,
+            MouseEventKind::Motion(Some(btn)) => mouse_button_code(btn) | 32 | mods,
+            MouseEventKind::Motion(None) => 3 | 32 | mods,
+        };
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(code),
+            32u8.saturating_add(cx.min(223) as u8),
+            32u8.saturating_add(cy.min(223) as u8),
+        ]
+    }
+}
+
+/// Encodes a mouse wheel tick at 0-based grid `(col, row)` with modifier bits for TUI apps.
+pub fn encode_mouse_wheel_with_mods(
+    scroll_up: bool,
+    col: usize,
+    row: usize,
+    modifiers: Modifiers,
+    sgr_mode: bool,
+) -> Vec<u8> {
+    let btn: u8 = (if scroll_up { 64 } else { 65 }) | mouse_modifier_bits(modifiers);
     let cx = col.saturating_add(1);
     let cy = row.saturating_add(1);
 
@@ -134,6 +299,12 @@ pub fn encode_mouse_wheel(scroll_up: bool, col: usize, row: usize, sgr_mode: boo
             32u8.saturating_add(cy.min(223) as u8),
         ]
     }
+}
+
+/// Encodes a mouse wheel tick at 0-based grid `(col, row)` for TUI apps (`?1000h` / `?1006h`).
+#[cfg(test)]
+pub fn encode_mouse_wheel(scroll_up: bool, col: usize, row: usize, sgr_mode: bool) -> Vec<u8> {
+    encode_mouse_wheel_with_mods(scroll_up, col, row, Modifiers::default(), sgr_mode)
 }
 
 /// Encodes an Up/Down cursor step for alternate-screen pagers (`less`, `man`) without mouse mode.
@@ -156,6 +327,14 @@ fn cursor_key_seq(letter: char, app_cursor: bool, xmod: u8) -> Vec<u8> {
     }
 }
 
+fn ss3_or_csi_func_seq(letter: char, xmod: u8) -> Vec<u8> {
+    if xmod > 1 {
+        format!("\x1b[1;{xmod}{letter}").into_bytes()
+    } else {
+        format!("\x1bO{letter}").into_bytes()
+    }
+}
+
 fn tilde_seq(code: u8, xmod: u8) -> Vec<u8> {
     if xmod > 1 {
         format!("\x1b[{code};{xmod}~").into_bytes()
@@ -168,14 +347,18 @@ fn tilde_seq(code: u8, xmod: u8) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ctrl_arrows_emit_word_jump_sequences() {
-        let ev = KeyEvent {
+    fn key(keysym: Keysym) -> KeyEvent {
+        KeyEvent {
             time: 0,
             raw_code: 0,
-            keysym: Keysym::Right,
+            keysym,
             utf8: None,
-        };
+        }
+    }
+
+    #[test]
+    fn ctrl_arrows_emit_word_jump_sequences() {
+        let ev = key(Keysym::Right);
         let mods = Modifiers {
             ctrl: true,
             ..Modifiers::default()
@@ -188,12 +371,7 @@ mod tests {
 
     #[test]
     fn shift_pageup_scrolls_on_primary_but_passes_through_on_alt() {
-        let ev = KeyEvent {
-            time: 0,
-            raw_code: 0,
-            keysym: Keysym::Page_Up,
-            utf8: None,
-        };
+        let ev = key(Keysym::Page_Up);
         let mods = Modifiers {
             shift: true,
             ..Modifiers::default()
@@ -209,5 +387,220 @@ mod tests {
     fn encodes_sgr_mouse_wheel_events() {
         assert_eq!(encode_mouse_wheel(true, 9, 4, true), b"\x1b[<64;10;5M");
         assert_eq!(encode_mouse_wheel(false, 0, 0, true), b"\x1b[<65;1;1M");
+
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        // 64 | 4 | 16 = 84
+        assert_eq!(
+            encode_mouse_wheel_with_mods(true, 2, 3, ctrl_shift, true),
+            b"\x1b[<84;3;4M"
+        );
+    }
+
+    #[test]
+    fn encodes_mouse_press_release_drag_and_motion_sgr_and_x10() {
+        let none = Modifiers::default();
+        let all_mods = Modifiers {
+            shift: true,
+            alt: true,
+            ctrl: true,
+            ..Modifiers::default()
+        };
+
+        assert_eq!(
+            encode_mouse_event(MouseEventKind::Press(MouseButton::Left), 4, 2, none, true),
+            b"\x1b[<0;5;3M"
+        );
+        assert_eq!(
+            encode_mouse_event(MouseEventKind::Release(MouseButton::Left), 4, 2, none, true),
+            b"\x1b[<0;5;3m"
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseEventKind::Press(MouseButton::Right),
+                0,
+                0,
+                all_mods,
+                true
+            ),
+            b"\x1b[<30;1;1M" // 2 | 4 | 8 | 16 = 30
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseEventKind::Motion(Some(MouseButton::Middle)),
+                10,
+                5,
+                none,
+                true
+            ),
+            b"\x1b[<33;11;6M" // 1 | 32 = 33
+        );
+        assert_eq!(
+            encode_mouse_event(MouseEventKind::Motion(None), 1, 1, none, true),
+            b"\x1b[<35;2;2M" // 3 | 32 = 35
+        );
+
+        // X10 / normal fallback
+        assert_eq!(
+            encode_mouse_event(MouseEventKind::Press(MouseButton::Left), 0, 0, none, false),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            encode_mouse_event(MouseEventKind::Release(MouseButton::Right), 0, 0, none, false),
+            vec![0x1b, b'[', b'M', 35, 33, 33]
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseEventKind::Motion(Some(MouseButton::Left)),
+                0,
+                0,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                false
+            ),
+            vec![0x1b, b'[', b'M', 32 + 32 + 4, 33, 33]
+        );
+    }
+
+    #[test]
+    fn ctrl_special_symbols_and_ctrl_alt_emit_expected_bytes() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        assert_eq!(
+            translate_key(&key(Keysym::asciicircum), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x1e])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::_6), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x1e])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::bracketright), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x1d])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::slash), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x1f])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::underscore), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x1f])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::backslash), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x1c])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::space), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x00])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::at), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x00])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::a), ctrl, false, false),
+            KeyAction::SendBytes(vec![0x01])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::c), ctrl_alt, false, false),
+            KeyAction::SendBytes(vec![0x1b, 0x03])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::bracketright), ctrl_alt, false, false),
+            KeyAction::SendBytes(vec![0x1b, 0x1d])
+        );
+
+        // Non-Latin layout (Cyrillic keysym on physical 'C' key raw_code 46)
+        let cyrillic_c = KeyEvent {
+            time: 0,
+            raw_code: 46,
+            keysym: Keysym::Cyrillic_es,
+            utf8: Some("с".to_string()),
+        };
+        assert_eq!(
+            translate_key(&cyrillic_c, ctrl, false, false),
+            KeyAction::SendBytes(vec![0x03])
+        );
+    }
+
+    #[test]
+    fn modified_f1_to_f4_and_numpad_navigation_keys() {
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+
+        assert_eq!(
+            translate_key(&key(Keysym::F1), none, false, false),
+            KeyAction::SendBytes(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::F1), shift, false, false),
+            KeyAction::SendBytes(b"\x1b[1;2P".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::F2), ctrl, false, false),
+            KeyAction::SendBytes(b"\x1b[1;5Q".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::F3), ctrl, false, false),
+            KeyAction::SendBytes(b"\x1b[1;5R".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::F4), shift, false, false),
+            KeyAction::SendBytes(b"\x1b[1;2S".to_vec())
+        );
+
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Home), none, false, false),
+            KeyAction::SendBytes(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_End), none, true, false),
+            KeyAction::SendBytes(b"\x1bOF".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Page_Up), none, false, false),
+            KeyAction::SendBytes(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Page_Down), none, false, false),
+            KeyAction::SendBytes(b"\x1b[6~".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Insert), none, false, false),
+            KeyAction::SendBytes(b"\x1b[2~".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Delete), none, false, false),
+            KeyAction::SendBytes(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Up), ctrl, false, false),
+            KeyAction::SendBytes(b"\x1b[1;5A".to_vec())
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::KP_Enter), none, false, false),
+            KeyAction::SendBytes(b"\r".to_vec())
+        );
     }
 }
