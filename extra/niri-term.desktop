@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=niri-term
+GenericName=Terminal
+Comment=Minimal, lightweight native Wayland terminal emulator tailored for niri
+Exec=niri-term
+Icon=niri-term
+StartupWMClass=niri-term
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;wayland;niri;

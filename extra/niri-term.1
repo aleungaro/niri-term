@@ -1,0 +1,89 @@
+.TH NIRI-TERM 1 "2026-11-28" "niri-term 1.0.2" "User Commands"
+.SH NAME
+niri-term \- minimal native Wayland terminal emulator tailored for niri
+.SH SYNOPSIS
+.B niri-term
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B niri-term
+is a lightweight, single-threaded native Wayland terminal emulator written in
+Rust with
+.B wl_shm
+rendering, memory-mapped TrueType fonts, pixel-exact box/block/braille drawing,
+and a minimal flat header bar.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Load configuration from \fIPATH\fR instead of the default XDG config file.
+.TP
+.BR \-b ", " \-\-bg ", " \-\-background " " \fICOLOR\fR
+Set terminal background color (default: \fB#181825\fR). Accepts \fB#RRGGBB\fR,
+\fB#RGB\fR, or presets: \fBdefault\fR, \fBmocha\fR, \fBblack\fR,
+\fBcharcoal\fR, \fBslate\fR, \fBnavy\fR, \fBdracula\fR, \fBnord\fR,
+\fBgruvbox\fR, \fBsolarized-dark\fR, \fBsolarized-light\fR, \fBwhite\fR.
+.TP
+.BR \-s ", " \-\-scrollback " " \fILINES\fR
+Set maximum scrollback history lines (default: \fB3000\fR, max: \fB100000\fR).
+.TP
+.BR \-h ", " \-\-help
+Show application name, version, and usage information, then exit.
+.TP
+.BR \-V ", " \-\-version
+Show application name and version, then exit.
+.SH CONFIGURATION
+Unless \fB\-c\fR is given, \fBniri-term\fR loads
+\fI$XDG_CONFIG_HOME/niri-term/config\fR (or \fI~/.config/niri-term/config\fR).
+Files use \fBkey = value\fR syntax with full-line \fB#\fR comments (max 64 KiB).
+CLI options always override config file values.
+.TP
+.BR background ", " bg
+Background color (default: \fB#181825\fR).
+.TP
+.BR foreground ", " fg
+Foreground text color (default: \fB#cdd6f4\fR).
+.TP
+.B font
+Path to a TrueType font file (expands leading \fB~/\fR via \fBHOME\fR).
+.TP
+.B font_size
+Base font size in pixels, \fB9.0\fR to \fB42.0\fR (default: \fB15.0\fR).
+.TP
+.B scrollback
+Maximum scrollback lines, \fB0\fR to \fB100000\fR (default: \fB3000\fR).
+.TP
+.B padding
+Inner logical pixel padding, \fB0\fR to \fB64\fR (default: \fB8\fR).
+.SH SHORTCUTS
+.TP
+.B Ctrl+Shift+C
+Copy selected text to the Wayland clipboard.
+.TP
+.BR Ctrl+Shift+V " / " "Middle Click"
+Paste from the Wayland clipboard.
+.TP
+.BR Ctrl+Shift+= " / " Ctrl+Shift+- " / " Ctrl+Shift+0
+Zoom in, zoom out, or reset font size.
+.TP
+.BR Shift+PageUp " / " Shift+PageDown
+Scroll history up or down by one page.
+.TP
+.BR Shift+Up " / " Shift+Down
+Scroll history up or down by three lines.
+.TP
+.BR Shift+Home " / " Shift+End
+Jump to oldest scrollback line or live bottom.
+.TP
+.BR "Left Drag" " / " "Double Click"
+Select text or word (hold \fBShift\fR inside mouse-reporting TUI apps).
+.SH ENVIRONMENT
+.TP
+.B NIRI_TERM_FONT
+TrueType font file path; overrides the \fBfont\fR config key and system lookup.
+.TP
+.B XDG_CONFIG_HOME
+Overrides the default \fI~/.config\fR directory for the config file.
+.TP
+.B WAYLAND_DISPLAY
+Wayland compositor socket name.
+.SH LICENSE
+MIT License.

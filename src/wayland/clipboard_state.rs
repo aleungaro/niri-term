@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use smithay_client_toolkit::{
     data_device_manager::{
@@ -10,7 +11,10 @@ use smithay_client_toolkit::{
         data_source::CopyPasteSource,
     },
     reexports::{
-        calloop::{LoopHandle, PostAction, RegistrationToken},
+        calloop::{
+            LoopHandle, PostAction, RegistrationToken,
+            timer::{TimeoutAction, Timer},
+        },
         client::{
             Connection, QueueHandle,
             protocol::{wl_data_source::WlDataSource, wl_seat::WlSeat},
@@ -31,6 +35,8 @@ pub const CLIPBOARD_MIMES: [&str; 4] = [
 
 /// Maximum concurrent outbound clipboard transfer pipes to prevent FD exhaustion DoS.
 const MAX_CONCURRENT_SENDS: usize = 4;
+/// Maximum lifetime for an active clipboard send/receive pipe before cancelling a stalled peer.
+const CLIPBOARD_PIPE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// RAII guard that decrements the active outbound pipe counter whenever a send source drops.
 struct SendSlotGuard(Rc<Cell<usize>>);
@@ -49,6 +55,7 @@ pub struct WaylandClipboard {
     source: Option<CopyPasteSource>,
     owned_bytes: Option<Arc<[u8]>>,
     active_paste_token: Option<RegistrationToken>,
+    active_paste_timer: Option<RegistrationToken>,
     active_sends: Rc<Cell<usize>>,
 }
 
@@ -60,6 +67,7 @@ impl WaylandClipboard {
             source: None,
             owned_bytes: None,
             active_paste_token: None,
+            active_paste_timer: None,
             active_sends: Rc::new(Cell::new(0)),
         }
     }
@@ -70,6 +78,10 @@ impl WaylandClipboard {
                 self.device = Some(mgr.get_data_device(qh, seat));
             }
         }
+    }
+
+    pub fn clear_device(&mut self) {
+        self.device = None;
     }
 
     pub fn owns_source(&self, wl_source: &WlDataSource) -> bool {
@@ -101,7 +113,7 @@ impl WaylandClipboard {
         let _ = conn.flush();
     }
 
-    /// Streams owned clipboard bytes non-blockingly into a requesting client's pipe.
+    /// Streams owned clipboard bytes non-blockingly into a requesting client's pipe with a 5s timeout.
     pub fn serve_pipe(&self, write_pipe: WritePipe, loop_handle: &LoopHandle<'static, App>) {
         if self.active_sends.get() >= MAX_CONCURRENT_SENDS {
             // Drop `write_pipe` immediately (closing FD) if too many slow readers are stalled.
@@ -114,27 +126,76 @@ impl WaylandClipboard {
         let bytes = Arc::clone(shared_bytes);
         self.active_sends.set(self.active_sends.get() + 1);
         let guard = SendSlotGuard(Rc::clone(&self.active_sends));
+        let timer_token: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let send_token_cell: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let timer_token_for_send = Rc::clone(&timer_token);
         let mut offset = 0usize;
 
-        let _ = loop_handle.insert_source(write_pipe, move |(), file, _state| {
+        let Ok(send_token) = loop_handle.insert_source(write_pipe, move |(), file, state| {
             let _keep_guard = &guard;
             while offset < bytes.len() {
                 match (&**file).write(&bytes[offset..]) {
-                    Ok(0) => return PostAction::Remove,
+                    Ok(0) => {
+                        if let Some(tok) = timer_token_for_send.take() {
+                            state.loop_handle.remove(tok);
+                        }
+                        return PostAction::Remove;
+                    }
                     Ok(n) => offset += n,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         return PostAction::Continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return PostAction::Remove,
+                    Err(_) => {
+                        if let Some(tok) = timer_token_for_send.take() {
+                            state.loop_handle.remove(tok);
+                        }
+                        return PostAction::Remove;
+                    }
                 }
             }
+            if let Some(tok) = timer_token_for_send.take() {
+                state.loop_handle.remove(tok);
+            }
             PostAction::Remove
-        });
+        }) else {
+            return;
+        };
+        send_token_cell.set(Some(send_token));
+
+        let timer_token_for_cb = Rc::clone(&timer_token);
+        if let Ok(tok) = loop_handle.insert_source(
+            Timer::from_duration(CLIPBOARD_PIPE_TIMEOUT),
+            move |_instant, _, state| {
+                timer_token_for_cb.set(None);
+                if let Some(st) = send_token_cell.take() {
+                    state.loop_handle.remove(st);
+                }
+                TimeoutAction::Drop
+            },
+        ) {
+            timer_token.set(Some(tok));
+        }
+    }
+
+    fn cancel_active_paste(&mut self, loop_handle: &LoopHandle<'static, App>) {
+        if let Some(old_token) = self.active_paste_token.take() {
+            loop_handle.remove(old_token);
+        }
+        if let Some(old_timer) = self.active_paste_timer.take() {
+            loop_handle.remove(old_timer);
+        }
+    }
+
+    fn finish_active_paste(&mut self, loop_handle: &LoopHandle<'static, App>) {
+        self.active_paste_token = None;
+        if let Some(old_timer) = self.active_paste_timer.take() {
+            loop_handle.remove(old_timer);
+        }
     }
 
     /// Returns owned text directly if `niri-term` holds the selection, or starts a single
-    /// bounded non-blocking `ReadPipe` transfer from the external clipboard owner.
+    /// bounded non-blocking `ReadPipe` transfer with a 5s timeout from the external clipboard owner.
     pub fn request_paste(
         &mut self,
         conn: &Connection,
@@ -147,9 +208,7 @@ impl WaylandClipboard {
         }
 
         // Cancel any previous in-flight paste pipe (e.g. from key repeat) to prevent FD leaks.
-        if let Some(old_token) = self.active_paste_token.take() {
-            loop_handle.remove(old_token);
-        }
+        self.cancel_active_paste(loop_handle);
 
         let offer = self.device.as_ref()?.data().selection_offer()?;
         let mime = offer.with_mime_types(|offered| {
@@ -168,7 +227,7 @@ impl WaylandClipboard {
             loop {
                 match (&**file).read(&mut chunk) {
                     Ok(0) => {
-                        state.clipboard.active_paste_token = None;
+                        state.clipboard.finish_active_paste(&state.loop_handle);
                         let text = String::from_utf8_lossy(&collected);
                         state.send_pasted_text(&text);
                         return PostAction::Remove;
@@ -177,8 +236,9 @@ impl WaylandClipboard {
                         let remaining = MAX_PASTE_BYTES.saturating_sub(collected.len());
                         collected.extend_from_slice(&chunk[..n.min(remaining)]);
                         if collected.len() >= MAX_PASTE_BYTES {
-                            state.clipboard.active_paste_token = None;
-                            let text = String::from_utf8_lossy(&collected);
+                            state.clipboard.finish_active_paste(&state.loop_handle);
+                            let safe_bytes = trim_incomplete_utf8_tail(&collected);
+                            let text = String::from_utf8_lossy(safe_bytes);
                             state.send_pasted_text(&text);
                             return PostAction::Remove;
                         }
@@ -188,15 +248,81 @@ impl WaylandClipboard {
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
-                        state.clipboard.active_paste_token = None;
+                        state.clipboard.finish_active_paste(&state.loop_handle);
                         return PostAction::Remove;
                     }
                 }
             }
         }) {
             self.active_paste_token = Some(token);
+            if let Ok(timer_tok) = loop_handle.insert_source(
+                Timer::from_duration(CLIPBOARD_PIPE_TIMEOUT),
+                move |_instant, _, state| {
+                    state.clipboard.active_paste_timer = None;
+                    if let Some(pipe_tok) = state.clipboard.active_paste_token.take() {
+                        state.loop_handle.remove(pipe_tok);
+                    }
+                    TimeoutAction::Drop
+                },
+            ) {
+                self.active_paste_timer = Some(timer_tok);
+            }
         }
 
         None
+    }
+}
+
+/// Drops a trailing incomplete multi-byte UTF-8 sequence when a byte stream was truncated at a byte cap.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    let mut start = bytes.len() - 1;
+    let floor = bytes.len().saturating_sub(4);
+    while start > floor && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    match std::str::from_utf8(&bytes[start..]) {
+        Ok(_) => bytes,
+        Err(err) if err.error_len().is_none() => &bytes[..start + err.valid_up_to()],
+        Err(_) => bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trims_bisected_multibyte_utf8_tail_without_dropping_complete_chars() {
+        assert_eq!(trim_incomplete_utf8_tail(b""), b"");
+        assert_eq!(trim_incomplete_utf8_tail(b"hello"), b"hello");
+
+        // 2-byte UTF-8 ('é' = C3 A9)
+        let two = "aé".as_bytes();
+        assert_eq!(trim_incomplete_utf8_tail(&two[..2]), b"a");
+        assert_eq!(trim_incomplete_utf8_tail(two), two);
+
+        // 3-byte UTF-8 ('€' = E2 82 AC)
+        let three = "x€".as_bytes();
+        assert_eq!(trim_incomplete_utf8_tail(&three[..2]), b"x");
+        assert_eq!(trim_incomplete_utf8_tail(&three[..3]), b"x");
+        assert_eq!(trim_incomplete_utf8_tail(three), three);
+
+        // 4-byte UTF-8 ('😀' = F0 9F 98 80)
+        let four = "ok😀".as_bytes();
+        assert_eq!(trim_incomplete_utf8_tail(&four[..3]), b"ok");
+        assert_eq!(trim_incomplete_utf8_tail(&four[..4]), b"ok");
+        assert_eq!(trim_incomplete_utf8_tail(&four[..5]), b"ok");
+        assert_eq!(trim_incomplete_utf8_tail(four), four);
+
+        // Invalid prefix byte followed by truncated valid 3-byte char only drops the bisected char.
+        let mixed = [0xFF, 0xE2, 0x82];
+        assert_eq!(trim_incomplete_utf8_tail(&mixed), &[0xFF]);
+
+        // Truly invalid lead byte (not a valid incomplete UTF-8 sequence) is left for lossy decode.
+        let invalid = [0x61, 0xC0];
+        assert_eq!(trim_incomplete_utf8_tail(&invalid), &invalid);
     }
 }

@@ -2,6 +2,7 @@ use std::env;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
@@ -29,11 +30,22 @@ impl Pty {
     ) -> io::Result<(Self, OwnedFd)> {
         // Prepare all CStrings and environment arrays BEFORE fork() so the child
         // performs zero heap allocations and never mutates global `environ`.
-        let prog_c = CString::new(program).unwrap_or_else(|_| c"/bin/sh".to_owned());
-        let arg_cstrings: Vec<CString> = extra_args
-            .iter()
-            .filter_map(|a| CString::new(*a).ok())
-            .collect();
+        let prog_c = CString::new(program).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "program path contains interior NUL byte",
+            )
+        })?;
+        let mut arg_cstrings = Vec::with_capacity(extra_args.len());
+        for arg in extra_args {
+            let cs = CString::new(*arg).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "program argument contains interior NUL byte",
+                )
+            })?;
+            arg_cstrings.push(cs);
+        }
         let mut argv: Vec<*const libc::c_char> = Vec::with_capacity(2 + arg_cstrings.len());
         argv.push(prog_c.as_ptr());
         for arg in &arg_cstrings {
@@ -71,6 +83,18 @@ impl Pty {
         };
         if rc != 0 {
             return Err(io::Error::last_os_error());
+        }
+
+        // Enable UTF-8 backspace handling in the kernel line discipline before fork.
+        // SAFETY: `slave_raw` is an open PTY slave FD returned by `openpty` above, and
+        // `termios` is initialized by `tcgetattr` when it returns 0 before `assume_init`.
+        unsafe {
+            let mut termios = MaybeUninit::<libc::termios>::uninit();
+            if libc::tcgetattr(slave_raw, termios.as_mut_ptr()) == 0 {
+                let mut termios = termios.assume_init();
+                termios.c_iflag |= libc::IUTF8;
+                let _ = libc::tcsetattr(slave_raw, libc::TCSANOW, &termios);
+            }
         }
 
         // SAFETY: Process is single-threaded at PTY spawn time, and the child branch
@@ -167,14 +191,12 @@ impl Pty {
         }
     }
 
-    /// Writes user input or terminal status replies to the shell.
-    pub fn write_all(&self, mut data: &[u8]) {
-        while !data.is_empty() {
+    /// Writes bytes to the PTY master without blocking, retrying on `EINTR`.
+    pub fn write(&self, data: &[u8]) -> io::Result<usize> {
+        loop {
             match (&self.master).write(data) {
-                Ok(0) => break,
-                Ok(n) => data = &data[n..],
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                other => return other,
             }
         }
     }
@@ -294,9 +316,26 @@ const fn is_bidi_override(c: char) -> bool {
 }
 
 fn build_child_env() -> Vec<CString> {
+    build_child_env_from(env::vars_os())
+}
+
+fn build_child_env_from<I, K, V>(vars_iter: I) -> Vec<CString>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
     let mut vars: Vec<CString> = Vec::new();
-    for (k, v) in env::vars_os() {
-        if k == OsStr::new("TERM") || k == OsStr::new("COLORTERM") {
+    for (k, v) in vars_iter {
+        let k = k.as_ref();
+        let v = v.as_ref();
+        if k == OsStr::new("TERM")
+            || k == OsStr::new("COLORTERM")
+            || k == OsStr::new("TERM_PROGRAM")
+            || k == OsStr::new("TERM_PROGRAM_VERSION")
+            || k == OsStr::new("XDG_ACTIVATION_TOKEN")
+            || k == OsStr::new("DESKTOP_STARTUP_ID")
+        {
             continue;
         }
         let mut buf = Vec::with_capacity(k.len() + 1 + v.len());
@@ -309,6 +348,10 @@ fn build_child_env() -> Vec<CString> {
     }
     vars.push(c"TERM=xterm-256color".to_owned());
     vars.push(c"COLORTERM=truecolor".to_owned());
+    vars.push(c"TERM_PROGRAM=niri-term".to_owned());
+    if let Ok(ver) = CString::new(concat!("TERM_PROGRAM_VERSION=", env!("CARGO_PKG_VERSION"))) {
+        vars.push(ver);
+    }
     vars
 }
 
@@ -392,26 +435,73 @@ impl Drop for Pty {
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    fn drain_pty(pty: &Pty) {
+        let mut buf = [0u8; 4096];
+        while let Ok(Some(_)) = pty.read(&mut buf) {}
+    }
+
+    fn write_all_with_timeout(pty: &Pty, mut data: &[u8], timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !data.is_empty() {
+            match pty.write(data) {
+                Ok(0) => panic!("unexpected zero-byte PTY write"),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "timed out writing to PTY");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("PTY write failed: {e}"),
+            }
+        }
+    }
+
+    fn wait_until<F>(timeout: Duration, mut cond: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
 
     #[test]
     fn detects_foreground_job_and_returns_to_idle() {
         let (pty, _poll_fd) =
             Pty::spawn_program("/bin/sh", &["-i", "-m"], 80, 24).expect("spawn pty");
-        let mut drain = [0u8; 1024];
 
-        thread::sleep(Duration::from_millis(100));
-        let _ = pty.read(&mut drain);
-        assert_eq!(pty.foreground_command(), None);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                drain_pty(&pty);
+                pty.foreground_command().is_none()
+            }),
+            "shell never settled at idle prompt"
+        );
 
-        pty.write_all(b"sleep 0.35\n");
-        thread::sleep(Duration::from_millis(120));
-        let _ = pty.read(&mut drain);
-        assert_eq!(pty.foreground_command().as_deref(), Some("sleep"));
+        write_all_with_timeout(&pty, b"sleep 0.35\n", Duration::from_secs(2));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                drain_pty(&pty);
+                pty.foreground_command().as_deref() == Some("sleep")
+            }),
+            "failed to detect foreground sleep job"
+        );
 
-        thread::sleep(Duration::from_millis(320));
-        let _ = pty.read(&mut drain);
-        assert_eq!(pty.foreground_command(), None);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                drain_pty(&pty);
+                pty.foreground_command().is_none()
+            }),
+            "foreground job did not return to idle"
+        );
     }
 
     #[test]
@@ -438,15 +528,15 @@ mod tests {
     fn tracks_shell_working_directory_changes() {
         let (pty, _poll_fd) =
             Pty::spawn_program("/bin/sh", &["-i", "-m"], 80, 24).expect("spawn pty");
-        let mut drain = [0u8; 1024];
 
-        thread::sleep(Duration::from_millis(80));
-        let _ = pty.read(&mut drain);
-        pty.write_all(b"cd /tmp\n");
-        thread::sleep(Duration::from_millis(100));
-        let _ = pty.read(&mut drain);
-
-        assert_eq!(pty.working_directory().as_deref(), Some("/tmp"));
+        write_all_with_timeout(&pty, b"cd /tmp\n", Duration::from_secs(2));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                drain_pty(&pty);
+                pty.working_directory().as_deref() == Some("/tmp")
+            }),
+            "working directory did not update to /tmp"
+        );
     }
 
     #[test]
@@ -454,5 +544,62 @@ mod tests {
         let stat = "1234 (Web (Content)) S 1000 1234 999 0 -1";
         assert_eq!(parse_proc_stat(stat), Some(("Web (Content)", 1234, 999)));
         assert_eq!(parse_proc_stat("malformed"), None);
+    }
+
+    #[test]
+    fn strips_activation_tokens_and_sets_term_program_vars() {
+        let env = build_child_env_from([
+            ("PATH", "/usr/bin"),
+            ("TERM", "dumb"),
+            ("COLORTERM", "none"),
+            ("TERM_PROGRAM", "other-term"),
+            ("TERM_PROGRAM_VERSION", "0.0.1"),
+            ("XDG_ACTIVATION_TOKEN", "stale-compositor-token"),
+            ("DESKTOP_STARTUP_ID", "stale-startup-id"),
+        ]);
+        let entries: Vec<&str> = env
+            .iter()
+            .map(|c| c.to_str().expect("utf8 env"))
+            .collect();
+
+        assert!(entries.contains(&"PATH=/usr/bin"));
+        assert!(entries.contains(&"TERM=xterm-256color"));
+        assert!(entries.contains(&"COLORTERM=truecolor"));
+        assert!(entries.contains(&"TERM_PROGRAM=niri-term"));
+        assert!(
+            entries.contains(&concat!("TERM_PROGRAM_VERSION=", env!("CARGO_PKG_VERSION")))
+        );
+        assert!(!entries.iter().any(|e| e.starts_with("XDG_ACTIVATION_TOKEN=")));
+        assert!(!entries.iter().any(|e| e.starts_with("DESKTOP_STARTUP_ID=")));
+        assert_eq!(
+            entries.iter().filter(|e| e.starts_with("TERM_PROGRAM=")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_program_and_args() {
+        let err = Pty::spawn_program("/bin/sh\0evil", &[], 80, 24)
+            .err()
+            .expect("NUL in program should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = Pty::spawn_program("/bin/sh", &["-c", "echo\0hi"], 80, 24)
+            .err()
+            .expect("NUL in arg should fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn enables_iutf8_on_spawned_pty() {
+        let (pty, _poll_fd) =
+            Pty::spawn_program("/bin/sh", &["-i"], 80, 24).expect("spawn pty");
+        // SAFETY: `pty.master` is an open PTY master FD and `termios` is initialized by `tcgetattr`.
+        let iflag = unsafe {
+            let mut termios = MaybeUninit::<libc::termios>::uninit();
+            assert_eq!(libc::tcgetattr(pty.master.as_raw_fd(), termios.as_mut_ptr()), 0);
+            termios.assume_init().c_iflag
+        };
+        assert_ne!(iflag & libc::IUTF8, 0, "IUTF8 should be enabled on PTY");
     }
 }

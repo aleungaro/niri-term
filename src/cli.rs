@@ -64,6 +64,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_args_with_options(args, true)
+}
+
+fn parse_args_with_options<I, S>(args: I, load_default_config: bool) -> Result<CliOutcome, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
 
     // Pass 1: Check help/version and extract optional `-c` / `--config` path first.
@@ -97,7 +105,11 @@ where
     }
 
     // Load defaults + config file (`~/.config/niri-term/config` or `-c <PATH>`).
-    let mut cfg = load_config_file(explicit_config.as_deref())?;
+    let mut cfg = match explicit_config.as_deref() {
+        Some(path) => load_config_file(Some(path))?,
+        None if load_default_config => load_config_file(None)?,
+        None => AppConfig::default(),
+    };
 
     // Pass 2: Apply CLI flags so command-line options always override the config file.
     let mut iter = collected.iter().map(String::as_str);
@@ -149,7 +161,7 @@ mod tests {
     #[test]
     fn help_contains_app_name_and_version() {
         for flag in ["-h", "--help"] {
-            let out = parse_args([flag]).expect("parse help");
+            let out = parse_args_with_options([flag], false).expect("parse help");
             match out {
                 CliOutcome::ShowHelp(msg) => {
                     assert!(msg.starts_with(&format!("{PKG_NAME} {PKG_VERSION}\n")));
@@ -163,12 +175,49 @@ mod tests {
     }
 
     #[test]
+    fn version_contains_app_name_and_version() {
+        for flag in ["-V", "--version"] {
+            let out = parse_args_with_options([flag], false).expect("parse version");
+            assert_eq!(out, CliOutcome::ShowVersion(format!("{PKG_NAME} {PKG_VERSION}\n")));
+        }
+    }
+
+    #[test]
     fn parses_background_and_scrollback_variants() {
-        let out = parse_args(["-b", "#112233", "-s", "5000"]).expect("parse flags");
+        let out = parse_args_with_options(["-b", "#112233", "-s", "5000"], false)
+            .expect("parse flags");
         match out {
             CliOutcome::Run(cfg) => {
-                assert_eq!(cfg.background, Rgb(0x11, 0x22, 0x33));
-                assert_eq!(cfg.scrollback_lines, 5000);
+                let mut expected = AppConfig::default();
+                expected.background = Rgb(0x11, 0x22, 0x33);
+                expected.scrollback_lines = 5000;
+                assert_eq!(cfg, expected);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_config_is_overridden_by_cli_flags() {
+        let path = env::temp_dir().join(format!(
+            "niri-term-cli-test-{}.conf",
+            process::id()
+        ));
+        std::fs::write(
+            &path,
+            "background = #000000\nscrollback = 1200\npadding = 14\n",
+        )
+        .expect("write temp config");
+
+        let path_str = path.to_string_lossy().into_owned();
+        let res = parse_args_with_options(["-c", &path_str, "--bg=#223344"], false);
+        let _ = std::fs::remove_file(&path);
+
+        match res.expect("parse with explicit config") {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.background, Rgb(0x22, 0x33, 0x44));
+                assert_eq!(cfg.scrollback_lines, 1200);
+                assert_eq!(cfg.padding_logical, 14);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -176,11 +225,14 @@ mod tests {
 
     #[test]
     fn rejects_missing_or_invalid_options() {
-        assert!(parse_args(["--bg"]).is_err());
-        assert!(parse_args(["--config"]).is_err());
-        assert!(parse_args(["--config", "/nonexistent/niri-term-missing.conf"]).is_err());
-        assert!(parse_args(["--scrollback", "9999999"]).is_err());
-        assert!(parse_args(["--bg", "not-a-color"]).is_err());
-        assert!(parse_args(["--unknown"]).is_err());
+        assert!(parse_args_with_options(["--bg"], false).is_err());
+        assert!(parse_args_with_options(["--config"], false).is_err());
+        assert!(
+            parse_args_with_options(["--config", "/nonexistent/niri-term-missing.conf"], false)
+                .is_err()
+        );
+        assert!(parse_args_with_options(["--scrollback", "9999999"], false).is_err());
+        assert!(parse_args_with_options(["--bg", "not-a-color"], false).is_err());
+        assert!(parse_args_with_options(["--unknown"], false).is_err());
     }
 }

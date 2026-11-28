@@ -60,9 +60,10 @@ impl PointerState {
 
     pub fn begin_selection(&mut self, term: &mut Terminal, col: usize, screen_row: usize) {
         let now = Instant::now();
-        if let Some((prev_time, prev_col, prev_row)) = self.last_click {
+        let abs_row = term.screen_to_abs_row(screen_row);
+        if let Some((prev_time, prev_col, prev_abs_row)) = self.last_click {
             if prev_col == col
-                && prev_row == screen_row
+                && prev_abs_row == abs_row
                 && now.saturating_duration_since(prev_time) <= Duration::from_millis(DOUBLE_CLICK_MS)
             {
                 term.select_word_at(screen_row, col);
@@ -72,8 +73,7 @@ impl PointerState {
             }
         }
 
-        self.last_click = Some((now, col, screen_row));
-        let abs_row = term.screen_to_abs_row(screen_row);
+        self.last_click = Some((now, col, abs_row));
         term.selection = Some(Selection::new(GridPoint { abs_row, col }));
         self.selecting = true;
     }
@@ -87,6 +87,7 @@ impl PointerState {
             let next_end = GridPoint { abs_row, col };
             if sel.end != next_end {
                 sel.end = next_end;
+                sel.active = true;
                 return true;
             }
         }
@@ -138,5 +139,148 @@ impl PointerState {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_cell_accounts_for_hidpi_scale_topbar_and_clamping() {
+        let mut ptr = PointerState::default();
+        // Scale 2, padding 10 -> origin_x = 20, origin_y = (TOPBAR_HEIGHT_LOGICAL + 10) * 2
+        let padding = 10usize;
+        let scale = 2usize;
+        let cell_w = 16usize;
+        let cell_h = 32usize;
+        // Logical position matching cell (col=3, row=2):
+        // phys_x = 20 + 3*16 + 4 = 72 -> logical 36.0
+        // phys_y = (TOPBAR_HEIGHT_LOGICAL + 10)*2 + 2*32 + 8
+        let logical_x = (padding * scale + 3 * cell_w + 4) as f64 / (scale as f64);
+        let logical_y =
+            ((TOPBAR_HEIGHT_LOGICAL + padding) * scale + 2 * cell_h + 8) as f64 / (scale as f64);
+        ptr.pos = (logical_x, logical_y);
+        assert_eq!(ptr.grid_cell(2, padding, cell_w, cell_h, 80, 24), (3, 2));
+
+        // Negative / above topbar clamps to (0, 0)
+        ptr.pos = (-50.0, 0.0);
+        assert_eq!(ptr.grid_cell(2, padding, cell_w, cell_h, 80, 24), (0, 0));
+
+        // Beyond grid bounds clamps to (cols - 1, rows - 1)
+        ptr.pos = (9999.0, 9999.0);
+        assert_eq!(ptr.grid_cell(2, padding, cell_w, cell_h, 80, 24), (79, 23));
+    }
+
+    #[test]
+    fn vertical_scroll_accumulates_value120_and_smooth_pixels() {
+        let mut ptr = PointerState::default();
+
+        // Two half-notch value120 ticks accumulate into one wheel notch (negative value120 = scroll up = +1).
+        let d1 = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                value120: -60,
+                ..AxisScroll::default()
+            },
+            1,
+            20,
+        );
+        assert_eq!(d1.wheel_notches, 0);
+        let d2 = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                value120: -60,
+                ..AxisScroll::default()
+            },
+            1,
+            20,
+        );
+        assert_eq!(d2.wheel_notches, 1);
+
+        // Smooth touchpad motion scaled by HiDPI (scale 2, cell_h 20 -> 10 logical px per line).
+        let s1 = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                absolute: 6.0,
+                ..AxisScroll::default()
+            },
+            2,
+            20,
+        );
+        assert_eq!(s1.smooth_lines, 0);
+        let s2 = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                absolute: 6.0,
+                ..AxisScroll::default()
+            },
+            2,
+            20,
+        );
+        assert_eq!(s2.smooth_lines, -1);
+
+        // Stop resets residual accumulators cleanly.
+        let _ = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                absolute: 4.0,
+                stop: true,
+                ..AxisScroll::default()
+            },
+            2,
+            20,
+        );
+        let s3 = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                absolute: 6.0,
+                ..AxisScroll::default()
+            },
+            2,
+            20,
+        );
+        assert_eq!(s3.smooth_lines, 0);
+    }
+
+    #[test]
+    fn double_click_tracks_abs_row_across_scroll_and_selects_one_char_word() {
+        let mut term = Terminal::new(20, 3);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut term, b"first a line\r\nsecond b line\r\nthird c line\r\nfourth d line");
+
+        let mut ptr = PointerState::default();
+        // Click on 'c' at (col=6, screen_row=1) when display_offset=0 (abs_row=2).
+        ptr.begin_selection(&mut term, 6, 1);
+        assert!(ptr.end_selection(&mut term));
+        assert!(term.selection.is_none());
+
+        // Scroll up 1 line: screen_row=1 is now abs_row=1 ("second b line"), NOT abs_row=2!
+        assert!(term.scroll_display(1));
+        ptr.begin_selection(&mut term, 6, 1);
+        // Must NOT trigger false double-click word selection.
+        assert!(term.selection.is_some_and(|s| s.is_empty()));
+        assert!(ptr.end_selection(&mut term));
+        assert!(term.selection.is_none());
+
+        // Now double-click the 1-char token 'b' at (col=7, screen_row=1) without scrolling between clicks.
+        ptr.begin_selection(&mut term, 7, 1);
+        assert!(ptr.end_selection(&mut term));
+        ptr.begin_selection(&mut term, 7, 1);
+        assert!(!ptr.end_selection(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("b"));
+        assert!(term.is_screen_cell_selected(1, 7));
+        assert!(!term.is_screen_cell_selected(1, 6));
+    }
+
+    #[test]
+    fn cancel_drag_stops_motion_updates() {
+        let mut term = Terminal::new(20, 4);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut term, b"hello world");
+
+        let mut ptr = PointerState::default();
+        ptr.begin_selection(&mut term, 0, 0);
+        assert!(ptr.update_selection(&mut term, 4, 0));
+        assert_eq!(term.selected_text().as_deref(), Some("hello"));
+
+        ptr.cancel_drag();
+        assert!(!ptr.update_selection(&mut term, 10, 0));
+        assert!(!ptr.end_selection(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("hello"));
     }
 }

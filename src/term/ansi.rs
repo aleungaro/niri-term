@@ -82,6 +82,25 @@ impl Terminal {
             }
         }
     }
+
+    fn handle_decrqm(&mut self, params: &Params) {
+        let ps = params
+            .iter()
+            .next()
+            .and_then(|p| p.first().copied())
+            .unwrap_or(0);
+        let status: u8 = match ps {
+            1 => if self.app_cursor_keys { 1 } else { 2 },
+            25 => if self.cursor_visible { 1 } else { 2 },
+            1000 | 1002 | 1003 => if self.mouse_reporting { 1 } else { 2 },
+            1006 => if self.sgr_mouse { 1 } else { 2 },
+            1049 => if self.is_alt_screen() { 1 } else { 2 },
+            2004 => if self.bracketed_paste { 1 } else { 2 },
+            _ => 0,
+        };
+        let reply = format!("\x1b[?{ps};{status}$y");
+        self.queue_reply(reply.as_bytes());
+    }
 }
 
 impl Perform for Terminal {
@@ -89,6 +108,7 @@ impl Perform for Terminal {
         if ('\u{0300}'..='\u{036f}').contains(&ch) || ch == '\u{200d}' || ch == '\u{fe0f}' {
             return;
         }
+        self.last_char = Some(ch);
 
         if self.wrap_next {
             self.cursor_x = 0;
@@ -196,12 +216,39 @@ impl Perform for Terminal {
             self.handle_private_mode(params, action);
             return;
         }
+        if intermediates == b">" {
+            if action == 'c'
+                && params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0)
+                    == 0
+            {
+                self.queue_reply(b"\x1b[>0;101;0c");
+            }
+            return;
+        }
+        if intermediates == b"?$" {
+            if action == 'p' {
+                self.handle_decrqm(params);
+            }
+            return;
+        }
         if !intermediates.is_empty() {
             return;
         }
 
         let n = first_csi_param(params, 1);
         match action {
+            'b' => {
+                if let Some(ch) = self.last_char {
+                    let count = n.max(1).min(self.cols.saturating_mul(self.rows));
+                    for _ in 0..count {
+                        self.print(ch);
+                    }
+                }
+            }
             'A' => {
                 self.wrap_next = false;
                 self.cursor_y = self.cursor_y.saturating_sub(n);

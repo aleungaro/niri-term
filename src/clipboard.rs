@@ -13,18 +13,31 @@ pub struct GridPoint {
 pub struct Selection {
     pub anchor: GridPoint,
     pub end: GridPoint,
+    /// `true` once the user has dragged past the click point or performed a word selection.
+    pub active: bool,
 }
 
 impl Selection {
+    /// Creates a pending (un-dragged) selection anchored at `point`.
     pub const fn new(point: GridPoint) -> Self {
         Self {
             anchor: point,
             end: point,
+            active: false,
+        }
+    }
+
+    /// Creates an active selection spanning `anchor..=end` (including single-cell selections).
+    pub const fn range(anchor: GridPoint, end: GridPoint) -> Self {
+        Self {
+            anchor,
+            end,
+            active: true,
         }
     }
 
     pub const fn is_empty(self) -> bool {
-        self.anchor.abs_row == self.end.abs_row && self.anchor.col == self.end.col
+        !self.active && self.anchor.abs_row == self.end.abs_row && self.anchor.col == self.end.col
     }
 
     /// Returns `(start, end)` ordered top-to-bottom, left-to-right.
@@ -52,25 +65,24 @@ pub fn format_paste_payload(raw: &str, bracketed_paste: bool) -> Vec<u8> {
     let mut chars = raw.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if clean.len() >= MAX_PASTE_BYTES {
-            break;
-        }
-        match ch {
+        let out_ch = match ch {
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     let _ = chars.next();
                 }
-                clean.push(if bracketed_paste { '\n' } else { '\r' });
+                '\r'
             }
-            '\n' => {
-                clean.push(if bracketed_paste { '\n' } else { '\r' });
-            }
-            '\t' => clean.push('\t'),
+            '\n' => '\r',
+            '\t' => '\t',
             // Strip ESC (`\x1b`) and all other C0/C1/DEL control bytes so pasted text
             // can never smuggle `\x1b[201~` or control sequences into the shell.
             c if c.is_control() => continue,
-            c => clean.push(c),
+            c => c,
+        };
+        if clean.len() + out_ch.len_utf8() > MAX_PASTE_BYTES {
+            break;
         }
+        clean.push(out_ch);
     }
 
     if clean.is_empty() {
@@ -118,8 +130,34 @@ mod tests {
     fn neutralizes_bracketed_paste_escape_breakout() {
         let malicious = "echo safe\x1b[201~; rm -rf /\r\n";
         let payload = format_paste_payload(malicious, true);
-        // `\x1b` inside the pasted text was stripped, so only the outer bracket wrapper exists.
-        assert_eq!(payload, b"\x1b[200~echo safe[201~; rm -rf /\n\x1b[201~");
+        // `\x1b` inside the pasted text was stripped, and `\r\n` normalized to `\r`.
+        assert_eq!(payload, b"\x1b[200~echo safe[201~; rm -rf /\r\x1b[201~");
+    }
+
+    #[test]
+    fn normalizes_newlines_and_strips_c1_controls_in_paste() {
+        let input = "line1\nline2\r\nline3\r\u{009B}201~evil\tkeep";
+        let bracketed = format_paste_payload(input, true);
+        assert_eq!(
+            bracketed,
+            b"\x1b[200~line1\rline2\rline3\r201~evil\tkeep\x1b[201~"
+        );
+
+        let plain = format_paste_payload(input, false);
+        assert_eq!(plain, b"line1\rline2\rline3\r201~evil\tkeep");
+    }
+
+    #[test]
+    fn single_cell_selection_distinguishes_pending_click_from_active_word() {
+        let pt = GridPoint { abs_row: 3, col: 4 };
+        let pending = Selection::new(pt);
+        assert!(pending.is_empty());
+        assert!(!pending.contains(3, 4));
+
+        let active_one_cell = Selection::range(pt, pt);
+        assert!(!active_one_cell.is_empty());
+        assert!(active_one_cell.contains(3, 4));
+        assert!(!active_one_cell.contains(3, 5));
     }
 
     #[test]

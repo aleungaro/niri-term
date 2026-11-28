@@ -81,6 +81,7 @@ pub struct Terminal {
     pub(crate) grid_top: usize,
 
     pub(crate) wrap_next: bool,
+    pub(crate) last_char: Option<char>,
     pub(crate) pen: Pen,
     pub(crate) saved_cursor: (usize, usize, Pen),
     pub(crate) scroll_top: usize,
@@ -130,6 +131,7 @@ impl Terminal {
             scrollback: VecDeque::new(),
             grid_top: 0,
             wrap_next: false,
+            last_char: None,
             pen: init_pen,
             saved_cursor: (0, 0, init_pen),
             scroll_top: 0,
@@ -184,8 +186,7 @@ impl Terminal {
 
     #[inline]
     pub(crate) fn blank_cell(&self) -> Cell {
-        let (_, bg) = self.effective_colors();
-        Cell::empty(self.default_fg, bg)
+        Cell::empty(self.default_fg, self.pen.bg)
     }
 
     /// Resizes the 2D grid while preserving scrolled-off top rows into scrollback.
@@ -196,6 +197,8 @@ impl Terminal {
             return;
         }
 
+        let old_cols = self.cols;
+        let old_rows = self.rows;
         let empty = Cell::empty(self.default_fg, self.default_bg);
         let row_offset = if self.cursor_y >= new_rows {
             self.cursor_y + 1 - new_rows
@@ -232,7 +235,18 @@ impl Terminal {
         self.scroll_bottom = new_rows - 1;
 
         if let Some((ref mut saved_cells, ref mut sx, ref mut sy, _)) = self.alt_screen {
-            saved_cells.resize(new_cols * new_rows, empty);
+            let mut resized = vec![empty; new_cols * new_rows];
+            let saved_copy_rows = old_rows.min(new_rows);
+            let saved_copy_cols = old_cols.min(new_cols);
+            for r in 0..saved_copy_rows {
+                let src = r * old_cols;
+                let dst = r * new_cols;
+                if src + saved_copy_cols <= saved_cells.len() {
+                    resized[dst..dst + saved_copy_cols]
+                        .copy_from_slice(&saved_cells[src..src + saved_copy_cols]);
+                }
+            }
+            *saved_cells = resized;
             *sx = (*sx).min(new_cols - 1);
             *sy = (*sy).min(new_rows - 1);
         }
@@ -249,8 +263,15 @@ impl Terminal {
         // Fast O(1) circular ring rotation for full-screen scrolling (zero full-grid memmove).
         if top == 0 && bottom + 1 == self.rows {
             for _ in 0..count {
-                if !self.is_alt_screen() && self.max_scrollback > 0 {
-                    self.push_grid_row_to_scrollback(0);
+                if !self.is_alt_screen() {
+                    if self.max_scrollback > 0 {
+                        self.push_grid_row_to_scrollback(0);
+                    } else {
+                        self.shift_selection_after_eviction(0);
+                    }
+                } else {
+                    let hist_len = self.scrollback.len();
+                    self.shift_selection_after_eviction(hist_len);
                 }
                 self.row_cells_mut(0).fill(blank);
                 self.grid_top = (self.grid_top + 1) % self.rows;
@@ -327,6 +348,7 @@ impl Terminal {
             self.cursor_x = 0;
             self.cursor_y = 0;
             self.wrap_next = false;
+            self.last_char = None;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
         }
@@ -342,6 +364,7 @@ impl Terminal {
             self.cursor_y = sy.min(self.rows - 1);
             self.pen = spen;
             self.wrap_next = false;
+            self.last_char = None;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
         }

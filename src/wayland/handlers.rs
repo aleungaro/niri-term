@@ -127,11 +127,7 @@ impl WindowHandler for App {
 impl ActivationHandler for App {
     type RequestUdata = ();
 
-    fn new_token(&mut self, token: String, _data: &RequestData<()>) {
-        if let Some(ref activation) = self.xdg_activation {
-            activation.activate::<App>(self.window.wl_surface(), token);
-        }
-    }
+    fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
 }
 
 impl SeatHandler for App {
@@ -190,7 +186,9 @@ impl SeatHandler for App {
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {
+        self.clipboard.clear_device();
+    }
 }
 
 impl KeyboardHandler for App {
@@ -296,7 +294,9 @@ impl PointerHandler for App {
                         let (col, row) = self.pointer_grid_cell();
                         self.pointer_state.begin_selection(&mut self.term, col, row);
                         self.dirty = true;
-                    } else if button == BTN_MIDDLE {
+                    } else if button == BTN_MIDDLE
+                        && (!self.term.mouse_reporting || self.modifiers.shift)
+                    {
                         self.paste_from_clipboard();
                     }
                 }

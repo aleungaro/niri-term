@@ -8,19 +8,20 @@ mod render;
 mod term;
 mod wayland;
 
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::env;
 use std::process;
+use std::rc::Rc;
 use std::time::Instant;
 
 use smithay_client_toolkit::{
-    activation::{ActivationState, RequestData},
+    activation::ActivationState,
     compositor::CompositorState,
     data_device_manager::DataDeviceManagerState,
     output::OutputState,
     reexports::{
-        calloop::{
-            EventLoop, Interest, Mode, PostAction,
-            generic::Generic,
-        },
+        calloop::{EventLoop, Interest, PostAction},
         calloop_wayland_source::WaylandSource,
         client::{Connection, globals::registry_queue_init},
     },
@@ -38,7 +39,7 @@ use pty::Pty;
 use render::{font::FontRenderer, topbar::TopbarTracker};
 use term::Terminal;
 use wayland::{
-    APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH,
+    APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH, PtyEventSource,
     clipboard_state::WaylandClipboard,
     pointer_state::PointerState,
 };
@@ -73,7 +74,6 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let xdg_shell =
         XdgShell::bind(&globals, &qh).map_err(|e| format!("xdg_wm_base not available: {e}"))?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm not available: {e}"))?;
-    let xdg_activation = ActivationState::bind(&globals, &qh).ok();
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
     let font = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())?;
@@ -81,11 +81,17 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let (pty, pty_poll_fd) = Pty::spawn(init_cols as u16, init_rows as u16)
         .map_err(|e| format!("failed to spawn shell PTY: {e}"))?;
 
-    loop_handle
+    let pty_interest = Rc::new(Cell::new(Interest::READ));
+    let pty_token = loop_handle
         .insert_source(
-            Generic::new(pty_poll_fd, Interest::READ, Mode::Level),
-            |_readiness, _fd, app| {
-                app.on_pty_readable();
+            PtyEventSource::new(pty_poll_fd, Rc::clone(&pty_interest)),
+            |readiness, _fd, app| {
+                if readiness.writable {
+                    app.on_pty_writable();
+                }
+                if !app.exit && (readiness.readable || readiness.error) {
+                    app.on_pty_readable();
+                }
                 Ok(if app.exit {
                     PostAction::Remove
                 } else {
@@ -102,16 +108,12 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     window.set_min_size(Some((160, 100)));
     window.commit();
 
-    if let Some(ref activation) = xdg_activation {
-        activation.request_token(
-            &qh,
-            RequestData {
-                seat_and_serial: None,
-                surface: Some(window.wl_surface().clone()),
-                app_id: Some(APP_NAME.to_string()),
-                udata: (),
-            },
-        );
+    if let Ok(token) = env::var("XDG_ACTIVATION_TOKEN") {
+        if !token.is_empty() {
+            if let Ok(activation) = ActivationState::bind(&globals, &qh) {
+                activation.activate::<App>(window.wl_surface(), token);
+            }
+        }
     }
 
     let pool = SlotPool::new((INITIAL_WIDTH * INITIAL_HEIGHT * 4) as usize, &shm)
@@ -126,7 +128,6 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         shm,
-        xdg_activation,
         clipboard: WaylandClipboard::new(data_device_manager),
         pointer_state: PointerState::default(),
         last_serial: 0,
@@ -157,6 +158,9 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         ),
         parser: vte::Parser::new(),
         pty,
+        pty_write_queue: VecDeque::new(),
+        pty_token,
+        pty_interest,
         topbar: TopbarTracker::with_initial_cwd(initial_cwd),
         fg_timer_armed: false,
         idle_poll_ticks_left: 0,

@@ -55,10 +55,10 @@ impl Terminal {
         }
         let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
         let (left, right) = word_bounds_at(&chars, col);
-        self.selection = Some(Selection {
-            anchor: GridPoint { abs_row, col: left },
-            end: GridPoint { abs_row, col: right },
-        });
+        self.selection = Some(Selection::range(
+            GridPoint { abs_row, col: left },
+            GridPoint { abs_row, col: right },
+        ));
     }
 
     /// Extracts currently selected text across scrollback + live rows, bounded by `MAX_PASTE_BYTES`.
@@ -156,6 +156,17 @@ impl Terminal {
         self.selection = None;
     }
 
+    pub(crate) fn shift_selection_after_eviction(&mut self, min_abs_row: usize) {
+        if let Some(ref mut sel) = self.selection {
+            if sel.anchor.abs_row <= min_abs_row || sel.end.abs_row <= min_abs_row {
+                self.selection = None;
+            } else {
+                sel.anchor.abs_row -= 1;
+                sel.end.abs_row -= 1;
+            }
+        }
+    }
+
     /// Pushes a live grid row (`0..rows`) into the compact scrollback ring buffer, trimming
     /// trailing blank cells so sparse terminal output uses minimal heap memory.
     pub(crate) fn push_grid_row_to_scrollback(&mut self, grid_row: usize) {
@@ -173,14 +184,7 @@ impl Terminal {
 
         if self.scrollback.len() == self.max_scrollback {
             let _ = self.scrollback.pop_front();
-            if let Some(ref mut sel) = self.selection {
-                if sel.anchor.abs_row == 0 || sel.end.abs_row == 0 {
-                    self.selection = None;
-                } else {
-                    sel.anchor.abs_row -= 1;
-                    sel.end.abs_row -= 1;
-                }
-            }
+            self.shift_selection_after_eviction(0);
         }
         self.scrollback.push_back(compact);
 
