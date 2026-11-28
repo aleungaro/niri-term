@@ -1,104 +1,170 @@
 # niri-term
 
-A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser`).
+A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` — 5 direct crates, zero GPU/GTK/FreeType dependencies).
 
-## Features (v1.0)
+## Features (v1.9)
 
-- **Pixel-Exact Box, Block & Braille Drawing (`src/render/boxdraw.rs`):** Procedural integer-aligned rendering for Unicode Box Drawing (`U+2500..=U+257F`, including light/heavy/double junctions, rounded corners `╭╮╰╯`, dashes, and diagonals), Block Elements & Shades (`U+2580..=U+259F`), and Braille Patterns (`U+2800..=U+28FF`) so `nvim`, `tmux`, `btop`, `lazygit`, and `tree` borders connect with zero seams at any zoom level or HiDPI scale.
-- **Dynamic Flat Top Bar with Working Directory:** Minimal 28px header showing the live smart-shortened working directory on the left (`~/Projects/niri-term` via `/proc/<pgrp>/cwd`), `"niri-term"` or active foreground commands lasting ≥60ms centered, and `[↑ N]` scrollback offset on the right.
-- **Native Wayland Clipboard & Mouse Selection:** Click-and-drag or double-click word selection (works across both scrollback and live lines, or via `Shift + Drag` inside TUI apps), `Ctrl + Shift + C` copy, and `Ctrl + Shift + V` / middle-click paste over `wl_data_device` with bracketed-paste (`?2004h`) escape-injection sanitization.
-- **Zero-Dependency Config File (`~/.config/niri-term/config`):** Clean `key = value` configuration for `background`, `foreground`, `font`, `font_size`, `scrollback`, and `padding`, overridable via `-c` / `--config <PATH>` and CLI flags.
-- **Scrollback History & Mouse/Touchpad Scrolling:** Lazily allocated ring buffer (default `3,000` lines via `-s` / `--scrollback`, `0` bytes upfront) navigable via mouse wheel, smooth 1:1 touchpad scrolling, or `Shift + PageUp/PageDown/Up/Down/Home/End`, with automatic TUI forwarding (`?1000h`/`?1006h` SGR wheel events for `nvim`/`htop`/`tmux` and cursor keys for `less`/`man`).
-- **Ultra-Low Memory & CPU Footprint (~3.0 MiB PSS / ~4.8 MiB RSS, 0 Idle Wakeups):** Read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), lazy analytic area-coverage rasterization (`src/render/raster.rs`), `wl_surface.frame` vsync pacing, O(1) circular grid scrolling, horizontal background-run coalescing, trailing-space-trimmed scrollback rows, zero-allocation top bar rendering, and a rate-limited on-demand foreground timer that drops completely (`0` wakeups/sec) when idle.
-- **Security Hardened:** `#![deny(unsafe_code)]` outside `pty.rs` / `font_mmap.rs`, async-signal-safe `execvpe` + `SYS_close_range` child FD isolation, TOCTOU-free `fstat` + bounded reads for config & font loading, session-verified `/proc/<pid>/stat` process inspection, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded glyph/font/paste/surface buffers.
+- **Fractional Scaling & Opaque Surface Hint:** Native `wp_fractional_scale_v1` + `wp_viewporter` support (with clean integer-scale fallback when absent) plus `wl_surface.set_opaque_region` so the compositor skips alpha blending beneath the terminal window.
+- **Native Wayland Clipboard, Primary Selection & Cursor Shape:** Click-and-drag or double-click word selection auto-publishes to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Default` arrow over the top bar or mouse-reporting TUIs).
+- **CLI Exec & Window Identity Flags:** Run commands directly with `-e <CMD> [ARGS...]` or `-- <CMD> [ARGS...]`, set initial working directory (`-D` / `--working-directory`, with `~/` expansion), window title (`-t` / `--title`), Wayland `app_id` (`--app-id` / `--class`), and `--no-topbar` for `niri` window rules and keybind spawning.
+- **12-Byte Packed `Cell` SGR Attributes, Custom Palette & Pure-Rust Unicode:** Full SGR styling (bold, dim, italic, underline, undercurl, strikethrough, hidden, inverse) packed into a 12-byte `Cell`, configurable 16-color ANSI palette (`color0`–`color15`) + `cursor_color`, and pure-Rust Unicode wide (CJK/emoji) and zero-width character handling (`src/term/unicode.rs`).
+- **Full Mouse Reporting & Keyboard Ergonomics:** Complete xterm/SGR mouse reporting (`?1000` normal, `?1002` button-motion, `?1003` any-motion, `?1006` SGR) with `Shift` bypass for local selection/paste inside TUI apps, smooth 1:1 touchpad and wheel scrolling, and `Ctrl+<key>` / `Ctrl+Alt+<key>` + non-Latin keyboard layout fixes.
+- **Terminal Modes, Cursor Shapes & Escape Sequences:** `DECSCUSR` cursor shapes (`block`, `beam`, `underline` with zero blink timer), `OSC 10`/`11`/`4` dynamic colors, write-only `OSC 52` clipboard copy (read `?` queries ignored), `DEC ?2026` synchronized output (with 100 ms safety timer), `?1004` focus reporting, `?7` autowrap, `?6` origin mode, `ESC ( 0` DEC Special Graphics charset, and a visual `BEL` indicator (header tint or 2 px top-edge flash in `--no-topbar` mode).
+- **Dirty-Row Partial Rendering & Zero-Idle-Wakeup Pipeline:** Per-row dirty tracking with partial `wl_surface.damage_buffer` updates (`0.017 ms` 1-row typing frames), automatic `SlotPool` shrinking after large resizes, direct-indexed ASCII + 2 MiB 2-generation glyph cache, read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), analytic area-coverage rasterizer (`src/render/raster.rs`), `wl_surface.frame` vsync pacing, O(1) circular grid scrolling, lazily allocated trailing-space-trimmed scrollback ring buffer (default `3,000` lines), and `0` idle wakeups/sec.
+- **Toggleable Light-Harmonized Top Bar:** Minimal 28 px flat header (`topbar = on|off` or `--no-topbar`) that automatically harmonizes with light and dark backgrounds, displaying the live smart-shortened working directory (`/proc/<pgrp>/cwd`), active foreground commands, `[↑ N]` scrollback offset, and `BEL` flash with zero per-frame heap allocations.
+- **Pixel-Exact Box, Block & Braille Drawing (`src/render/boxdraw.rs`):** Procedural integer-aligned rendering for Unicode Box Drawing (`U+2500..=U+257F`, light/heavy/double junctions, rounded corners `╭╮╰╯`, dashes, diagonals), Block Elements & Shades (`U+2580..=U+259F`), and Braille Patterns (`U+2800..=U+28FF`) so `nvim`, `tmux`, `btop`, `lazygit`, and `tree` borders connect with zero seams at any zoom level or fractional/HiDPI scale.
+- **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, async-signal-safe `chdir` + `execvpe` + `SYS_close_range` child FD isolation, TOCTOU-free `fstat` + bounded reads for config & font loading, session-verified `/proc/<pid>/stat` process inspection, write-only `OSC 52`, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded clipboard pipe concurrency/timeouts and glyph/font/paste/surface buffers.
 
 ## Module Structure
 
 ```text
 src/
 ├── main.rs              # Entry point & calloop event loop wiring
-├── cli.rs               # Command-line options (-c/--config, -b/--bg, -s/--scrollback, -h, -V)
-├── config.rs            # Zero-dependency ~/.config/niri-term/config parser
+├── cli.rs               # CLI options (-c, -b, -s, -D, -t, --app-id/--class, --no-topbar, -e/--, -h, -V)
+├── config.rs            # Zero-dependency ~/.config/niri-term/config parser (palette, cursor, topbar, ~/)
 ├── clipboard.rs         # Selection coordinates, word bounds & paste sanitization
 ├── input.rs             # Keyboard shortcuts & key/mouse-to-ANSI sequence translation
-├── pty.rs               # POSIX PTY lifecycle & foreground process detection
+├── pty.rs               # POSIX PTY lifecycle, pre-fork working dir & foreground process detection
 ├── term/
-│   ├── mod.rs           # 2D character grid, alt-screen & resize
-│   ├── history.rs       # Bounded scrollback ring buffer & selection extraction
-│   ├── ansi.rs          # vte::Perform escape sequence state-machine handler
-│   └── color.rs         # Theme constants & 16/256/TrueColor palette helpers
+│   ├── mod.rs           # 12-byte Cell grid, dirty-row tracking, alt-screen & resize
+│   ├── history.rs       # Bounded scrollback ring buffer & unwrapped soft-wrap selection extraction
+│   ├── ansi.rs          # vte::Perform handler (SGR, DECSCUSR, OSC 10/11/4/52, DEC modes, ESC ( 0)
+│   ├── color.rs         # Theme presets & customizable 16/256/TrueColor palette helpers
+│   ├── unicode.rs       # Pure-Rust Unicode wide (CJK/emoji) & zero-width character tables
+│   └── tests.rs         # Terminal state-machine, SGR, Unicode & scrollback unit tests
 ├── render/
-│   ├── mod.rs           # Frame composition (top bar + grid + selection + cursor)
+│   ├── mod.rs           # Dirty-row frame composition (top bar + grid + selection + cursor + BEL)
 │   ├── boxdraw.rs       # Pixel-exact Unicode box drawing, blocks, shades & braille
-│   ├── canvas.rs        # SIMD-friendly ARGB8888 pixel drawing & fast alpha-blending
-│   ├── font.rs          # System/config font lookup, cached metrics & glyph cache
+│   ├── canvas.rs        # SIMD-friendly ARGB8888 pixel drawing, italic shear & undercurl
+│   ├── font.rs          # System/config font lookup, direct ASCII cache & 2 MiB 2-gen glyph cache
 │   ├── font_mmap.rs     # Read-only OS page-cache mmap wrapper for TTF files
 │   ├── raster.rs        # Analytic signed-area subpixel coverage TTF rasterizer
-│   └── topbar.rs        # 28px flat header (CWD, >50ms debounced app, scroll badge)
+│   └── topbar.rs        # Zero-alloc 28px flat header (light/dark harmonized, CWD, app, scroll, BEL)
 └── wayland/
-    ├── mod.rs              # App coordinator, geometry & panic-free wl_shm commit
-    ├── clipboard_state.rs  # Bounded non-blocking wl_data_device copy/paste pipes
-    ├── pointer_state.rs    # Mouse selection state machine & wheel/touchpad accumulators
+    ├── mod.rs              # App coordinator, SlotPool shrink, opaque region & panic-free wl_shm commit
+    ├── protocols.rs        # Optional wp_fractional_scale_v1 & wp_viewporter protocol bindings
+    ├── clipboard_state.rs  # Bounded non-blocking wl_data_device & zwp_primary_selection_v1 pipes
+    ├── pointer_state.rs    # CursorShapeManager, mouse selection, TUI reporting & scroll accumulators
     └── handlers.rs         # smithay-client-toolkit protocol trait implementations
+
+extra/
+├── niri-term.1          # Man page (section 1)
+├── niri-term.desktop    # Freedesktop desktop entry
+├── niri-term.svg        # Application icon
+└── PKGBUILD             # Arch Linux package build script
 ```
 
 ## Configuration (`~/.config/niri-term/config`)
 
-All settings are optional; command-line flags override config file values:
+Loaded from `$XDG_CONFIG_HOME/niri-term/config` or `~/.config/niri-term/config` (override with `-c` / `--config <PATH>`). All settings are optional, leading `~/` is expanded in `font` paths, and CLI flags always override config values:
 
 ```ini
 # ~/.config/niri-term/config
 background = #181825
 foreground = #cdd6f4
-font_size = 15.0
-scrollback = 3000
-padding = 8
-# font = /usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf
+
+# Optional custom 16-color ANSI palette (color0..color7 normal, color8..color15 bright)
+# color0  = #45475a
+# color1  = #f38ba8
+# color2  = #a6e3a1
+# color3  = #f9e2af
+# color4  = #89b4fa
+# color5  = #f5c2e7
+# color6  = #94e2d5
+# color7  = #bac2de
+# color8  = #585b70
+# color9  = #f38ba8
+# color10 = #a6e3a1
+# color11 = #f9e2af
+# color12 = #89b4fa
+# color13 = #f5c2e7
+# color14 = #94e2d5
+# color15 = #a6adc8
+
+# Cursor & header bar
+# cursor_color = #f5e0dc      # auto-adapts to light/dark background when unset
+cursor_style = block          # block | beam | underline
+topbar = on                   # on | off | true | false
+
+# Font & layout
+# font = ~/.local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf
+font_size = 15.0              # 9.0..=42.0
+scrollback = 3000             # 0..=100000
+padding = 8                   # 0..=64 logical px
 ```
 
-## Build & Run
+## Build, Run & `niri` Integration
 
 ```sh
 cargo build --release
 ./target/release/niri-term --help
 ./target/release/niri-term --bg dracula --scrollback 5000
 ./target/release/niri-term -c ~/.config/niri-term/config
+./target/release/niri-term -D ~/Projects/niri-term -t "Dev Shell" --app-id niri-term-dev
+./target/release/niri-term --no-topbar --app-id niri-term-float -e htop -d 10
+./target/release/niri-term -- nvim README.md
+```
+
+Example `~/.config/niri/config.kdl` snippet:
+
+```kdl
+binds {
+    Mod+T { spawn "niri-term"; }
+    Mod+Shift+T { spawn "niri-term" "--no-topbar" "--app-id" "niri-term-float" "-D" "~/Projects" "-e" "btop"; }
+}
+
+window-rule {
+    match app-id=r#"^niri-term-float$"#
+    open-floating true
+    default-column-width { proportion 0.6; }
+    default-window-height { proportion 0.65; }
+}
 ```
 
 ### Shortcuts & Mouse Controls
 
-- `Left Click + Drag` / `Double Click`: Select text / select word (`Shift + Drag` inside TUI mouse apps)
+- `Left Click + Drag` / `Double Click`: Select text / select word and auto-copy to Wayland primary selection (hold `Shift` to bypass mouse reporting inside TUI apps)
+- `Middle Click`: Paste from Wayland primary selection (falls back to regular clipboard if primary selection is unavailable; `Shift + Middle Click` inside TUI mouse apps)
 - `Ctrl + Shift + C`: Copy selected text to Wayland clipboard
-- `Ctrl + Shift + V` / `Middle Click`: Paste from Wayland clipboard
-- `Mouse Wheel` / `Touchpad Scroll`: Scroll history (or forward wheel events to `nvim`/`htop`/`less`/`man`)
+- `Ctrl + Shift + V`: Paste from Wayland clipboard
+- `Mouse Wheel` / `Touchpad Scroll`: Scroll history (or forward wheel events to `nvim`/`htop`/`tmux`/`less`/`man`)
 - `Shift + PageUp` / `Shift + PageDown`: Scroll up / down one page in history
 - `Shift + Up` / `Shift + Down`: Scroll up / down 3 lines in history
 - `Shift + Home` / `Shift + End`: Jump to oldest history line / live bottom
-- `Ctrl + Shift + =` / `Ctrl + Shift + -` / `Ctrl + Shift + 0`: Zoom / reset font size
+- `Ctrl + Shift + =` / `Ctrl + Shift + -` / `Ctrl + Shift + 0`: Zoom in / out / reset font size
 - `NIRI_TERM_FONT=/path/to/font.ttf`: Override primary monospace font
+
+### Arch Linux Package (`PKGBUILD`)
+
+Install `niri-term` (binary, `.desktop` entry, icon, man page, and license) via `extra/PKGBUILD`:
+
+```sh
+cd extra
+makepkg -si
+```
 
 ## Memory & CPU Footprint
 
-Measured on Linux `x86_64` (`--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
+Measured on Linux `x86_64` (`v1.9.0` `--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
 
 ### Binary, CPU & Process Profile
 
 | Metric | Value | Notes |
 | :--- | :--- | :--- |
-| **Release Binary Size** | `1.2 MiB` | `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, stripped (`.text`: `1.05 MiB`) |
+| **Release Binary Size** | `1.4 MiB` | `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, stripped (`.text`: `1.25 MiB`) |
+| **Direct Rust Dependencies** | **5 crates** | `libc`, `memmap2`, `smithay-client-toolkit`, `ttf-parser`, `vte` |
 | **Dynamic Shared Libraries** | **3** (`libc`, `libgcc_s`, `libxkbcommon`) | Pure-Rust Wayland wire backend; zero OpenGL/Vulkan/Mesa/GTK/FreeType |
 | **OS Threads** | **1** (`Threads: 1`) | Single-threaded `calloop` `epoll` loop (zero background worker threads) |
 | **Processes** | **1** + child `$SHELL` | Child runs in an isolated session (`setsid`) with FDs `>= 3` closed |
-| **Open File Descriptors** | **~9** | Stdio (`0..2`), Wayland socket, `epoll`, `timerfd`, PTY master + poll dup, `wl_shm` memfd |
-| **Idle CPU & Wakeups** | **`0.0%` (`0` wakeups/sec)** | Foreground process timer drops via `TimeoutAction::Drop`; `wl_surface.frame` skips off-workspace draws |
-| **Frame Render Time** | **`~0.81–1.15 ms`** | Full `820×540` to `1920×1080` text & box-drawing TUI frame (`> 850 FPS` ceiling on CPU) |
-| **ANSI + Scrollback Throughput** | **`~50 ms` / 10k colored lines** | O(1) circular row ring (`grid_top`) avoids full-screen `memmove` on linefeeds |
+| **Idle CPU & Wakeups** | **`0.0%` (`0` wakeups/sec)** | Timers drop via `TimeoutAction::Drop`; `wl_surface.frame` skips off-workspace draws |
+| **Full Frame Render Time** | **`0.65–0.84 ms`** | `0.77 ms` (`820×540` text), `0.84 ms` (`1920×1080` text), `0.65 ms` (`1920×1080` TUI/box) |
+| **1-Row Partial Typing Frame** | **`0.017 ms` (`17 µs`)** | Dirty-row `damage_buffer` update on `1920×1080` (colored prompt row + cursor) |
+| **VTE + Scrollback Throughput** | **`23.7 ms` (`37.8 MB/s`)** | 10,000 colored lines (`917 KB`) into 3,000-line O(1) circular ring buffer |
 
-### Runtime Memory (`VmRSS` / `Pss` / `RssAnon`) Breakdown
+### Runtime Memory (`smaps_rollup`) Breakdown
 
-| Subsystem | Incremental RSS | Private Heap / Shm (`RssAnon`) |
-| :--- | :--- | :--- |
-| Base process + shared libs + `mmap` Nerd Font (`MesloLGS`) | `3.12 MiB` | `~212 KiB` (`~2.9 MiB` shared clean file/font pages across instances; `Pss`: `1.31 MiB`) |
-| Wayland `wl_shm` pixel buffer (`820×540` `Argb8888`) | `+1.69 MiB` | `+1.69 MiB` (scales with window size: `W × H × 4` bytes) |
-| **Active Window Total (Fresh Prompt)** | **`~4.81 MiB` (`VmRSS`)** | **`~1.90 MiB` (`RssAnon`) / `~3.00 MiB` (`Pss`)** |
-| Full `3,000`-line Scrollback (`120` cols, trailing spaces trimmed) | `+3.03 MiB` | `+3.03 MiB` (`0 KiB` until lines scroll off-screen; `-61%` vs untrimmed rows) |
+| State | `RSS` | `Pss` | `Pss_Anon` | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Fresh Process (mmap font, pre-scrollback)** | **`3.31 MiB`** (`3,392 KiB`) | **`1.49 MiB`** (`1,523 KiB`) | **`244 KiB`** | Read-only `mmap` font pages are shared across instances |
+| **After `3,000` Full `120`-Col Scrollback Lines** | **`6.35 MiB`** (`6,500 KiB`) | **`4.52 MiB`** (`4,631 KiB`) | **`3.27 MiB`** (`3,352 KiB`) | `+3.04 MiB` incremental (`0 KiB` upfront until lines scroll off-screen; trailing spaces trimmed) |
+| **Wayland `wl_shm` Surface Pool** | `+W × H × 4 B` | `+W × H × 4 B` | `+W × H × 4 B` | e.g. `+1.69 MiB` at `820×540` `Argb8888`; `SlotPool` shrinks automatically when resized smaller |
