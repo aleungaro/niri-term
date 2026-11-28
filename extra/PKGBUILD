@@ -19,7 +19,7 @@ optdepends=(
 )
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('e5bbefd9113f89d53ad59331dbeec9b1ffd190b84e7e6e650113524487557ddf')
 
 prepare() {
   cd "$pkgname-$pkgver"

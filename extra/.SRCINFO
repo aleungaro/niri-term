@@ -1,0 +1,25 @@
+pkgbase = niri-term
+	pkgdesc = Minimal, lightweight native Wayland terminal emulator tailored for niri
+	pkgver = 1.9.0
+	pkgrel = 1
+	url = https://github.com/aleungaro/niri-term
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	checkdepends = ttf-dejavu
+	makedepends = cargo
+	depends = libxkbcommon
+	depends = glibc
+	depends = libgcc
+	depends = hicolor-icon-theme
+	optdepends = ttf-meslo-nerd: default primary Nerd Font
+	optdepends = ttf-jetbrains-mono-nerd: JetBrains Mono Nerd Font
+	optdepends = noto-fonts: Noto Sans Mono fallback font
+	optdepends = ttf-dejavu: DejaVu Sans Mono fallback font
+	optdepends = ttf-liberation: fallback monospace font
+	optdepends = fontconfig: automatic monospace font lookup via fc-match
+	options = !lto
+	source = niri-term-1.9.0.tar.gz::https://github.com/aleungaro/niri-term/archive/refs/tags/v1.9.0.tar.gz
+	sha256sums = e5bbefd9113f89d53ad59331dbeec9b1ffd190b84e7e6e650113524487557ddf
+
+pkgname = niri-term
