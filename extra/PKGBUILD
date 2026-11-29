@@ -20,7 +20,7 @@ optdepends=(
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Run updpkgsums after pushing tag v1.9.2
-sha256sums=('SKIP')
+sha256sums=('43ec5630c87d4dc83171d94c379e4129f5c9d677e5b479bd16e451451ff3c0d9')
 
 prepare() {
   cd "$pkgname-$pkgver"
