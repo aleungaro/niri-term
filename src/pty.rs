@@ -3,7 +3,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 
@@ -303,6 +303,22 @@ impl Pty {
             Some(formatted)
         }
     }
+}
+
+/// Enables `O_NONBLOCK` on an open file descriptor while preserving existing status flags.
+pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: `fd` is an open borrowed file descriptor for the duration of both `fcntl` calls;
+    // `F_GETFL` takes no extra argument and `F_SETFL` takes an `int` status flags bitmask.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Replaces a matching `$HOME` directory prefix with `~` and strips control/Bidi characters.
@@ -681,5 +697,27 @@ mod tests {
             termios.assume_init().c_iflag
         };
         assert_ne!(iflag & libc::IUTF8, 0, "IUTF8 should be enabled on PTY");
+    }
+
+    #[test]
+    fn set_nonblocking_makes_pipe_read_return_would_block() {
+        use std::os::fd::AsFd;
+
+        let mut fds: [libc::c_int; 2] = [-1, -1];
+        // SAFETY: `fds` is a valid 2-element stack buffer for `pipe(2)`.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe creation failed: {}", io::Error::last_os_error());
+        // SAFETY: `pipe(2)` succeeded and returned two newly opened owned descriptors.
+        let (read_fd, _write_fd) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+        set_nonblocking(read_fd.as_fd()).expect("set_nonblocking should succeed on pipe");
+
+        let mut reader = File::from(read_fd);
+        let mut buf = [0u8; 16];
+        let err = reader
+            .read(&mut buf)
+            .expect_err("non-blocking read on empty pipe should return WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     }
 }

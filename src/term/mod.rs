@@ -1,6 +1,7 @@
 mod ansi;
 pub mod color;
 mod history;
+mod parser;
 #[cfg(test)]
 mod tests;
 pub mod unicode;
@@ -9,6 +10,12 @@ use std::collections::VecDeque;
 
 use crate::clipboard::Selection;
 use color::{ANSI_16, DEFAULT_BG, DEFAULT_FG, Rgb};
+
+pub use parser::BoundedVteParser;
+
+/// Hard upper bounds on terminal grid dimensions to bound cell allocation size.
+pub const MAX_COLS: usize = 1024;
+pub const MAX_ROWS: usize = 512;
 
 #[cfg(test)]
 pub const DEFAULT_MAX_SCROLLBACK: usize = 3_000;
@@ -291,8 +298,9 @@ impl Terminal {
         default_bg: Rgb,
         max_scrollback: usize,
     ) -> Self {
-        let cols = cols.max(2);
-        let rows = rows.max(1);
+        let cols = cols.clamp(2, MAX_COLS);
+        let rows = rows.clamp(1, MAX_ROWS);
+        let cell_count = cols.checked_mul(rows).unwrap_or(MAX_COLS * MAX_ROWS);
         let init_pen = Pen::with_colors(default_fg, default_bg);
         let saved_cursor = SavedCursor {
             x: 0,
@@ -313,7 +321,7 @@ impl Terminal {
             cursor_color: None,
             cursor_shape: CursorShape::Block,
             default_cursor_shape: CursorShape::Block,
-            cells: vec![Cell::empty(default_fg, default_bg); cols * rows],
+            cells: vec![Cell::empty(default_fg, default_bg); cell_count],
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: true,
@@ -514,11 +522,14 @@ impl Terminal {
 
     /// Resizes the 2D grid while preserving scrolled-off top rows into scrollback.
     pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
-        let new_cols = new_cols.max(2);
-        let new_rows = new_rows.max(1);
+        let new_cols = new_cols.clamp(2, MAX_COLS);
+        let new_rows = new_rows.clamp(1, MAX_ROWS);
         if new_cols == self.cols && new_rows == self.rows {
             return;
         }
+        let Some(cell_count) = new_cols.checked_mul(new_rows) else {
+            return;
+        };
 
         let old_cols = self.cols;
         let old_rows = self.rows;
@@ -535,7 +546,7 @@ impl Terminal {
             }
         }
 
-        let mut new_cells = vec![empty; new_cols * new_rows];
+        let mut new_cells = vec![empty; cell_count];
         let copy_rows = (self.rows.saturating_sub(row_offset)).min(new_rows);
         let copy_cols = self.cols.min(new_cols);
 
@@ -562,7 +573,7 @@ impl Terminal {
         self.scroll_bottom = new_rows - 1;
 
         if let Some(ref mut saved) = self.alt_screen {
-            let mut resized = vec![empty; new_cols * new_rows];
+            let mut resized = vec![empty; cell_count];
             let saved_copy_rows = old_rows.min(new_rows);
             let saved_copy_cols = old_cols.min(new_cols);
             for r in 0..saved_copy_rows {
@@ -687,9 +698,13 @@ impl Terminal {
     pub(crate) fn enter_alt_screen(&mut self) {
         if self.alt_screen.is_none() {
             self.flatten_ring();
+            let cell_count = self
+                .cols
+                .checked_mul(self.rows)
+                .unwrap_or(MAX_COLS * MAX_ROWS);
             let saved = std::mem::replace(
                 &mut self.cells,
-                vec![Cell::empty(self.default_fg, self.default_bg); self.cols * self.rows],
+                vec![Cell::empty(self.default_fg, self.default_bg); cell_count],
             );
             self.alt_screen = Some(SavedScreen {
                 cells: saved,

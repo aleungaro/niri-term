@@ -1,7 +1,7 @@
 use crate::clipboard::{GridPoint, Selection};
 
 use super::color::{ANSI_16, DEFAULT_BG, DEFAULT_FG, Rgb};
-use super::{Cell, CursorShape, MouseMode, Terminal};
+use super::{Cell, CursorShape, MAX_COLS, MAX_ROWS, MouseMode, Terminal};
 
 fn row_text(cells: &[Cell]) -> String {
     cells.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()
@@ -640,4 +640,33 @@ fn dirty_row_tracking_marks_exact_rows_and_falls_back_above_256() {
     let _ = tall.take_dirty_state();
     tall.mark_row_dirty(5);
     assert!(tall.take_dirty_state().all);
+}
+
+#[test]
+fn grid_dimensions_clamp_safely_in_with_config_and_resize() {
+    let huge = Terminal::with_config(100_000, 100_000, DEFAULT_FG, DEFAULT_BG, 10);
+    assert_eq!(huge.cols, MAX_COLS);
+    assert_eq!(huge.rows, MAX_ROWS);
+    assert_eq!(huge.cells.len(), MAX_COLS * MAX_ROWS);
+
+    let tiny = Terminal::with_config(0, 0, DEFAULT_FG, DEFAULT_BG, 10);
+    assert_eq!(tiny.cols, 2);
+    assert_eq!(tiny.rows, 1);
+    assert_eq!(tiny.cells.len(), 2);
+
+    let mut term = Terminal::new(80, 24);
+    term.resize(100_000, 100_000);
+    assert_eq!(term.cols, MAX_COLS);
+    assert_eq!(term.rows, MAX_ROWS);
+    assert_eq!(term.cells.len(), MAX_COLS * MAX_ROWS);
+
+    term.resize(usize::MAX, usize::MAX);
+    assert_eq!(term.cols, MAX_COLS);
+    assert_eq!(term.rows, MAX_ROWS);
+    assert_eq!(term.cells.len(), MAX_COLS * MAX_ROWS);
+
+    term.resize(0, 0);
+    assert_eq!(term.cols, 2);
+    assert_eq!(term.rows, 1);
+    assert_eq!(term.cells.len(), 2);
 }

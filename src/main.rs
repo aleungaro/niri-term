@@ -42,7 +42,7 @@ use smithay_client_toolkit::{
 use config::{AppConfig, CursorStyle};
 use pty::Pty;
 use render::{font::FontRenderer, topbar::TopbarTracker};
-use term::{CursorShape, Terminal};
+use term::{BoundedVteParser, CursorShape, Terminal};
 use wayland::{
     APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_SCALE_120, PtyEventSource,
     clipboard_state::WaylandClipboard,
@@ -211,7 +211,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         loop_handle,
         font,
         term,
-        parser: vte::Parser::new(),
+        parser: BoundedVteParser::new(),
         pty,
         pty_write_queue: VecDeque::new(),
         pty_token,

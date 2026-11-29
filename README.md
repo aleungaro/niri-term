@@ -2,7 +2,7 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` — 5 direct crates, zero GPU/GTK/FreeType dependencies).
 
-## Features (v1.9)
+## Features (v1.9.1)
 
 - **Fractional Scaling & Opaque Surface Hint:** Native `wp_fractional_scale_v1` + `wp_viewporter` support (with clean integer-scale fallback when absent) plus `wl_surface.set_opaque_region` so the compositor skips alpha blending beneath the terminal window.
 - **Native Wayland Clipboard, Primary Selection & Cursor Shape:** Click-and-drag or double-click word selection auto-publishes to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Default` arrow over the top bar or mouse-reporting TUIs).
@@ -13,7 +13,7 @@ A clean, minimal, native Wayland terminal emulator written in Rust, tailored for
 - **Dirty-Row Partial Rendering & Zero-Idle-Wakeup Pipeline:** Per-row dirty tracking with partial `wl_surface.damage_buffer` updates (`0.017 ms` 1-row typing frames), automatic `SlotPool` shrinking after large resizes, direct-indexed ASCII + 2 MiB 2-generation glyph cache, read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), analytic area-coverage rasterizer (`src/render/raster.rs`), `wl_surface.frame` vsync pacing, O(1) circular grid scrolling, lazily allocated trailing-space-trimmed scrollback ring buffer (default `3,000` lines), and `0` idle wakeups/sec.
 - **Toggleable Light-Harmonized Top Bar:** Minimal 28 px flat header (`topbar = on|off` or `--no-topbar`) that automatically harmonizes with light and dark backgrounds, displaying the live smart-shortened working directory (`/proc/<pgrp>/cwd`), active foreground commands, `[↑ N]` scrollback offset, and `BEL` flash with zero per-frame heap allocations.
 - **Pixel-Exact Box, Block & Braille Drawing (`src/render/boxdraw.rs`):** Procedural integer-aligned rendering for Unicode Box Drawing (`U+2500..=U+257F`, light/heavy/double junctions, rounded corners `╭╮╰╯`, dashes, diagonals), Block Elements & Shades (`U+2580..=U+259F`), and Braille Patterns (`U+2800..=U+28FF`) so `nvim`, `tmux`, `btop`, `lazygit`, and `tree` borders connect with zero seams at any zoom level or fractional/HiDPI scale.
-- **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, async-signal-safe `chdir` + `execvpe` + `SYS_close_range` child FD isolation, TOCTOU-free `fstat` + bounded reads for config & font loading, session-verified `/proc/<pid>/stat` process inspection, write-only `OSC 52`, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and bounded clipboard pipe concurrency/timeouts and glyph/font/paste/surface buffers.
+- **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, async-signal-safe `chdir` + `execvpe` + `SYS_close_range` child FD isolation, TOCTOU-free `fstat` + bounded reads for config & font loading, session-verified `/proc/<pid>/stat` process inspection, bounded streaming OSC parser (`1.4 MiB` cap with automatic buffer release), hard terminal grid caps (`1024×512`), write-only `OSC 52`, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and non-blocking bounded clipboard pipes (`O_NONBLOCK` + concurrency/timeouts) and glyph/font/paste/surface buffers.
 
 ## Module Structure
 
@@ -26,7 +26,8 @@ src/
 ├── input.rs             # Keyboard shortcuts & key/mouse-to-ANSI sequence translation
 ├── pty.rs               # POSIX PTY lifecycle, pre-fork working dir & foreground process detection
 ├── term/
-│   ├── mod.rs           # 12-byte Cell grid, dirty-row tracking, alt-screen & resize
+│   ├── mod.rs           # 12-byte Cell grid, 1024×512 cap, dirty-row tracking, alt-screen & resize
+│   ├── parser.rs        # Bounded streaming vte::Parser wrapper (1.4 MiB OSC cap & buffer release)
 │   ├── history.rs       # Bounded scrollback ring buffer & unwrapped soft-wrap selection extraction
 │   ├── ansi.rs          # vte::Perform handler (SGR, DECSCUSR, OSC 10/11/4/52, DEC modes, ESC ( 0)
 │   ├── color.rs         # Theme presets & customizable 16/256/TrueColor palette helpers
@@ -145,7 +146,7 @@ makepkg -si
 
 ## Memory & CPU Footprint
 
-Measured on Linux `x86_64` (`v1.9.0` `--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
+Measured on Linux `x86_64` (`v1.9.1` `--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
 
 ### Binary, CPU & Process Profile
 

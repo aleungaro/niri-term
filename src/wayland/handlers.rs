@@ -519,8 +519,9 @@ impl DataSourceHandler for App {
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        // Dropping `CopyPasteSource` inside `clear_source_if_matches`
+        // automatically sends `wl_data_source.destroy`.
         self.clipboard.clear_source_if_matches(source);
-        source.destroy();
     }
 
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}

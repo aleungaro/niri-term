@@ -1,0 +1,410 @@
+use super::Terminal;
+
+/// Hard upper bound on bytes accumulated inside a single OSC sequence (~1.4 MiB).
+///
+/// Permits a full 1 MiB base64-encoded `OSC 52` clipboard payload (`~1.398 MiB`
+/// plus header) while preventing unbounded heap growth in `vte::Parser`'s `osc_raw`.
+pub const MAX_OSC_BYTES: usize = 1_400_000;
+
+/// OSC payload size above which `vte::Parser` is immediately replaced on completion
+/// so its internal `osc_raw: Vec<u8>` capacity is released back to the allocator.
+const SHRINK_OSC_THRESHOLD: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Underlying `vte::Parser` is neither in `Escape` nor `OscString`.
+    Ground,
+    /// Underlying `vte::Parser` is in `Escape` (just saw `0x1B` or an ignored byte in `Escape`).
+    Esc,
+    /// Underlying `vte::Parser` is in `OscString` and has accepted `bytes` payload bytes.
+    InOsc { bytes: usize },
+    /// Current OSC exceeded `MAX_OSC_BYTES`; `inner` was reset to fresh `Ground` and
+    /// remaining bytes are discarded until an OSC terminator or new escape sequence.
+    DropOsc { esc_seen: bool },
+}
+
+/// Streaming wrapper around `vte::Parser` that hard-caps OSC memory usage and
+/// frees oversized `osc_raw` heap buffers immediately after large valid OSCs.
+pub struct BoundedVteParser {
+    inner: vte::Parser,
+    state: State,
+    #[cfg(test)]
+    reset_count: usize,
+}
+
+impl Default for BoundedVteParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoundedVteParser {
+    pub fn new() -> Self {
+        Self {
+            inner: vte::Parser::new(),
+            state: State::Ground,
+            #[cfg(test)]
+            reset_count: 0,
+        }
+    }
+
+    #[inline]
+    fn reset_inner(&mut self) {
+        self.inner = vte::Parser::new();
+        #[cfg(test)]
+        {
+            self.reset_count += 1;
+        }
+    }
+
+    pub fn advance(&mut self, term: &mut Terminal, bytes: &[u8]) {
+        let mut pos = 0;
+
+        while pos < bytes.len() {
+            match self.state {
+                State::Ground => {
+                    let rest = &bytes[pos..];
+                    if let Some(rel) = rest.iter().position(|&b| b == 0x1B) {
+                        self.inner.advance(term, &rest[..=rel]);
+                        pos += rel + 1;
+                        self.state = State::Esc;
+                    } else {
+                        self.inner.advance(term, rest);
+                        pos = bytes.len();
+                    }
+                }
+                State::Esc => {
+                    let b = bytes[pos];
+                    pos += 1;
+                    self.inner.advance(term, &[b]);
+                    self.state = match b {
+                        b']' => State::InOsc { bytes: 0 },
+                        // Matches `vte::Parser::advance_esc`: these bytes keep `vte` in `Escape`.
+                        0x00..=0x17 | 0x19 | 0x1B | 0x1C..=0x1F | 0x7F..=0xFF => State::Esc,
+                        _ => State::Ground,
+                    };
+                }
+                State::InOsc { bytes: osc_bytes } => {
+                    let rest = &bytes[pos..];
+                    let term_pos = rest
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B));
+                    let payload_len = term_pos.unwrap_or(rest.len());
+                    let remaining_budget = MAX_OSC_BYTES.saturating_sub(osc_bytes);
+
+                    if payload_len > remaining_budget {
+                        // Budget exceeded: drop the in-flight OSC without dispatching and
+                        // discard all remaining bytes until a terminator or new escape.
+                        self.reset_inner();
+                        pos += remaining_budget;
+                        self.state = State::DropOsc { esc_seen: false };
+                        continue;
+                    }
+
+                    let new_osc_bytes = osc_bytes + payload_len;
+                    if let Some(rel) = term_pos {
+                        let tb = rest[rel];
+                        self.inner.advance(term, &rest[..=rel]);
+                        pos += rel + 1;
+
+                        if tb == 0x1B {
+                            if new_osc_bytes > SHRINK_OSC_THRESHOLD {
+                                self.reset_inner();
+                                // Preserve `vte`'s `Escape` state so a following `\` completes ST
+                                // or another introducer (`[`, `]`, ...) parses seamlessly.
+                                self.inner.advance(term, &[0x1B]);
+                            }
+                            self.state = State::Esc;
+                        } else {
+                            if new_osc_bytes > SHRINK_OSC_THRESHOLD {
+                                self.reset_inner();
+                            }
+                            self.state = State::Ground;
+                        }
+                    } else {
+                        self.inner.advance(term, rest);
+                        pos = bytes.len();
+                        self.state = State::InOsc {
+                            bytes: new_osc_bytes,
+                        };
+                    }
+                }
+                State::DropOsc { esc_seen: false } => {
+                    let rest = &bytes[pos..];
+                    if let Some(rel) = rest
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B | 0x9C))
+                    {
+                        let b = rest[rel];
+                        pos += rel + 1;
+                        if b == 0x1B {
+                            self.state = State::DropOsc { esc_seen: true };
+                        } else {
+                            self.state = State::Ground;
+                        }
+                    } else {
+                        pos = bytes.len();
+                    }
+                }
+                State::DropOsc { esc_seen: true } => {
+                    let b = bytes[pos];
+                    pos += 1;
+                    match b {
+                        // `ESC \` (ST) terminates the dropped OSC.
+                        b'\\' => {
+                            self.state = State::Ground;
+                        }
+                        // `ESC ]` starts a fresh OSC sequence.
+                        b']' => {
+                            self.inner.advance(term, &[0x1B, b']']);
+                            self.state = State::InOsc { bytes: 0 };
+                        }
+                        // Consecutive `ESC` stays waiting for ST or next introducer.
+                        0x1B => {
+                            self.state = State::DropOsc { esc_seen: true };
+                        }
+                        // Bytes that keep `vte` in `Escape` after `0x1B`.
+                        0x00..=0x17 | 0x19 | 0x1C..=0x1F | 0x7F..=0xFF => {
+                            self.inner.advance(term, &[0x1B, b]);
+                            self.state = State::Esc;
+                        }
+                        // Any other escape sequence (e.g. `ESC [`, `ESC c`, `ESC (`).
+                        _ => {
+                            self.inner.advance(term, &[0x1B, b]);
+                            self.state = State::Ground;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundedVteParser, MAX_OSC_BYTES, SHRINK_OSC_THRESHOLD, State};
+    use crate::term::color::ANSI_16;
+    use crate::term::{Cell, Terminal};
+
+    fn row_text(cells: &[Cell]) -> String {
+        cells
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    fn feed_chunks(parser: &mut BoundedVteParser, term: &mut Terminal, data: &[u8], chunk: usize) {
+        for piece in data.chunks(chunk) {
+            parser.advance(term, piece);
+        }
+    }
+
+    #[test]
+    fn normal_osc_title_and_osc52_split_1_byte_match_raw_vte() {
+        // Includes UTF-8 smart quotes `“` (E2 80 9C) and `”` (E2 80 9D) inside OSC 0 and text.
+        let stream = concat!(
+            "\x1b]0;“niri-term”\x07",
+            "\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\",
+            "\x1b]10;?\x07",
+            "ok “”╝▝"
+        )
+        .as_bytes();
+
+        let mut raw_term = Terminal::new(20, 4);
+        let mut raw_parser = vte::Parser::new();
+        raw_parser.advance(&mut raw_term, stream);
+
+        let mut bounded_term = Terminal::new(20, 4);
+        let mut bounded_parser = BoundedVteParser::new();
+        feed_chunks(&mut bounded_parser, &mut bounded_term, stream, 1);
+
+        assert_eq!(bounded_term.osc_title, raw_term.osc_title);
+        assert_eq!(bounded_term.osc_title.as_deref(), Some("“niri-term”"));
+        assert_eq!(
+            bounded_term.take_pending_clipboard(),
+            raw_term.take_pending_clipboard()
+        );
+        assert_eq!(bounded_term.pending_reply, raw_term.pending_reply);
+        assert_eq!(
+            row_text(bounded_term.visible_row(0)),
+            row_text(raw_term.visible_row(0))
+        );
+        assert_eq!(row_text(bounded_term.visible_row(0)), "ok “”╝▝");
+        assert_eq!(bounded_parser.reset_count, 0);
+        assert_eq!(bounded_parser.state, State::Ground);
+    }
+
+    #[test]
+    fn large_valid_osc_dispatches_resets_and_resumes_cleanly() {
+        // 24 KiB raw 'A' -> 32 KiB base64 (`> SHRINK_OSC_THRESHOLD`, `<= MAX_OSC_BYTES`).
+        let b64 = "QUFB".repeat(8 * 1024); // 32,768 bytes -> decodes to 24,576 'A's
+        assert!(b64.len() > SHRINK_OSC_THRESHOLD);
+        assert!(b64.len() + 5 < MAX_OSC_BYTES);
+
+        // 1) ST (`ESC \`) terminated, split RIGHT between `ESC` and `\`.
+        let mut term = Terminal::new(20, 4);
+        let mut parser = BoundedVteParser::new();
+        let mut part1 = b"\x1b]52;c;".to_vec();
+        part1.extend_from_slice(b64.as_bytes());
+        part1.push(0x1B);
+
+        parser.advance(&mut term, &part1);
+        assert_eq!(parser.reset_count, 1);
+        assert_eq!(parser.state, State::Esc);
+        assert_eq!(
+            term.take_pending_clipboard().as_deref(),
+            Some("AAA".repeat(8 * 1024).as_str())
+        );
+
+        // Complete ST with `\` followed by normal text and CSI color.
+        parser.advance(&mut term, b"\\\x1b[31mAFTER");
+        assert_eq!(parser.state, State::Ground);
+        assert_eq!(row_text(term.visible_row(0)), "AFTER");
+        assert_eq!(term.visible_row(0)[0].fg, ANSI_16[1]);
+
+        // 2) BEL (`0x07`) terminated large valid OSC.
+        let mut bel_osc = b"\x1b]52;c;".to_vec();
+        bel_osc.extend_from_slice(b64.as_bytes());
+        bel_osc.push(0x07);
+        bel_osc.extend_from_slice(b"!");
+        parser.advance(&mut term, &bel_osc);
+
+        assert_eq!(parser.reset_count, 2);
+        assert_eq!(parser.state, State::Ground);
+        assert_eq!(
+            term.take_pending_clipboard().as_deref(),
+            Some("AAA".repeat(8 * 1024).as_str())
+        );
+        assert_eq!(row_text(term.visible_row(0)), "AFTER!");
+    }
+
+    #[test]
+    fn oversized_osc_does_not_dispatch_and_resumes_after_all_terminators() {
+        let oversized_len = MAX_OSC_BYTES + 100_000;
+        let payload = vec![b'A'; oversized_len];
+
+        let terminators: &[(&str, &[u8])] = &[
+            ("BEL", b"\x07"),
+            ("ST", b"\x1b\\"),
+            ("C1_ST", b"\x9c"),
+            ("CAN", b"\x18"),
+            ("SUB", b"\x1a"),
+        ];
+
+        for &(label, terminator) in terminators {
+            // Test both OSC 0 (title) and OSC 52 (clipboard), streamed in 4 KiB chunks.
+            let mut term = Terminal::new(20, 4);
+            let mut parser = BoundedVteParser::new();
+
+            let mut osc0 = b"\x1b]0;".to_vec();
+            osc0.extend_from_slice(&payload);
+            osc0.extend_from_slice(terminator);
+            osc0.extend_from_slice(b"OK0");
+            feed_chunks(&mut parser, &mut term, &osc0, 4096);
+
+            assert_eq!(term.osc_title, None, "OSC 0 must not dispatch ({label})");
+            assert_eq!(parser.reset_count, 1, "must reset on abort ({label})");
+            assert_eq!(parser.state, State::Ground, "must return to Ground ({label})");
+            assert_eq!(row_text(term.visible_row(0)), "OK0", "must resume ({label})");
+
+            let mut osc52 = b"\x1b]52;c;".to_vec();
+            osc52.extend_from_slice(&payload);
+            osc52.extend_from_slice(terminator);
+            osc52.extend_from_slice(b"OK52");
+            // Feed in a single large slice as well to exercise fast-path abort.
+            parser.advance(&mut term, &osc52);
+
+            assert_eq!(
+                term.take_pending_clipboard(),
+                None,
+                "OSC 52 must not dispatch ({label})"
+            );
+            assert_eq!(parser.reset_count, 2);
+            assert_eq!(parser.state, State::Ground);
+            assert_eq!(row_text(term.visible_row(0)), "OK0OK52");
+        }
+
+        // Split `ESC \` across chunk boundary after oversized OSC, plus abrupt `ESC [` and `ESC ]`.
+        let mut term = Terminal::new(20, 4);
+        let mut parser = BoundedVteParser::new();
+        parser.advance(&mut term, b"\x1b]0;");
+        parser.advance(&mut term, &payload);
+        parser.advance(&mut term, b"\x1b");
+        assert_eq!(parser.state, State::DropOsc { esc_seen: true });
+        parser.advance(&mut term, b"\\SPLIT");
+        assert_eq!(term.osc_title, None);
+        assert_eq!(row_text(term.visible_row(0)), "SPLIT");
+
+        // Abrupt CSI (`ESC [ 31 m`) terminates dropped OSC and applies color.
+        parser.advance(&mut term, b"\x1b]0;");
+        parser.advance(&mut term, &payload);
+        parser.advance(&mut term, b"\x1b[31mR");
+        assert_eq!(term.osc_title, None);
+        assert_eq!(term.visible_row(0)[5].ch, 'R');
+        assert_eq!(term.visible_row(0)[5].fg, ANSI_16[1]);
+
+        // Abrupt new OSC (`ESC ] 0;good BEL`) starts cleanly after dropped OSC.
+        parser.advance(&mut term, b"\x1b]0;");
+        parser.advance(&mut term, &payload);
+        parser.advance(&mut term, b"\x1b]0;good\x07");
+        assert_eq!(term.osc_title.as_deref(), Some("good"));
+    }
+
+    #[test]
+    fn exact_max_osc_bytes_boundary_dispatches_and_plus_one_drops() {
+        // Exact `MAX_OSC_BYTES` payload: `"0;"` (2 bytes) + `(MAX_OSC_BYTES - 2)` bytes of 'x'.
+        let mut term = Terminal::new(10, 2);
+        let mut parser = BoundedVteParser::new();
+
+        let mut exact_osc = Vec::with_capacity(MAX_OSC_BYTES + 3);
+        exact_osc.extend_from_slice(b"\x1b]0;");
+        exact_osc.resize(2 + MAX_OSC_BYTES, b'x');
+        exact_osc.push(0x07);
+        parser.advance(&mut term, &exact_osc);
+        assert!(term.osc_title.is_some());
+        assert_eq!(parser.reset_count, 1);
+
+        // `MAX_OSC_BYTES + 1` must be dropped without dispatching.
+        term.osc_title = None;
+        let mut over_osc = Vec::with_capacity(MAX_OSC_BYTES + 4);
+        over_osc.extend_from_slice(b"\x1b]0;");
+        over_osc.resize(2 + MAX_OSC_BYTES + 1, b'y');
+        over_osc.push(0x07);
+        parser.advance(&mut term, &over_osc);
+        assert_eq!(term.osc_title, None);
+        assert_eq!(parser.reset_count, 2);
+        assert_eq!(parser.state, State::Ground);
+    }
+
+    #[test]
+    fn escaped_non_osc_sequences_and_esc_control_bypass_attempts() {
+        let mut term = Terminal::new(20, 4);
+        let mut parser = BoundedVteParser::new();
+
+        // CSI SGR red + DEC Special Graphics `ESC ( 0` + `ESC ( B`, split 1 byte at a time.
+        feed_chunks(&mut parser, &mut term, b"\x1b[31mA\x1b(0lqk\x1b(BB", 1);
+        assert_eq!(term.visible_row(0)[0].ch, 'A');
+        assert_eq!(term.visible_row(0)[0].fg, ANSI_16[1]);
+        assert_eq!(row_text(term.visible_row(0)), "A┌─┐B");
+
+        // `ESC c` (RIS) resets terminal across split boundary.
+        feed_chunks(&mut parser, &mut term, b"\x1bcZ", 1);
+        assert_eq!(row_text(term.visible_row(0)), "Z");
+
+        // Double ESC (`\x1b\x1b]0;dbl\x07`) still enters InOsc properly.
+        feed_chunks(&mut parser, &mut term, b"\x1b\x1b]0;dbl\x07", 1);
+        assert_eq!(term.osc_title.as_deref(), Some("dbl"));
+
+        // C0 control inside Escape (`\x1b\x00]0;<oversized>\x07`) MUST NOT bypass MAX_OSC_BYTES!
+        term.osc_title = None;
+        let mut bypass = b"\x1b\x00]0;".to_vec();
+        bypass.resize(bypass.len() + MAX_OSC_BYTES + 100, b'B');
+        bypass.push(0x07);
+        bypass.extend_from_slice(b"SAFE");
+        feed_chunks(&mut parser, &mut term, &bypass, 13);
+        assert_eq!(term.osc_title, None);
+        assert_eq!(row_text(term.visible_row(0)), "ZSAFE");
+    }
+}

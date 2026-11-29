@@ -55,7 +55,7 @@ use crate::render::{
     render_frame,
     topbar::{TopbarTracker, topbar_height_phys},
 };
-use crate::term::{MouseMode, Terminal};
+use crate::term::{BoundedVteParser, MouseMode, Terminal};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
@@ -65,9 +65,13 @@ pub const APP_NAME: &str = "niri-term";
 pub const INITIAL_WIDTH: u32 = 820;
 pub const INITIAL_HEIGHT: u32 = 540;
 pub const MAX_LOGICAL_DIM: u32 = 8192;
+pub const MAX_PHYS_DIM: u32 = 8192;
 pub const MAX_SCALE_FACTOR: i32 = 8;
 pub const MIN_SCALE_120: u32 = 120;
 pub const MAX_SCALE_120: u32 = 960;
+
+/// Hard byte budget for a single `wl_shm` ARGB8888 buffer (128 MiB, well below SCTK `RawPool`'s `i32::MAX` limit).
+const MAX_SHM_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
 const ACTIVE_CMD_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const IDLE_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -98,6 +102,31 @@ pub fn scale_logical_to_phys(logical: u32, scale_120: u32) -> u32 {
 pub fn scale_logical_to_phys_usize(logical: usize, scale_120: u32) -> usize {
     let scale = u64::from(scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120));
     ((logical as u64 * scale + 60) / 120) as usize
+}
+
+/// Computes physical buffer dimensions from logical dimensions and `scale_120`, clamped to
+/// `MAX_PHYS_DIM` per axis and proportionally scaled down if needed so `width * height * 4`
+/// never exceeds `MAX_SHM_BUFFER_BYTES`.
+pub fn physical_dimensions(logical_w: u32, logical_h: u32, scale_120: u32) -> (u32, u32) {
+    let mut w = scale_logical_to_phys(logical_w.min(MAX_LOGICAL_DIM), scale_120).min(MAX_PHYS_DIM);
+    let mut h = scale_logical_to_phys(logical_h.min(MAX_LOGICAL_DIM), scale_120).min(MAX_PHYS_DIM);
+    if (w as usize).saturating_mul(h as usize).saturating_mul(4) > MAX_SHM_BUFFER_BYTES {
+        let max_pixels = (MAX_SHM_BUFFER_BYTES / 4) as f64;
+        let pixels = f64::from(w) * f64::from(h);
+        let ratio = (max_pixels / pixels).sqrt();
+        w = (f64::from(w) * ratio).floor().max(1.0) as u32;
+        h = (f64::from(h) * ratio).floor().max(1.0) as u32;
+        while (w as usize).saturating_mul(h as usize).saturating_mul(4) > MAX_SHM_BUFFER_BYTES {
+            if w >= h && w > 1 {
+                w -= 1;
+            } else if h > 1 {
+                h -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (w, h)
 }
 
 /// Level-triggered PTY event source whose read/write interest updates dynamically without `RefCell` panics.
@@ -203,7 +232,7 @@ pub struct App {
 
     pub(crate) font: FontRenderer,
     pub(crate) term: Terminal,
-    pub(crate) parser: vte::Parser,
+    pub(crate) parser: BoundedVteParser,
     pub(crate) pty: Pty,
     pub(crate) pty_write_queue: VecDeque<u8>,
     pub(crate) pty_token: RegistrationToken,
@@ -570,10 +599,9 @@ impl App {
 
     pub(crate) fn update_grid_geometry(&mut self) {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
-        let phys_w = scale_logical_to_phys(self.logical_width.min(MAX_LOGICAL_DIM), scale_120)
-            as usize;
-        let phys_h = scale_logical_to_phys(self.logical_height.min(MAX_LOGICAL_DIM), scale_120)
-            as usize;
+        let (phys_w, phys_h) = physical_dimensions(self.logical_width, self.logical_height, scale_120);
+        let phys_w = phys_w as usize;
+        let phys_h = phys_h as usize;
         let pad = scale_logical_to_phys_usize(self.padding_logical, scale_120);
         let topbar_h = topbar_height_phys(self.show_topbar, scale_120);
 
@@ -763,9 +791,17 @@ impl App {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let logical_w = self.logical_width.min(MAX_LOGICAL_DIM);
         let logical_h = self.logical_height.min(MAX_LOGICAL_DIM);
-        let width = scale_logical_to_phys(logical_w, scale_120);
-        let height = scale_logical_to_phys(logical_h, scale_120);
+        let (width, height) = physical_dimensions(logical_w, logical_h, scale_120);
         if width == 0 || height == 0 {
+            return;
+        }
+        let Some(needed_bytes) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if needed_bytes > MAX_SHM_BUFFER_BYTES || needed_bytes > i32::MAX as usize {
             return;
         }
         let Ok(width_i32) = i32::try_from(width) else {
@@ -789,14 +825,9 @@ impl App {
             self.buf_dimensions = (width, height);
             self.force_full_redraw = true;
 
-            if let Some(needed_bytes) = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4))
-            {
-                if self.pool.len() > needed_bytes.saturating_mul(4) {
-                    if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
-                        self.pool = new_pool;
-                    }
+            if self.pool.len() > needed_bytes.saturating_mul(4) {
+                if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
+                    self.pool = new_pool;
                 }
             }
         }
@@ -944,6 +975,25 @@ mod tests {
         // Clamps out-of-range scales safely.
         assert_eq!(scale_logical_to_phys(100, 0), 100);
         assert_eq!(scale_logical_to_phys(100, 5000), 800);
+    }
+
+    #[test]
+    fn physical_dimensions_respects_axis_and_shm_byte_caps() {
+        let (w, h) = physical_dimensions(8192, 8192, 960);
+        assert!(w > 0 && h > 0);
+        assert!(w <= MAX_PHYS_DIM);
+        assert!(h <= MAX_PHYS_DIM);
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .expect("buffer bytes must not overflow");
+        assert!(bytes <= MAX_SHM_BUFFER_BYTES);
+        assert!(bytes <= i32::MAX as usize);
+
+        // Normal HiDPI sizes pass through unchanged.
+        assert_eq!(physical_dimensions(1920, 1080, 240), (3840, 2160));
+        // Exact 128 MiB boundary (8192x4096 @ 1x) is preserved.
+        assert_eq!(physical_dimensions(8192, 4096, 120), (8192, 4096));
     }
 
     #[test]

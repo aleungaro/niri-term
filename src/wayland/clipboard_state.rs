@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +44,9 @@ pub const CLIPBOARD_MIMES: [&str; 4] = [
 const MAX_CONCURRENT_SENDS: usize = 4;
 /// Maximum lifetime for an active clipboard send/receive pipe before cancelling a stalled peer.
 const CLIPBOARD_PIPE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum clipboard bytes transferred in a single `calloop` dispatch callback so large transfers
+/// yield to input and vsync without starvation (`Mode::Level` resumes on the next tick).
+const MAX_CLIPBOARD_TICK_BYTES: usize = 64 * 1024;
 
 /// RAII guard that decrements the active outbound pipe counter whenever a send source drops.
 struct SendSlotGuard(Rc<Cell<usize>>);
@@ -107,7 +111,11 @@ impl WaylandClipboard {
 
     pub fn clear_device(&mut self) {
         self.device = None;
+        self.source = None;
+        self.owned_bytes = None;
         self.primary_device = None;
+        self.primary_source = None;
+        self.primary_owned_bytes = None;
     }
 
     pub fn owns_source(&self, wl_source: &WlDataSource) -> bool {
@@ -117,6 +125,7 @@ impl WaylandClipboard {
     pub fn clear_source_if_matches(&mut self, wl_source: &WlDataSource) {
         if self.owns_source(wl_source) {
             self.source = None;
+            self.owned_bytes = None;
         }
     }
 
@@ -129,6 +138,7 @@ impl WaylandClipboard {
     pub fn clear_primary_source_if_matches(&mut self, wl_source: &ZwpPrimarySelectionSourceV1) {
         if self.owns_primary_source(wl_source) {
             self.primary_source = None;
+            self.primary_owned_bytes = None;
         }
     }
 
@@ -197,6 +207,10 @@ impl WaylandClipboard {
         let Some(ref shared_bytes) = *source_bytes else {
             return;
         };
+        if crate::pty::set_nonblocking(write_pipe.as_fd()).is_err() {
+            // Abort cleanly without registering a potentially blocking FD in calloop.
+            return;
+        }
 
         let bytes = Arc::clone(shared_bytes);
         self.active_sends.set(self.active_sends.get() + 1);
@@ -208,15 +222,22 @@ impl WaylandClipboard {
 
         let Ok(send_token) = loop_handle.insert_source(write_pipe, move |(), file, state| {
             let _keep_guard = &guard;
-            while offset < bytes.len() {
-                match (&**file).write(&bytes[offset..]) {
+            let mut written_this_tick = 0usize;
+            while offset < bytes.len() && written_this_tick < MAX_CLIPBOARD_TICK_BYTES {
+                let end = offset
+                    .saturating_add(MAX_CLIPBOARD_TICK_BYTES - written_this_tick)
+                    .min(bytes.len());
+                match (&**file).write(&bytes[offset..end]) {
                     Ok(0) => {
                         if let Some(tok) = timer_token_for_send.take() {
                             state.loop_handle.remove(tok);
                         }
                         return PostAction::Remove;
                     }
-                    Ok(n) => offset += n,
+                    Ok(n) => {
+                        offset += n;
+                        written_this_tick += n;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         return PostAction::Continue;
                     }
@@ -229,6 +250,9 @@ impl WaylandClipboard {
                     }
                 }
             }
+            if offset < bytes.len() {
+                return PostAction::Continue;
+            }
             if let Some(tok) = timer_token_for_send.take() {
                 state.loop_handle.remove(tok);
             }
@@ -239,17 +263,25 @@ impl WaylandClipboard {
         send_token_cell.set(Some(send_token));
 
         let timer_token_for_cb = Rc::clone(&timer_token);
-        if let Ok(tok) = loop_handle.insert_source(
+        let send_token_for_timer = Rc::clone(&send_token_cell);
+        match loop_handle.insert_source(
             Timer::from_duration(CLIPBOARD_PIPE_TIMEOUT),
             move |_instant, _, state| {
                 timer_token_for_cb.set(None);
-                if let Some(st) = send_token_cell.take() {
+                if let Some(st) = send_token_for_timer.take() {
                     state.loop_handle.remove(st);
                 }
                 TimeoutAction::Drop
             },
         ) {
-            timer_token.set(Some(tok));
+            Ok(tok) => timer_token.set(Some(tok)),
+            Err(_) => {
+                // Roll back pipe registration so an outbound pipe can never exist without a timeout.
+                // Removing the source drops its closure (and `SendSlotGuard`), releasing the slot.
+                if let Some(st) = send_token_cell.take() {
+                    loop_handle.remove(st);
+                }
+            }
         }
     }
 
@@ -327,11 +359,18 @@ impl WaylandClipboard {
         read_pipe: ReadPipe,
         loop_handle: &LoopHandle<'static, App>,
     ) {
+        if crate::pty::set_nonblocking(read_pipe.as_fd()).is_err() {
+            // Abort cleanly without registering a potentially blocking FD in calloop.
+            return;
+        }
+
         let mut collected = Vec::new();
         if let Ok(token) = loop_handle.insert_source(read_pipe, move |(), file, state| {
             let mut chunk = [0u8; 8192];
-            loop {
-                match (&**file).read(&mut chunk) {
+            let mut read_this_tick = 0usize;
+            while read_this_tick < MAX_CLIPBOARD_TICK_BYTES {
+                let max_read = (MAX_CLIPBOARD_TICK_BYTES - read_this_tick).min(chunk.len());
+                match (&**file).read(&mut chunk[..max_read]) {
                     Ok(0) => {
                         state.clipboard.finish_active_paste(&state.loop_handle);
                         let text = String::from_utf8_lossy(&collected);
@@ -339,6 +378,7 @@ impl WaylandClipboard {
                         return PostAction::Remove;
                     }
                     Ok(n) => {
+                        read_this_tick += n;
                         let remaining = MAX_PASTE_BYTES.saturating_sub(collected.len());
                         collected.extend_from_slice(&chunk[..n.min(remaining)]);
                         if collected.len() >= MAX_PASTE_BYTES {
@@ -359,9 +399,10 @@ impl WaylandClipboard {
                     }
                 }
             }
+            PostAction::Continue
         }) {
             self.active_paste_token = Some(token);
-            if let Ok(timer_tok) = loop_handle.insert_source(
+            match loop_handle.insert_source(
                 Timer::from_duration(CLIPBOARD_PIPE_TIMEOUT),
                 move |_instant, _, state| {
                     state.clipboard.active_paste_timer = None;
@@ -371,7 +412,15 @@ impl WaylandClipboard {
                     TimeoutAction::Drop
                 },
             ) {
-                self.active_paste_timer = Some(timer_tok);
+                Ok(timer_tok) => {
+                    self.active_paste_timer = Some(timer_tok);
+                }
+                Err(_) => {
+                    // Roll back pipe registration so a paste pipe can never exist without a timeout.
+                    if let Some(pipe_tok) = self.active_paste_token.take() {
+                        loop_handle.remove(pipe_tok);
+                    }
+                }
             }
         }
     }
