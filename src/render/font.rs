@@ -359,12 +359,12 @@ fn compute_face_metrics(font_bytes: &[u8], px: f32) -> (usize, usize, isize) {
         .glyph_hor_advance(m_id)
         .unwrap_or(face.units_per_em() / 2) as f32
         * scale;
-    let cell_w = adv.round().max(4.0) as usize;
+    let cell_w = (adv.round() as usize).clamp(4, 512);
 
     let ascent = face.ascender() as f32 * scale;
     let descent = face.descender() as f32 * scale;
     let gap = face.line_gap() as f32 * scale;
-    let cell_h = ((ascent - descent + gap).ceil().max(px) as usize).max(8);
+    let cell_h = ((ascent - descent + gap).ceil().max(px) as usize).clamp(8, 512);
 
     (cell_w, cell_h, ascent.ceil() as isize)
 }
@@ -574,5 +574,19 @@ mod tests {
                 && renderer.cold_bytes <= renderer.max_cache_bytes / 2 + 512,
             "both generations stay bounded under continuous churn"
         );
+    }
+
+    #[test]
+    fn compute_face_metrics_clamps_extreme_cell_dimensions() {
+        let renderer = FontRenderer::new(16.0).expect("init font");
+        let bytes = renderer.primary.as_bytes();
+
+        let (tiny_w, tiny_h, _) = compute_face_metrics(bytes, 0.1);
+        assert_eq!(tiny_w, 4);
+        assert_eq!(tiny_h, 8);
+
+        let (huge_w, huge_h, _) = compute_face_metrics(bytes, 10_000.0);
+        assert_eq!(huge_w, 512);
+        assert_eq!(huge_h, 512);
     }
 }

@@ -2,32 +2,32 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` — 5 direct crates, zero GPU/GTK/FreeType dependencies).
 
-## Features (v1.9.1)
+## Features (v1.9.2)
 
 - **Fractional Scaling & Opaque Surface Hint:** Native `wp_fractional_scale_v1` + `wp_viewporter` support (with clean integer-scale fallback when absent) plus `wl_surface.set_opaque_region` so the compositor skips alpha blending beneath the terminal window.
 - **Native Wayland Clipboard, Primary Selection & Cursor Shape:** Click-and-drag or double-click word selection auto-publishes to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Default` arrow over the top bar or mouse-reporting TUIs).
-- **CLI Exec & Window Identity Flags:** Run commands directly with `-e <CMD> [ARGS...]` or `-- <CMD> [ARGS...]`, set initial working directory (`-D` / `--working-directory`, with `~/` expansion), window title (`-t` / `--title`), Wayland `app_id` (`--app-id` / `--class`), and `--no-topbar` for `niri` window rules and keybind spawning.
+- **CLI Exec & Window Identity Flags:** Run commands directly with `-e <CMD> [ARGS...]` or `-- <CMD> [ARGS...]`, set initial working directory (`-D` / `--working-directory`, with `~/` expansion), window title (`-t` / `--title`), Wayland `app_id` (`--app-id` / `--class`), `--no-topbar`, and `--no-osc52` for `niri` window rules and keybind spawning.
 - **12-Byte Packed `Cell` SGR Attributes, Custom Palette & Pure-Rust Unicode:** Full SGR styling (bold, dim, italic, underline, undercurl, strikethrough, hidden, inverse) packed into a 12-byte `Cell`, configurable 16-color ANSI palette (`color0`–`color15`) + `cursor_color`, and pure-Rust Unicode wide (CJK/emoji) and zero-width character handling (`src/term/unicode.rs`).
 - **Full Mouse Reporting & Keyboard Ergonomics:** Complete xterm/SGR mouse reporting (`?1000` normal, `?1002` button-motion, `?1003` any-motion, `?1006` SGR) with `Shift` bypass for local selection/paste inside TUI apps, smooth 1:1 touchpad and wheel scrolling, and `Ctrl+<key>` / `Ctrl+Alt+<key>` + non-Latin keyboard layout fixes.
-- **Terminal Modes, Cursor Shapes & Escape Sequences:** `DECSCUSR` cursor shapes (`block`, `beam`, `underline` with zero blink timer), `OSC 10`/`11`/`4` dynamic colors, write-only `OSC 52` clipboard copy (read `?` queries ignored), `DEC ?2026` synchronized output (with 100 ms safety timer), `?1004` focus reporting, `?7` autowrap, `?6` origin mode, `ESC ( 0` DEC Special Graphics charset, and a visual `BEL` indicator (header tint or 2 px top-edge flash in `--no-topbar` mode).
+- **Terminal Modes, Cursor Shapes & Escape Sequences:** `DECSCUSR` cursor shapes (`block`, `beam`, `underline` with zero blink timer), `OSC 10`/`11`/`4` dynamic colors, toggleable write-only `OSC 52` clipboard copy (`osc52 = write-only|off`, `--no-osc52`; read `?` queries always ignored), `DEC ?2026` synchronized output (with 100 ms safety timer), `?1004` focus reporting, `?7` autowrap, `?6` origin mode, `ESC ( 0` DEC Special Graphics charset, and a visual `BEL` indicator (header tint or 2 px top-edge flash in `--no-topbar` mode).
 - **Dirty-Row Partial Rendering & Zero-Idle-Wakeup Pipeline:** Per-row dirty tracking with partial `wl_surface.damage_buffer` updates (`0.017 ms` 1-row typing frames), automatic `SlotPool` shrinking after large resizes, direct-indexed ASCII + 2 MiB 2-generation glyph cache, read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), analytic area-coverage rasterizer (`src/render/raster.rs`), `wl_surface.frame` vsync pacing, O(1) circular grid scrolling, lazily allocated trailing-space-trimmed scrollback ring buffer (default `3,000` lines), and `0` idle wakeups/sec.
 - **Toggleable Light-Harmonized Top Bar:** Minimal 28 px flat header (`topbar = on|off` or `--no-topbar`) that automatically harmonizes with light and dark backgrounds, displaying the live smart-shortened working directory (`/proc/<pgrp>/cwd`), active foreground commands, `[↑ N]` scrollback offset, and `BEL` flash with zero per-frame heap allocations.
 - **Pixel-Exact Box, Block & Braille Drawing (`src/render/boxdraw.rs`):** Procedural integer-aligned rendering for Unicode Box Drawing (`U+2500..=U+257F`, light/heavy/double junctions, rounded corners `╭╮╰╯`, dashes, diagonals), Block Elements & Shades (`U+2580..=U+259F`), and Braille Patterns (`U+2800..=U+28FF`) so `nvim`, `tmux`, `btop`, `lazygit`, and `tree` borders connect with zero seams at any zoom level or fractional/HiDPI scale.
-- **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, async-signal-safe `chdir` + `execvpe` + `SYS_close_range` child FD isolation, TOCTOU-free `fstat` + bounded reads for config & font loading, session-verified `/proc/<pid>/stat` process inspection, bounded streaming OSC parser (`1.4 MiB` cap with automatic buffer release), hard terminal grid caps (`1024×512`), write-only `OSC 52`, ANSI query-amplification caps, Bidi/control label sanitization, paste ESC stripping, and non-blocking bounded clipboard pipes (`O_NONBLOCK` + concurrency/timeouts) and glyph/font/paste/surface buffers.
+- **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, async-signal-safe `chdir` + `execvpe` + `SYS_close_range` child FD isolation with `RLIMIT_NOFILE`-bounded `close()` fallback, non-blocking (`O_NONBLOCK | O_CLOEXEC`) TOCTOU-free `fstat` + bounded reads for config & font loading (zero-copy `mmap` restricted to root-owned immutable system fonts; bounded owned copy for user-writable fonts), finite-coordinate & op-capped TTF outline rasterization, session- and pgrp-verified `/proc/<pid>/stat` process inspection with cached pgrp lookup and rate-limited/capped `/proc` scanning (`500 ms` / `2048` entries), bounded streaming OSC parser (`256 KiB` cap with automatic buffer release), hard terminal grid caps (`1024×512`), toggleable write-only `OSC 52` (`osc52 = write-only|off`, `--no-osc52`, strict RFC 4648 base64), per-read-cycle ANSI query/REP budgets, Bidi/control label sanitization, paste ESC stripping, and non-blocking bounded clipboard pipes (`O_NONBLOCK` + concurrency/timeouts) and glyph/font/paste/surface buffers.
 
 ## Module Structure
 
 ```text
 src/
 ├── main.rs              # Entry point & calloop event loop wiring
-├── cli.rs               # CLI options (-c, -b, -s, -D, -t, --app-id/--class, --no-topbar, -e/--, -h, -V)
-├── config.rs            # Zero-dependency ~/.config/niri-term/config parser (palette, cursor, topbar, ~/)
+├── cli.rs               # CLI options (-c, -b, -s, -D, -t, --app-id/--class, --no-topbar, --no-osc52, -e/--, -h, -V)
+├── config.rs            # Zero-dependency ~/.config/niri-term/config parser (palette, cursor, topbar, osc52, ~/)
 ├── clipboard.rs         # Selection coordinates, word bounds & paste sanitization
 ├── input.rs             # Keyboard shortcuts & key/mouse-to-ANSI sequence translation
 ├── pty.rs               # POSIX PTY lifecycle, pre-fork working dir & foreground process detection
 ├── term/
 │   ├── mod.rs           # 12-byte Cell grid, 1024×512 cap, dirty-row tracking, alt-screen & resize
-│   ├── parser.rs        # Bounded streaming vte::Parser wrapper (1.4 MiB OSC cap & buffer release)
+│   ├── parser.rs        # Bounded streaming vte::Parser wrapper (256 KiB OSC cap & buffer release)
 │   ├── history.rs       # Bounded scrollback ring buffer & unwrapped soft-wrap selection extraction
 │   ├── ansi.rs          # vte::Perform handler (SGR, DECSCUSR, OSC 10/11/4/52, DEC modes, ESC ( 0)
 │   ├── color.rs         # Theme presets & customizable 16/256/TrueColor palette helpers
@@ -82,10 +82,11 @@ foreground = #cdd6f4
 # color14 = #94e2d5
 # color15 = #a6adc8
 
-# Cursor & header bar
+# Cursor, header bar & clipboard
 # cursor_color = #f5e0dc      # auto-adapts to light/dark background when unset
 cursor_style = block          # block | beam | underline
 topbar = on                   # on | off | true | false
+osc52 = write-only            # write-only | on | off | true | false
 
 # Font & layout
 # font = ~/.local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf

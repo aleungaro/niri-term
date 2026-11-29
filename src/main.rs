@@ -87,7 +87,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let font = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())?;
     let (init_cols, init_rows) =
         App::initial_grid_size(&font, cfg.padding_logical, cfg.topbar);
-    let (pty, pty_poll_fd) = if let Some(ref cmd) = cfg.command {
+    let (mut pty, pty_poll_fd) = if let Some(ref cmd) = cfg.command {
         let program = cmd.first().map(String::as_str);
         let extra_args: Vec<&str> = cmd.iter().skip(1).map(String::as_str).collect();
         Pty::spawn_with_options(
@@ -164,6 +164,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     );
     term.set_palette(cfg.palette);
     term.set_cursor_color(cfg.cursor_color);
+    term.set_osc52_enabled(cfg.osc52);
     term.set_default_cursor_shape(match cfg.cursor_style {
         CursorStyle::Block => CursorShape::Block,
         CursorStyle::Beam => CursorShape::Beam,

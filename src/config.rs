@@ -1,7 +1,8 @@
 use std::env;
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::term::color::{DEFAULT_BG, DEFAULT_FG, Rgb, ansi_256_to_rgb};
@@ -43,6 +44,7 @@ pub struct AppConfig {
     pub cursor_color: Option<Rgb>,
     pub cursor_style: CursorStyle,
     pub topbar: bool,
+    pub osc52: bool,
     pub font_path: Option<String>,
     pub font_size: f32,
     pub scrollback_lines: usize,
@@ -62,6 +64,7 @@ impl Default for AppConfig {
             cursor_color: None,
             cursor_style: CursorStyle::default(),
             topbar: true,
+            osc52: true,
             font_path: None,
             font_size: DEFAULT_FONT_PX,
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
@@ -135,8 +138,13 @@ fn load_optional_config_file(path: &Path) -> Result<AppConfig, String> {
 }
 
 fn read_bounded_config(path: &Path) -> Result<String, ReadConfigError> {
-    // Open first and inspect `fstat` on the open FD + bounded `take` read (prevents TOCTOU).
-    let file = File::open(path).map_err(ReadConfigError::Io)?;
+    // Open non-blockingly first and inspect `fstat` on the open FD + bounded `take` read
+    // (prevents TOCTOU and avoids hangs if `path` points to a FIFO or blocking device).
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(ReadConfigError::Io)?;
     let meta = file.metadata().map_err(ReadConfigError::Io)?;
     if !meta.is_file() {
         return Err(ReadConfigError::Invalid(
@@ -232,6 +240,10 @@ fn parse_config_str_with_home(input: &str, home: Option<&str>) -> Result<AppConf
                 cfg.topbar = parse_bool_value("topbar", val)
                     .map_err(|e| format!("line {line_no}: {e}"))?;
             }
+            "osc52" => {
+                cfg.osc52 = parse_osc52_value(val)
+                    .map_err(|e| format!("line {line_no}: {e}"))?;
+            }
             _ => {
                 if let Some(idx) = parse_palette_key(key) {
                     cfg.palette[idx] =
@@ -264,6 +276,16 @@ fn parse_bool_value(key: &str, raw: &str) -> Result<bool, String> {
         "off" | "false" => Ok(false),
         _ => Err(format!(
             "invalid {key} value '{raw}' (expected 'on', 'off', 'true', or 'false')"
+        )),
+    }
+}
+
+fn parse_osc52_value(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "write-only" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => Err(format!(
+            "invalid osc52 value '{raw}' (expected 'write-only', 'on', 'off', 'true', or 'false')"
         )),
     }
 }
@@ -354,6 +376,25 @@ mod tests {
         assert!(parse_config_str("cursor_style = blinking").is_err());
         assert!(parse_config_str("topbar = maybe").is_err());
         assert!(parse_config_str("topbar = 1").is_err());
+        assert!(parse_config_str("osc52 = read-write").is_err());
+        assert!(parse_config_str("osc52 = read").is_err());
+        assert!(parse_config_str("osc52 = maybe").is_err());
+        assert!(parse_config_str("osc52 = 1").is_err());
+    }
+
+    #[test]
+    fn parses_osc52_modes() {
+        assert!(AppConfig::default().osc52);
+        for enabled in ["on", "ON", "write-only", "WRITE-ONLY", "true", "True"] {
+            let cfg = parse_config_str(&format!("osc52 = {enabled}"))
+                .unwrap_or_else(|e| panic!("expected '{enabled}' to parse: {e}"));
+            assert!(cfg.osc52, "expected '{enabled}' to enable osc52");
+        }
+        for disabled in ["off", "OFF", "false", "False"] {
+            let cfg = parse_config_str(&format!("osc52 = {disabled}"))
+                .unwrap_or_else(|e| panic!("expected '{disabled}' to parse: {e}"));
+            assert!(!cfg.osc52, "expected '{disabled}' to disable osc52");
+        }
     }
 
     #[test]
@@ -528,7 +569,7 @@ mod tests {
             .expect("chmod 000");
 
         // Skip permission assertion only if running with root/CAP_DAC_OVERRIDE.
-        let open_res = File::open(&unreadable.0);
+        let open_res = std::fs::File::open(&unreadable.0);
         if open_res.is_err() {
             let err = load_optional_config_file(&unreadable.0)
                 .expect_err("expected permission error to be surfaced");
@@ -539,5 +580,25 @@ mod tests {
         }
 
         let _ = std::fs::set_permissions(&unreadable.0, std::fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn rejects_fifo_config_without_blocking() {
+        let guard = unique_temp_path("fifo.conf");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&guard.0)
+            .status();
+        let Ok(status) = status else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+
+        let err = load_config_file(Some(&guard.0)).expect_err("expected FIFO config to be rejected");
+        assert!(
+            err.contains("not a regular file"),
+            "expected non-regular file message for FIFO, got: {err}"
+        );
     }
 }

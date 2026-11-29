@@ -324,6 +324,7 @@ impl App {
     }
 
     pub fn on_pty_readable(&mut self) {
+        self.term.reset_read_budget();
         let was_sync = self.term.sync_update;
         let prev_mouse_mode = self.term.mouse_mode;
 

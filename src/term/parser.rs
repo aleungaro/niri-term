@@ -1,10 +1,10 @@
 use super::Terminal;
 
-/// Hard upper bound on bytes accumulated inside a single OSC sequence (~1.4 MiB).
+/// Hard upper bound on bytes accumulated inside a single OSC sequence (256 KiB).
 ///
-/// Permits a full 1 MiB base64-encoded `OSC 52` clipboard payload (`~1.398 MiB`
+/// Permits a full 128 KiB base64-encoded `OSC 52` clipboard payload (`~175 KiB`
 /// plus header) while preventing unbounded heap growth in `vte::Parser`'s `osc_raw`.
-pub const MAX_OSC_BYTES: usize = 1_400_000;
+pub const MAX_OSC_BYTES: usize = 256 * 1024;
 
 /// OSC payload size above which `vte::Parser` is immediately replaced on completion
 /// so its internal `osc_raw: Vec<u8>` capacity is released back to the allocator.
@@ -354,6 +354,8 @@ mod tests {
 
     #[test]
     fn exact_max_osc_bytes_boundary_dispatches_and_plus_one_drops() {
+        assert_eq!(MAX_OSC_BYTES, 256 * 1024);
+
         // Exact `MAX_OSC_BYTES` payload: `"0;"` (2 bytes) + `(MAX_OSC_BYTES - 2)` bytes of 'x'.
         let mut term = Terminal::new(10, 2);
         let mut parser = BoundedVteParser::new();
@@ -366,6 +368,20 @@ mod tests {
         assert!(term.osc_title.is_some());
         assert_eq!(parser.reset_count, 1);
 
+        // Full 128 KiB decoded OSC 52 (~175 KiB base64) fits cleanly under the 256 KiB cap.
+        // 43,690 * 3 = 131,070 raw bytes -> 174,760 base64 bytes (< 256 KiB).
+        let b64_128k = "QUFB".repeat(43_690);
+        assert!(b64_128k.len() + 5 < MAX_OSC_BYTES);
+        let mut full_osc52 = b"\x1b]52;c;".to_vec();
+        full_osc52.extend_from_slice(b64_128k.as_bytes());
+        full_osc52.extend_from_slice(b"\x1b\\");
+        parser.advance(&mut term, &full_osc52);
+        assert_eq!(
+            term.take_pending_clipboard().map(|s| s.len()),
+            Some(43_690 * 3)
+        );
+        assert_eq!(parser.reset_count, 2);
+
         // `MAX_OSC_BYTES + 1` must be dropped without dispatching.
         term.osc_title = None;
         let mut over_osc = Vec::with_capacity(MAX_OSC_BYTES + 4);
@@ -374,7 +390,7 @@ mod tests {
         over_osc.push(0x07);
         parser.advance(&mut term, &over_osc);
         assert_eq!(term.osc_title, None);
-        assert_eq!(parser.reset_count, 2);
+        assert_eq!(parser.reset_count, 3);
         assert_eq!(parser.state, State::Ground);
     }
 

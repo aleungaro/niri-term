@@ -445,7 +445,8 @@ fn draw_diagonal(
     if w == 0 || h == 0 {
         return;
     }
-    for row in 0..h {
+    let max_row = h.min(canvas.height.saturating_sub(y));
+    for row in 0..max_row {
         let col = if bottom_left_to_top_right {
             ((h - 1 - row) * (w - 1)) / h.max(1)
         } else {
@@ -721,5 +722,23 @@ mod tests {
         assert!(draw_box_char(&mut canvas, 0, 0, 10, 20, 1, '█', fg));
         assert!(draw_box_char(&mut canvas, 10, 0, 10, 20, 1, '⣿', fg));
         assert!(!draw_box_char(&mut canvas, 0, 0, 10, 20, 1, 'A', fg));
+    }
+
+    #[test]
+    fn diagonal_off_bottom_clamps_to_canvas_height() {
+        let mut raw = vec![0u8; 20 * 20 * 4];
+        let mut canvas = Canvas::new(&mut raw, 20, 20);
+        canvas.clear(DEFAULT_BG);
+        let fg = Rgb(0xff, 0xff, 0xff);
+
+        // Completely below canvas with huge cell height must return immediately without iterating.
+        assert!(draw_box_char(&mut canvas, 0, 25, 10, 100_000_000, 1, '╳', fg));
+        let bg_px = [DEFAULT_BG.2, DEFAULT_BG.1, DEFAULT_BG.0, 0xFF];
+        assert!(canvas.bytes.chunks_exact(4).all(|px| px == bg_px));
+
+        // Partially below canvas only draws rows inside canvas bounds.
+        assert!(draw_box_char(&mut canvas, 0, 15, 10, 20, 1, '╲', fg));
+        let fg_px = [fg.2, fg.1, fg.0, 0xFF];
+        assert!(canvas.bytes.chunks_exact(4).any(|px| px == fg_px));
     }
 }

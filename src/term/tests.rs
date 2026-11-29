@@ -670,3 +670,319 @@ fn grid_dimensions_clamp_safely_in_with_config_and_resize() {
     assert_eq!(term.rows, 1);
     assert_eq!(term.cells.len(), 2);
 }
+
+fn encode_base64_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn assert_wide_invariants(row: &[Cell]) {
+    for (i, cell) in row.iter().enumerate() {
+        if cell.is_wide() {
+            assert!(
+                i + 1 < row.len() && row[i + 1].is_wide_spacer(),
+                "orphaned wide lead cell at col {i}: {row:?}"
+            );
+        }
+        if cell.is_wide_spacer() && !cell.is_wrapped() {
+            assert!(
+                i > 0 && row[i - 1].is_wide(),
+                "orphaned wide spacer cell at col {i}: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn esc_c_ris_resets_in_place_without_reallocating_cells() {
+    let fg = Rgb(0x11, 0x22, 0x33);
+    let bg = Rgb(0x44, 0x55, 0x66);
+    let mut custom_palette = ANSI_16;
+    custom_palette[1] = Rgb(0xAA, 0xBB, 0xCC);
+    let cursor_rgb = Some(Rgb(0xFE, 0xDC, 0xBA));
+
+    let mut term = Terminal::with_config(12, 4, fg, bg, 16);
+    term.set_palette(custom_palette);
+    term.set_cursor_color(cursor_rgb);
+    term.set_default_cursor_shape(CursorShape::Beam);
+    term.set_osc52_enabled(false);
+
+    let mut parser = vte::Parser::new();
+    // Mutate grid, scrollback, ring offset, modes, title, reply, bell, selection, charset, margins.
+    parser.advance(
+        &mut term,
+        b"L1\r\nL2\r\nL3\r\nL4\r\nL5\x1b[2;3r\x1b[?1h\x1b[?1000h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[?2026h\x1b[?7l\x1b[?25l\x1b[4 q\x1b(0\x1b7\x1b]0;dirty-title\x07\x1b[6n\x07X\x1b[4b",
+    );
+    term.pending_clipboard = Some("stale".to_string());
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: 0, col: 0 },
+        GridPoint { abs_row: 0, col: 1 },
+    )));
+    let _ = term.scroll_display(1);
+    let _ = term.take_dirty_state();
+    assert!(!term.is_all_dirty());
+    assert_ne!(term.scrollback_len(), 0);
+    let budget_before_ris = term.rep_budget;
+    assert!(budget_before_ris < super::DEFAULT_REP_BUDGET);
+
+    let ptr_before = term.cells.as_ptr();
+    let cap_before = term.cells.capacity();
+
+    // Perform ESC c (RIS).
+    parser.advance(&mut term, b"\x1bc");
+
+    // Zero reallocation!
+    assert_eq!(term.cells.as_ptr(), ptr_before);
+    assert_eq!(term.cells.capacity(), cap_before);
+
+    // Preserved configuration & policy fields:
+    assert_eq!(term.cols, 12);
+    assert_eq!(term.rows, 4);
+    assert_eq!(term.default_fg, fg);
+    assert_eq!(term.default_bg, bg);
+    assert_eq!(term.palette, custom_palette);
+    assert_eq!(term.cursor_color, cursor_rgb);
+    assert_eq!(term.default_cursor_shape, CursorShape::Beam);
+    assert_eq!(term.cursor_shape, CursorShape::Beam);
+    assert_eq!(term.max_scrollback, 16);
+    assert!(!term.osc52_enabled);
+    // RIS must NOT reset rep_budget (prevents bypassing per-batch REP DoS budget).
+    assert_eq!(term.rep_budget, budget_before_ris);
+
+    // Reset session & grid state:
+    assert_eq!(term.scrollback_len(), 0);
+    assert!(!term.is_alt_screen());
+    assert_eq!(term.grid_top, 0);
+    assert_eq!(term.display_offset, 0);
+    assert_eq!((term.cursor_x, term.cursor_y), (0, 0));
+    assert!(term.cursor_visible);
+    assert!(!term.app_cursor_keys);
+    assert!(!term.bracketed_paste);
+    assert_eq!(term.mouse_mode, MouseMode::None);
+    assert!(!term.mouse_reporting);
+    assert!(!term.sgr_mouse);
+    assert!(!term.sync_update);
+    assert!(!term.focus_reporting);
+    assert!(term.auto_wrap);
+    assert!(!term.origin_mode);
+    assert_eq!(term.osc_title, None);
+    assert!(term.pending_reply.is_empty());
+    assert_eq!(term.pending_clipboard, None);
+    assert!(!term.bell_rung);
+    assert_eq!(term.selection, None);
+    assert_eq!(term.last_char, None);
+    assert!(term.is_all_dirty());
+    assert!(term.cells.iter().all(|c| *c == Cell::empty(fg, bg)));
+
+    // Charset reset to ASCII (so 'q' prints 'q', not '─') and REP has no last_char.
+    parser.advance(&mut term, b"\x1b[3bq");
+    assert_eq!(row_text(term.visible_row(0)), "q");
+
+    // ESC c inside alt screen also leaves alt screen without reallocating active cells buffer.
+    parser.advance(&mut term, b"\x1b[?1049hALT");
+    assert!(term.is_alt_screen());
+    let alt_ptr = term.cells.as_ptr();
+    parser.advance(&mut term, b"\x1bc");
+    assert!(!term.is_alt_screen());
+    assert_eq!(term.cells.as_ptr(), alt_ptr);
+    assert_eq!(row_text(term.visible_row(0)), "");
+}
+
+#[test]
+fn csi_b_rep_enforces_per_sequence_and_per_batch_budget() {
+    // Tall grid: cols = 8, rows = 20 -> per-sequence cap is cols * 2 = 16 (NOT cols * rows = 160).
+    let mut term = Terminal::new(8, 20);
+    let mut parser = vte::Parser::new();
+
+    parser.advance(&mut term, b"X\x1b[9999b");
+    // 1 initial 'X' + 16 repeated 'X's = 17 'X's -> row 0 (8), row 1 (8), row 2 ("X").
+    assert_eq!(row_text(term.visible_row(0)), "XXXXXXXX");
+    assert_eq!(row_text(term.visible_row(1)), "XXXXXXXX");
+    assert_eq!(row_text(term.visible_row(2)), "X");
+    assert_eq!(row_text(term.visible_row(3)), "");
+
+    // Per-batch rep_budget (65_536): exhaust budget across repeated CSI b sequences.
+    let mut wide_term = Terminal::new(256, 4);
+    // Per-sequence cap = 256 * 2 = 512; 128 repeats = exactly 65_536 characters.
+    let flood = b"A\x1b[9999b".repeat(128);
+    parser.advance(&mut wide_term, &flood);
+    assert_eq!(wide_term.rep_budget, 0);
+
+    // With budget exhausted, CSI b prints 0 additional repetitions.
+    parser.advance(&mut wide_term, b"\x1b[2J\x1b[HB\x1b[5b");
+    assert_eq!(row_text(wide_term.visible_row(0)), "B");
+
+    // After reset_read_budget(), CSI b works again.
+    wide_term.reset_read_budget();
+    assert_eq!(wide_term.rep_budget, super::DEFAULT_REP_BUDGET);
+    parser.advance(&mut wide_term, b"\x1b[2J\x1b[HC\x1b[3b");
+    assert_eq!(row_text(wide_term.visible_row(0)), "CCCC");
+}
+
+#[test]
+fn osc52_hardening_toggle_target_utf8_sanitization_and_strict_base64() {
+    let mut term = Terminal::new(20, 4);
+    let mut parser = vte::Parser::new();
+
+    // Enabled by default; both target `c` and empty target `""` are accepted.
+    assert!(term.osc52_enabled);
+    parser.advance(&mut term, b"\x1b]52;;aGk=\x1b\\");
+    assert_eq!(term.take_pending_clipboard().as_deref(), Some("hi"));
+
+    // Toggle off blocks OSC 52 completely.
+    term.set_osc52_enabled(false);
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8=\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+    term.set_osc52_enabled(true);
+
+    // Reject non-`c`/non-empty targets (`p`, `s`, `0`) and wrong param count (`params.len() != 3`).
+    parser.advance(&mut term, b"\x1b]52;p;aGVsbG8=\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+    parser.advance(&mut term, b"\x1b]52;s;aGVsbG8=\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+    parser.advance(&mut term, b"\x1b]52;c\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8=;extra\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    // Strict Base64 rejections via OSC 52: bare `=`, `====`, `YQ=`, `YQ===`, non-zero pad bits.
+    for bad in [b"=" as &[u8], b"====", b"YQ=", b"YQ===", b"YR==", b"aGl="] {
+        let mut seq = b"\x1b]52;c;".to_vec();
+        seq.extend_from_slice(bad);
+        seq.extend_from_slice(b"\x1b\\");
+        parser.advance(&mut term, &seq);
+        assert_eq!(
+            term.take_pending_clipboard(),
+            None,
+            "strict base64 must reject {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // Reject invalid UTF-8 byte `0xFF` (`b"/w=="`) and incomplete UTF-8 below cap (`[0xE2, 0x80]`).
+    parser.advance(&mut term, b"\x1b]52;c;/w==\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+    let incomplete_small = encode_base64_test(&[0xE2, 0x80]);
+    parser.advance(&mut term, format!("\x1b]52;c;{incomplete_small}\x1b\\").as_bytes());
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    // At the 128 KiB cap: invalid `0xFF` in the final byte MUST be rejected (`error_len().is_some()`).
+    let mut bad_tail = vec![b'a'; 128 * 1024 - 1];
+    bad_tail.push(0xFF);
+    let bad_tail_b64 = encode_base64_test(&bad_tail);
+    parser.advance(&mut term, format!("\x1b]52;c;{bad_tail_b64}\x1b\\").as_bytes());
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    // At the 128 KiB cap: a valid multi-byte UTF-8 char (`€`, 3 bytes) split across the cap
+    // (`error_len().is_none()`) is trimmed cleanly to the valid prefix.
+    let mut split_utf8 = vec![b'a'; 128 * 1024 - 1];
+    split_utf8.extend_from_slice("€".as_bytes());
+    let split_utf8_b64 = encode_base64_test(&split_utf8);
+    parser.advance(&mut term, format!("\x1b]52;c;{split_utf8_b64}\x1b\\").as_bytes());
+    let truncated = term.take_pending_clipboard();
+    assert_eq!(truncated.as_ref().map(|s| s.len()), Some(128 * 1024 - 1));
+    assert!(truncated.as_deref().is_some_and(|s| s.bytes().all(|b| b == b'a')));
+
+    // Control, NUL, ESC, C1, DEL, and Unicode Bidi overrides are stripped; `\n`, `\r`, `\t` kept.
+    let dirty = concat!(
+        "safe\0text\x1b[31mred\x07\x7f\u{009B}201~",
+        "\u{061C}\u{200E}\u{200F}\u{202A}\u{202E}\u{2066}\u{2069}",
+        "ok\tline1\r\nline2"
+    );
+    let dirty_b64 = encode_base64_test(dirty.as_bytes());
+    parser.advance(&mut term, format!("\x1b]52;c;{dirty_b64}\x1b\\").as_bytes());
+    assert_eq!(
+        term.take_pending_clipboard().as_deref(),
+        Some("safetext[31mred201~ok\tline1\r\nline2")
+    );
+}
+
+#[test]
+fn adjacent_vt_guards_da1_and_wide_char_dch_ich() {
+    let mut term = Terminal::new(8, 4);
+    let mut parser = vte::Parser::new();
+
+    // DA1 requires Ps == 0 or omitted; non-zero Ps is ignored.
+    parser.advance(&mut term, b"\x1b[1c\x1b[99c");
+    assert!(term.pending_reply.is_empty());
+    parser.advance(&mut term, b"\x1b[c");
+    assert_eq!(term.pending_reply, b"\x1b[?62;22c");
+    term.pending_reply.clear();
+    parser.advance(&mut term, b"\x1b[0c");
+    assert_eq!(term.pending_reply, b"\x1b[?62;22c");
+
+    // CSI P (DCH): deleting across a wide char boundary must leave zero orphan leads or spacers.
+    // Row 0: [中(0), S(1), a(2), 漢(3), S(4), b(5), ' '(6), ' '(7)]
+    parser.advance(&mut term, "中a漢b".as_bytes());
+    assert_wide_invariants(term.visible_row(0));
+
+    // Delete 2 chars at col 2 (`a` and lead `漢`): col 4 (`S`) shifts into col 2 and MUST be blanked.
+    parser.advance(&mut term, b"\x1b[1;3H\x1b[2P");
+    assert_wide_invariants(term.visible_row(0));
+    assert_eq!(term.visible_row(0)[0].ch, '中');
+    assert!(term.visible_row(0)[1].is_wide_spacer());
+    assert_eq!(term.visible_row(0)[2].ch, ' ');
+    assert!(!term.visible_row(0)[2].is_wide_spacer());
+    assert_eq!(term.visible_row(0)[3].ch, 'b');
+
+    // Delete 1 char at col 1 (spacer of `中`): lead `中` at col 0 MUST be blanked.
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[1P");
+    assert_wide_invariants(term.visible_row(0));
+    assert_eq!(term.visible_row(0)[0].ch, ' ');
+    assert!(!term.visible_row(0)[0].is_wide());
+
+    // Delete 1 char at col 0 (lead of `語`): spacer at col 1 MUST be blanked before shifting.
+    parser.advance(&mut term, "\x1b[2;1H語z\x1b[2;1H\x1b[1P".as_bytes());
+    assert_wide_invariants(term.visible_row(1));
+    assert_eq!(term.visible_row(1)[0].ch, ' ');
+    assert!(!term.visible_row(1)[0].is_wide_spacer());
+    assert_eq!(term.visible_row(1)[1].ch, 'z');
+
+    // CSI @ (ICH): inserting at wide lead shifts the wide char intact; inserting at spacer blanks both.
+    let mut ich_term = Terminal::new(6, 2);
+    parser.advance(&mut ich_term, "中ab".as_bytes());
+    // Insert 1 at col 0 (wide lead): `中` + spacer shift intact to cols 1..=2.
+    parser.advance(&mut ich_term, b"\x1b[1;1H\x1b[1@");
+    assert_wide_invariants(ich_term.visible_row(0));
+    assert_eq!(ich_term.visible_row(0)[0].ch, ' ');
+    assert_eq!(ich_term.visible_row(0)[1].ch, '中');
+    assert!(ich_term.visible_row(0)[1].is_wide());
+    assert!(ich_term.visible_row(0)[2].is_wide_spacer());
+    assert_eq!(ich_term.visible_row(0)[3].ch, 'a');
+    assert_eq!(ich_term.visible_row(0)[4].ch, 'b');
+
+    // Insert 1 at col 2 (spacer of `中`): blanks both col 1 (`中`) and col 2 (`S`).
+    parser.advance(&mut ich_term, b"\x1b[1;3H\x1b[1@");
+    assert_wide_invariants(ich_term.visible_row(0));
+    assert_eq!(ich_term.visible_row(0)[1].ch, ' ');
+    assert!(!ich_term.visible_row(0)[1].is_wide());
+    assert_eq!(ich_term.visible_row(0)[2].ch, ' ');
+    assert!(!ich_term.visible_row(0)[2].is_wide_spacer());
+    assert_eq!(ich_term.visible_row(0)[3].ch, ' ');
+    assert!(!ich_term.visible_row(0)[3].is_wide_spacer());
+    assert_eq!(ich_term.visible_row(0)[4].ch, 'a');
+
+    // Insert pushing a wide char half off the right edge blanks the trailing lead cell.
+    parser.advance(&mut ich_term, "\x1b[2;1H漢cd\x1b[2;1H\x1b[5@".as_bytes());
+    assert_wide_invariants(ich_term.visible_row(1));
+    assert_eq!(ich_term.visible_row(1)[5].ch, ' ');
+    assert!(!ich_term.visible_row(1)[5].is_wide());
+}

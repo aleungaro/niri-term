@@ -122,22 +122,60 @@ pub fn word_bounds_at(chars: &[char], col: usize) -> (usize, usize) {
     (left, right)
 }
 
-/// Pure-Rust standard Base64 decoder capped at `max_bytes` decoded output (used by OSC 52).
+/// Pure-Rust strict RFC 4648 Base64 decoder capped at `max_bytes` decoded output (used by OSC 52).
+///
+/// ASCII whitespace (` `, `\t`, `\r`, `\n`) is ignored; all remaining symbols must form
+/// complete 4-character quartets with valid padding (`=` only in the final 1 or 2 positions
+/// of the final quartet) and zeroed trailing pad bits.
 pub fn decode_base64_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() / 4 * 3).min(max_bytes));
     let mut buf = [0u8; 4];
-    let mut len = 0usize;
-    let mut saw_pad = false;
+    let mut data_len = 0usize;
+    let mut pad_len = 0usize;
+    let mut finished = false;
 
     for &b in input {
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
             continue;
         }
+        if finished {
+            return None;
+        }
         if b == b'=' {
-            saw_pad = true;
+            if data_len < 2 {
+                return None;
+            }
+            pad_len += 1;
+            if data_len + pad_len == 4 {
+                match (data_len, pad_len) {
+                    (2, 2) => {
+                        if (buf[1] & 0x0F) != 0 {
+                            return None;
+                        }
+                        if out.len() < max_bytes {
+                            out.push((buf[0] << 2) | (buf[1] >> 4));
+                        }
+                    }
+                    (3, 1) => {
+                        if (buf[2] & 0x03) != 0 {
+                            return None;
+                        }
+                        if out.len() < max_bytes {
+                            out.push((buf[0] << 2) | (buf[1] >> 4));
+                        }
+                        if out.len() < max_bytes {
+                            out.push((buf[1] << 4) | (buf[2] >> 2));
+                        }
+                    }
+                    _ => return None,
+                }
+                data_len = 0;
+                pad_len = 0;
+                finished = true;
+            }
             continue;
         }
-        if saw_pad {
+        if pad_len > 0 {
             return None;
         }
         let val = match b {
@@ -148,44 +186,28 @@ pub fn decode_base64_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> 
             b'/' => 63,
             _ => return None,
         };
-        buf[len] = val;
-        len += 1;
-        if len == 4 {
+        buf[data_len] = val;
+        data_len += 1;
+        if data_len == 4 {
             let decoded = [
                 (buf[0] << 2) | (buf[1] >> 4),
                 (buf[1] << 4) | (buf[2] >> 2),
                 (buf[2] << 6) | buf[3],
             ];
             for byte in decoded {
-                if out.len() >= max_bytes {
-                    return Some(out);
+                if out.len() < max_bytes {
+                    out.push(byte);
                 }
-                out.push(byte);
             }
-            len = 0;
+            data_len = 0;
         }
     }
 
-    match len {
-        0 => Some(out),
-        1 => None,
-        2 => {
-            if out.len() < max_bytes {
-                out.push((buf[0] << 2) | (buf[1] >> 4));
-            }
-            Some(out)
-        }
-        3 => {
-            if out.len() < max_bytes {
-                out.push((buf[0] << 2) | (buf[1] >> 4));
-            }
-            if out.len() < max_bytes {
-                out.push((buf[1] << 4) | (buf[2] >> 2));
-            }
-            Some(out)
-        }
-        _ => None,
+    if data_len != 0 || pad_len != 0 {
+        return None;
     }
+
+    Some(out)
 }
 
 #[cfg(test)]
@@ -195,14 +217,49 @@ mod tests {
     #[test]
     fn decodes_base64_and_enforces_bound() {
         assert_eq!(decode_base64_bounded(b"", 64), Some(Vec::new()));
+        assert_eq!(decode_base64_bounded(b"   \t\r\n ", 64), Some(Vec::new()));
         assert_eq!(decode_base64_bounded(b"aGVsbG8=", 64), Some(b"hello".to_vec()));
         assert_eq!(decode_base64_bounded(b"aGk=", 64), Some(b"hi".to_vec()));
         assert_eq!(decode_base64_bounded(b"YQ==", 64), Some(b"a".to_vec()));
-        assert_eq!(decode_base64_bounded(b"aGVs\nbG8", 64), Some(b"hello".to_vec()));
+        assert_eq!(decode_base64_bounded(b"YQ== \n", 64), Some(b"a".to_vec()));
+        assert_eq!(
+            decode_base64_bounded(b"aGVs\nbG8=", 64),
+            Some(b"hello".to_vec())
+        );
         assert_eq!(decode_base64_bounded(b"aGVsbG8=", 3), Some(b"hel".to_vec()));
         assert_eq!(decode_base64_bounded(b"!!!", 64), None);
         assert_eq!(decode_base64_bounded(b"a", 64), None);
         assert_eq!(decode_base64_bounded(b"YQ==a", 64), None);
+    }
+
+    #[test]
+    fn strict_rfc4648_base64_rejects_malformed_padding_and_nonzero_pad_bits() {
+        // Non-multiple-of-4 lengths (missing padding)
+        assert_eq!(decode_base64_bounded(b"aGVs\nbG8", 64), None);
+        assert_eq!(decode_base64_bounded(b"YQ", 64), None);
+        assert_eq!(decode_base64_bounded(b"YQ=", 64), None);
+        assert_eq!(decode_base64_bounded(b"aGk", 64), None);
+
+        // Bare, excess, or misplaced padding
+        assert_eq!(decode_base64_bounded(b"=", 64), None);
+        assert_eq!(decode_base64_bounded(b"==", 64), None);
+        assert_eq!(decode_base64_bounded(b"====", 64), None);
+        assert_eq!(decode_base64_bounded(b"a===", 64), None);
+        assert_eq!(decode_base64_bounded(b"YQ===", 64), None);
+        assert_eq!(decode_base64_bounded(b"YQ=A", 64), None);
+        assert_eq!(decode_base64_bounded(b"YQ==AAAA", 64), None);
+
+        // Non-zero trailing pad bits:
+        // `YQ==` has b1='Q'(16 = 0b010000); `YR==` has b1='R'(17 = 0b010001, low 4 bits != 0).
+        assert_eq!(decode_base64_bounded(b"YR==", 64), None);
+        assert_eq!(decode_base64_bounded(b"YZ==", 64), None);
+        // `aGk=` has b2='k'(36 = 0b100100); `aGl=` has b2='l'(37 = 0b100101, low 2 bits != 0).
+        assert_eq!(decode_base64_bounded(b"aGl=", 64), None);
+        assert_eq!(decode_base64_bounded(b"aGm=", 64), None);
+        assert_eq!(decode_base64_bounded(b"aGn=", 64), None);
+
+        // Invalid trailing bytes after `max_bytes` output is reached must still fail validation.
+        assert_eq!(decode_base64_bounded(b"aGVs!!!!", 3), None);
     }
 
     #[test]

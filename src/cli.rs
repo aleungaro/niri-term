@@ -54,6 +54,7 @@ OPTIONS:
     -t, --title <TITLE>               Set initial window title
         --app-id, --class <ID>        Set Wayland app_id / window class
         --no-topbar                   Hide the top header bar
+        --no-osc52                    Disable OSC 52 clipboard write sequences
     -e <CMD> [ARGS...]                Execute command instead of the default shell
     -- <CMD> [ARGS...]                Stop option parsing and execute command with remaining args
     -h, --help                        Show application name, version, and this help message
@@ -182,6 +183,9 @@ where
             "--no-topbar" => {
                 cfg.topbar = false;
             }
+            "--no-osc52" => {
+                cfg.osc52 = false;
+            }
             "-e" | "--" => {
                 let cmd: Vec<String> = iter.map(str::to_string).collect();
                 if cmd.is_empty() || cmd[0].is_empty() {
@@ -260,6 +264,7 @@ mod tests {
                     assert!(msg.contains("--app-id"));
                     assert!(msg.contains("--class"));
                     assert!(msg.contains("--no-topbar"));
+                    assert!(msg.contains("--no-osc52"));
                     assert!(msg.contains("-e <CMD>"));
                     assert!(msg.contains("-- <CMD>"));
                 }
@@ -302,6 +307,7 @@ mod tests {
                 "--app-id",
                 "niri-term-dev",
                 "--no-topbar",
+                "--no-osc52",
             ],
             false,
             Some("/home/alice"),
@@ -313,6 +319,7 @@ mod tests {
                 assert_eq!(cfg.title.as_deref(), Some("Dev Shell"));
                 assert_eq!(cfg.app_id.as_deref(), Some("niri-term-dev"));
                 assert!(!cfg.topbar);
+                assert!(!cfg.osc52);
                 assert_eq!(cfg.command, None);
             }
             other => panic!("unexpected: {other:?}"),
@@ -335,6 +342,7 @@ mod tests {
                 assert_eq!(cfg.title.as_deref(), Some("Build"));
                 assert_eq!(cfg.app_id.as_deref(), Some("floating-term"));
                 assert!(cfg.topbar);
+                assert!(cfg.osc52);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -411,13 +419,13 @@ mod tests {
         ));
         std::fs::write(
             &path,
-            "background = #000000\nscrollback = 1200\npadding = 14\ntopbar = on\n",
+            "background = #000000\nscrollback = 1200\npadding = 14\ntopbar = on\nosc52 = write-only\n",
         )
         .expect("write temp config");
 
         let path_str = path.to_string_lossy().into_owned();
         let res = parse_args_with_options(
-            ["-c", &path_str, "--bg=#223344", "--no-topbar"],
+            ["-c", &path_str, "--bg=#223344", "--no-topbar", "--no-osc52"],
             false,
             None,
         );
@@ -429,6 +437,7 @@ mod tests {
                 assert_eq!(cfg.scrollback_lines, 1200);
                 assert_eq!(cfg.padding_logical, 14);
                 assert!(!cfg.topbar);
+                assert!(!cfg.osc52);
             }
             other => panic!("unexpected: {other:?}"),
         }

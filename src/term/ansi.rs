@@ -1,6 +1,6 @@
 use vte::{Params, Perform};
 
-use crate::clipboard::{MAX_PASTE_BYTES, decode_base64_bounded};
+use crate::clipboard::decode_base64_bounded;
 use crate::pty::sanitize_label;
 
 use super::color::{Rgb, first_csi_param, parse_extended_color};
@@ -13,6 +13,32 @@ use super::{
 
 /// Caps queued terminal status replies per read batch to prevent echo-amplification DoS.
 const MAX_PENDING_REPLY_BYTES: usize = 256;
+
+/// Caps decoded `OSC 52` clipboard write payloads at 128 KiB.
+const MAX_OSC52_BYTES: usize = 128 * 1024;
+
+#[inline]
+fn is_forbidden_osc52_char(ch: char) -> bool {
+    match ch {
+        '\n' | '\r' | '\t' => false,
+        c if c.is_control() => true,
+        '\u{061C}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}' => true,
+        _ => false,
+    }
+}
+
+fn sanitize_osc52_text(text: String) -> String {
+    if !text.chars().any(is_forbidden_osc52_char) {
+        return text;
+    }
+    text.chars()
+        .filter(|&ch| !is_forbidden_osc52_char(ch))
+        .collect()
+}
 
 fn map_dec_special_graphics(ch: char) -> char {
     match ch {
@@ -60,7 +86,12 @@ fn format_osc_rgb(c: Rgb) -> String {
 
 impl Terminal {
     fn queue_reply(&mut self, bytes: &[u8]) {
-        if self.pending_reply.len() + bytes.len() <= MAX_PENDING_REPLY_BYTES {
+        if self
+            .pending_reply
+            .len()
+            .checked_add(bytes.len())
+            .is_some_and(|total| total <= MAX_PENDING_REPLY_BYTES)
+        {
             self.pending_reply.extend_from_slice(bytes);
         }
     }
@@ -283,7 +314,7 @@ impl Terminal {
     }
 
     fn handle_osc_52(&mut self, params: &[&[u8]]) {
-        if params.len() < 3 {
+        if !self.osc52_enabled || params.len() != 3 || !matches!(params[1], b"" | b"c") {
             return;
         }
         let payload = params[2];
@@ -291,17 +322,20 @@ impl Terminal {
         if payload == b"?" {
             return;
         }
-        let Some(mut decoded) = decode_base64_bounded(payload, MAX_PASTE_BYTES) else {
+        let Some(decoded) = decode_base64_bounded(payload, MAX_OSC52_BYTES) else {
             return;
         };
-        // If truncation at `MAX_PASTE_BYTES` split a multi-byte UTF-8 sequence, trim up to 3 bytes.
-        let text = match String::from_utf8(decoded.clone()) {
+        // If truncation at `MAX_OSC52_BYTES` split a multi-byte UTF-8 sequence, accept ONLY an
+        // incomplete tail (`error_len().is_none()`); reject genuinely invalid UTF-8 bytes.
+        let text = match String::from_utf8(decoded) {
             Ok(s) => s,
             Err(err) => {
-                let valid_up_to = err.utf8_error().valid_up_to();
-                if decoded.len() == MAX_PASTE_BYTES && decoded.len().saturating_sub(valid_up_to) <= 3 {
-                    decoded.truncate(valid_up_to);
-                    match String::from_utf8(decoded) {
+                let utf8_err = err.utf8_error();
+                let valid_up_to = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                if bytes.len() == MAX_OSC52_BYTES && utf8_err.error_len().is_none() {
+                    bytes.truncate(valid_up_to);
+                    match String::from_utf8(bytes) {
                         Ok(s) => s,
                         Err(_) => return,
                     }
@@ -310,7 +344,7 @@ impl Terminal {
                 }
             }
         };
-        self.pending_clipboard = Some(text);
+        self.pending_clipboard = Some(sanitize_osc52_text(text));
     }
 }
 
@@ -465,7 +499,10 @@ impl Perform for Terminal {
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
         if intermediates == b"(" {
             match byte {
                 b'0' => self.charset_g0 = Charset::DecSpecialGraphics,
@@ -501,22 +538,7 @@ impl Perform for Terminal {
                 self.wrap_next = false;
                 self.reverse_index();
             }
-            b'c' => {
-                let palette = self.palette;
-                let cursor_color = self.cursor_color;
-                let default_cursor_shape = self.default_cursor_shape;
-                *self = Self::with_config(
-                    self.cols,
-                    self.rows,
-                    self.default_fg,
-                    self.default_bg,
-                    self.max_scrollback,
-                );
-                self.palette = palette;
-                self.cursor_color = cursor_color;
-                self.default_cursor_shape = default_cursor_shape;
-                self.cursor_shape = default_cursor_shape;
-            }
+            b'c' => self.reset_in_place(),
             _ => {}
         }
     }
@@ -569,9 +591,12 @@ impl Perform for Terminal {
         &mut self,
         params: &Params,
         intermediates: &[u8],
-        _ignore: bool,
+        ignore: bool,
         action: char,
     ) {
+        if ignore {
+            return;
+        }
         if intermediates == b"?" {
             self.handle_private_mode(params, action);
             return;
@@ -624,7 +649,11 @@ impl Perform for Terminal {
         match action {
             'b' => {
                 if let Some(ch) = self.last_char {
-                    let count = n.max(1).min(self.cols.saturating_mul(self.rows));
+                    let count = n
+                        .max(1)
+                        .min(self.cols.saturating_mul(2))
+                        .min(self.rep_budget);
+                    self.rep_budget = self.rep_budget.saturating_sub(count);
                     for _ in 0..count {
                         self.print(ch);
                     }
@@ -819,12 +848,14 @@ impl Perform for Terminal {
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
                 let count = n.min(self.cols - cx);
-                self.clear_wide_overlap_at(cy, cx);
-                if cx + count < self.cols {
-                    self.clear_wide_overlap_at(cy, cx + count);
-                }
                 let row = self.row_cells_mut(cy);
                 let len = row.len();
+                if cx > 0 && row[cx].is_wide_spacer() {
+                    row[cx - 1] = blank;
+                }
+                if cx + count < len && row[cx + count].is_wide_spacer() {
+                    row[cx + count] = blank;
+                }
                 if cx + count < len {
                     row.copy_within((cx + count)..len, cx);
                 }
@@ -836,9 +867,14 @@ impl Perform for Terminal {
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
                 let count = n.min(self.cols - cx);
-                self.clear_wide_overlap_at(cy, cx);
                 let row = self.row_cells_mut(cy);
                 let len = row.len();
+                if row[cx].is_wide_spacer() {
+                    if cx > 0 {
+                        row[cx - 1] = blank;
+                    }
+                    row[cx] = blank;
+                }
                 if cx + count < len {
                     row.copy_within(cx..(len - count), cx + count);
                 }
@@ -897,7 +933,15 @@ impl Perform for Terminal {
                 }
                 _ => {}
             },
-            'c' => self.queue_reply(b"\x1b[?62;22c"),
+            'c' if params
+                .iter()
+                .next()
+                .and_then(|p| p.first().copied())
+                .unwrap_or(0)
+                == 0 =>
+            {
+                self.queue_reply(b"\x1b[?62;22c");
+            }
             _ => {}
         }
     }

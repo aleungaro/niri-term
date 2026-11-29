@@ -17,6 +17,9 @@ pub use parser::BoundedVteParser;
 pub const MAX_COLS: usize = 1024;
 pub const MAX_ROWS: usize = 512;
 
+/// Per-PTY-read-batch character repetition budget for `CSI b` (REP) DoS protection.
+pub(crate) const DEFAULT_REP_BUDGET: usize = 65_536;
+
 #[cfg(test)]
 pub const DEFAULT_MAX_SCROLLBACK: usize = 3_000;
 
@@ -257,6 +260,7 @@ pub struct Terminal {
     pub osc_title: Option<String>,
     pub pending_reply: Vec<u8>,
     pub pending_clipboard: Option<String>,
+    pub osc52_enabled: bool,
     pub bell_rung: bool,
     pub selection: Option<Selection>,
 
@@ -268,6 +272,7 @@ pub struct Terminal {
 
     pub(crate) wrap_next: bool,
     pub(crate) last_char: Option<char>,
+    pub(crate) rep_budget: usize,
     pub(crate) pen: Pen,
     pub(crate) charset_g0: Charset,
     pub(crate) charset_g1: Charset,
@@ -337,6 +342,7 @@ impl Terminal {
             osc_title: None,
             pending_reply: Vec::new(),
             pending_clipboard: None,
+            osc52_enabled: true,
             bell_rung: false,
             selection: None,
             display_offset: 0,
@@ -345,6 +351,7 @@ impl Terminal {
             grid_top: 0,
             wrap_next: false,
             last_char: None,
+            rep_budget: DEFAULT_REP_BUDGET,
             pen: init_pen,
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
@@ -372,6 +379,66 @@ impl Terminal {
         self.default_cursor_shape = shape;
         self.cursor_shape = shape;
         self.mark_live_row_dirty(self.cursor_y);
+    }
+
+    pub fn set_osc52_enabled(&mut self, enabled: bool) {
+        self.osc52_enabled = enabled;
+    }
+
+    pub fn reset_read_budget(&mut self) {
+        self.rep_budget = DEFAULT_REP_BUDGET;
+    }
+
+    /// Resets terminal state in place for `ESC c` (RIS) without reallocating `self.cells`.
+    pub(crate) fn reset_in_place(&mut self) {
+        let empty = Cell::empty(self.default_fg, self.default_bg);
+        let init_pen = Pen::with_colors(self.default_fg, self.default_bg);
+
+        self.cells.fill(empty);
+        self.scrollback.clear();
+        self.alt_screen = None;
+        self.grid_top = 0;
+        self.display_offset = 0;
+
+        self.cursor_shape = self.default_cursor_shape;
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+        self.cursor_visible = true;
+        self.app_cursor_keys = false;
+        self.bracketed_paste = false;
+        self.mouse_mode = MouseMode::None;
+        self.mouse_reporting = false;
+        self.sgr_mouse = false;
+        self.sync_update = false;
+        self.focus_reporting = false;
+        self.auto_wrap = true;
+        self.origin_mode = false;
+        self.osc_title = None;
+        self.pending_reply.clear();
+        self.pending_clipboard = None;
+        self.bell_rung = false;
+        self.selection = None;
+
+        self.wrap_next = false;
+        self.last_char = None;
+        self.pen = init_pen;
+        self.charset_g0 = Charset::Ascii;
+        self.charset_g1 = Charset::Ascii;
+        self.active_charset = 0;
+        self.saved_cursor = SavedCursor {
+            x: 0,
+            y: 0,
+            pen: init_pen,
+            origin_mode: false,
+            auto_wrap: true,
+            charset_g0: Charset::Ascii,
+            charset_g1: Charset::Ascii,
+            active_charset: 0,
+        };
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.dirty_rows = [0; 4];
+        self.mark_all_dirty();
     }
 
     pub fn take_bell(&mut self) -> bool {

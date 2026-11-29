@@ -6,12 +6,20 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
+use std::time::{Duration, Instant};
+
+const MAX_FALLBACK_CLOSE_FD: libc::rlim_t = 65_536;
+const DEFAULT_FALLBACK_CLOSE_FD: libc::c_int = 1024;
+const MAX_PROC_SCAN_ENTRIES: usize = 2048;
+const PROC_SCAN_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Manages the pseudo-terminal (PTY) master file descriptor and child shell process.
 pub struct Pty {
     master: File,
     child_pid: libc::pid_t,
     home_dir: Option<String>,
+    cached_pgrp_pid: Option<(libc::pid_t, libc::pid_t)>,
+    last_proc_scan: Option<Instant>,
 }
 
 impl Pty {
@@ -129,6 +137,24 @@ impl Pty {
             }
         }
 
+        // Query RLIMIT_NOFILE before fork() so the fallback close loop in the child
+        // stays strictly async-signal-safe and bounded if SYS_close_range is unavailable.
+        // SAFETY: `rl` is a valid stack `MaybeUninit<libc::rlimit>` initialized by `getrlimit`
+        // when it returns 0 before `assume_init`.
+        let max_fd: libc::c_int = unsafe {
+            let mut rl = MaybeUninit::<libc::rlimit>::uninit();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, rl.as_mut_ptr()) == 0 {
+                let cur = rl.assume_init().rlim_cur;
+                if cur == libc::RLIM_INFINITY {
+                    MAX_FALLBACK_CLOSE_FD as libc::c_int
+                } else {
+                    cur.min(MAX_FALLBACK_CLOSE_FD) as libc::c_int
+                }
+            } else {
+                DEFAULT_FALLBACK_CLOSE_FD
+            }
+        };
+
         // SAFETY: Process is single-threaded at PTY spawn time, and the child branch
         // invokes only async-signal-safe syscalls before `execvpe` / `_exit`.
         let pid = unsafe { libc::fork() };
@@ -160,12 +186,19 @@ impl Pty {
                 // Close all inherited descriptors >= 3 (Wayland socket, epoll, etc.).
                 let first_fd: libc::c_uint = 3;
                 let flags: libc::c_uint = 0;
-                let _ = libc::syscall(
+                if libc::syscall(
                     libc::SYS_close_range,
                     first_fd,
                     libc::c_uint::MAX,
                     flags,
-                );
+                ) != 0
+                {
+                    let mut fd: libc::c_int = 3;
+                    while fd < max_fd {
+                        libc::close(fd);
+                        fd += 1;
+                    }
+                }
 
                 if let Some(ref dir) = cwd_c {
                     if libc::chdir(dir.as_ptr()) != 0 {
@@ -213,6 +246,8 @@ impl Pty {
                 master: File::from(master_fd),
                 child_pid: pid,
                 home_dir,
+                cached_pgrp_pid: None,
+                last_proc_scan: None,
             },
             poll_fd,
         ))
@@ -254,20 +289,25 @@ impl Pty {
     }
 
     /// Captures both the active foreground command (if any) and sanitized working directory
-    /// using a single `tcgetpgrp` syscall and session-verified `/proc` reads.
-    pub fn foreground_snapshot(&self) -> (Option<String>, Option<String>) {
+    /// using a single `tcgetpgrp` syscall and session/pgrp-verified `/proc` reads.
+    pub fn foreground_snapshot(&mut self) -> (Option<String>, Option<String>) {
         // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
 
         let (cmd, cwd_pid) = if fg_pgrp > 0 && fg_pgrp != self.child_pid {
-            if let Some(comm) = read_session_comm(fg_pgrp, self.child_pid) {
-                (Some(comm), fg_pgrp)
-            } else if let Some((pid, comm)) = find_process_in_pgrp(fg_pgrp, self.child_pid) {
-                (Some(comm), pid)
-            } else {
-                (None, self.child_pid)
+            match read_session_comm(fg_pgrp, fg_pgrp, self.child_pid) {
+                SessionComm::Found(comm) => {
+                    self.cached_pgrp_pid = None;
+                    (Some(comm), fg_pgrp)
+                }
+                SessionComm::EmptyInSession => {
+                    self.cached_pgrp_pid = None;
+                    (None, fg_pgrp)
+                }
+                SessionComm::NotFound => self.resolve_orphaned_pgrp(fg_pgrp),
             }
         } else {
+            self.cached_pgrp_pid = None;
             (None, self.child_pid)
         };
 
@@ -282,14 +322,44 @@ impl Pty {
         (cmd, cwd)
     }
 
+    fn resolve_orphaned_pgrp(&mut self, fg_pgrp: libc::pid_t) -> (Option<String>, libc::pid_t) {
+        if let Some((cached_pgrp, cached_pid)) = self.cached_pgrp_pid {
+            if cached_pgrp == fg_pgrp {
+                match read_session_comm(cached_pid, fg_pgrp, self.child_pid) {
+                    SessionComm::Found(comm) => return (Some(comm), cached_pid),
+                    SessionComm::EmptyInSession => return (None, cached_pid),
+                    SessionComm::NotFound => self.cached_pgrp_pid = None,
+                }
+            } else {
+                self.cached_pgrp_pid = None;
+            }
+        }
+
+        let now = Instant::now();
+        if self
+            .last_proc_scan
+            .is_some_and(|last| now.saturating_duration_since(last) < PROC_SCAN_MIN_INTERVAL)
+        {
+            return (None, self.child_pid);
+        }
+        self.last_proc_scan = Some(now);
+
+        if let Some((pid, comm)) = find_process_in_pgrp(fg_pgrp, self.child_pid) {
+            self.cached_pgrp_pid = Some((fg_pgrp, pid));
+            (Some(comm), pid)
+        } else {
+            (None, self.child_pid)
+        }
+    }
+
     /// Returns the sanitized working directory of the foreground process (or login shell),
     /// with `$HOME` shortened to `~`.
-    pub fn working_directory(&self) -> Option<String> {
+    pub fn working_directory(&mut self) -> Option<String> {
         self.foreground_snapshot().1
     }
 
     #[cfg(test)]
-    pub fn foreground_command(&self) -> Option<String> {
+    pub fn foreground_command(&mut self) -> Option<String> {
         self.foreground_snapshot().0
     }
 
@@ -427,15 +497,43 @@ fn parse_proc_stat(stat: &str) -> Option<(&str, libc::pid_t, libc::pid_t)> {
     Some((comm, pgrp, sid))
 }
 
-/// Reads `comm` for `pid` only if it belongs to `expected_sid` (prevents PID-reuse spoofing).
-fn read_session_comm(pid: libc::pid_t, expected_sid: libc::pid_t) -> Option<String> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (comm, _pgrp, sid) = parse_proc_stat(&stat)?;
-    if sid != expected_sid {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum SessionComm {
+    Found(String),
+    EmptyInSession,
+    NotFound,
+}
+
+fn classify_session_comm(
+    stat: &str,
+    expected_pgrp: libc::pid_t,
+    expected_sid: libc::pid_t,
+) -> SessionComm {
+    let Some((comm, pgrp, sid)) = parse_proc_stat(stat) else {
+        return SessionComm::NotFound;
+    };
+    if sid != expected_sid || pgrp != expected_pgrp {
+        return SessionComm::NotFound;
     }
     let clean = sanitize_label(comm);
-    if clean.is_empty() { None } else { Some(clean) }
+    if clean.is_empty() {
+        SessionComm::EmptyInSession
+    } else {
+        SessionComm::Found(clean)
+    }
+}
+
+/// Reads `comm` for `pid` only if it belongs to both `expected_pgrp` and `expected_sid`
+/// (prevents PID-reuse spoofing and avoids falling back to `/proc` scan on empty `comm`).
+fn read_session_comm(
+    pid: libc::pid_t,
+    expected_pgrp: libc::pid_t,
+    expected_sid: libc::pid_t,
+) -> SessionComm {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return SessionComm::NotFound;
+    };
+    classify_session_comm(&stat, expected_pgrp, expected_sid)
 }
 
 fn find_process_in_pgrp(
@@ -443,7 +541,7 @@ fn find_process_in_pgrp(
     session_id: libc::pid_t,
 ) -> Option<(libc::pid_t, String)> {
     let entries = fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
+    for entry in entries.take(MAX_PROC_SCAN_ENTRIES).flatten() {
         let name = entry.file_name();
         let Some(pid_str) = name.to_str() else {
             continue;
@@ -489,7 +587,6 @@ impl Drop for Pty {
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::{Duration, Instant};
 
     fn drain_pty(pty: &Pty) {
         let mut buf = [0u8; 4096];
@@ -529,7 +626,7 @@ mod tests {
 
     #[test]
     fn detects_foreground_job_and_returns_to_idle() {
-        let (pty, _poll_fd) =
+        let (mut pty, _poll_fd) =
             Pty::spawn_program("/bin/sh", &["-i", "-m"], 80, 24).expect("spawn pty");
 
         assert!(
@@ -580,7 +677,7 @@ mod tests {
 
     #[test]
     fn tracks_shell_working_directory_changes() {
-        let (pty, _poll_fd) =
+        let (mut pty, _poll_fd) =
             Pty::spawn_program("/bin/sh", &["-i", "-m"], 80, 24).expect("spawn pty");
 
         write_all_with_timeout(&pty, b"cd /tmp\n", Duration::from_secs(2));
@@ -598,6 +695,37 @@ mod tests {
         let stat = "1234 (Web (Content)) S 1000 1234 999 0 -1";
         assert_eq!(parse_proc_stat(stat), Some(("Web (Content)", 1234, 999)));
         assert_eq!(parse_proc_stat("malformed"), None);
+    }
+
+    #[test]
+    fn classifies_session_comm_with_pgrp_sid_and_control_only_checks() {
+        let valid = "4200 (nvim) S 4100 4200 4000 0 -1";
+        assert_eq!(
+            classify_session_comm(valid, 4200, 4000),
+            SessionComm::Found("nvim".to_string())
+        );
+        // Reject mismatched pgrp even when session matches.
+        assert_eq!(
+            classify_session_comm(valid, 4201, 4000),
+            SessionComm::NotFound
+        );
+        // Reject mismatched session even when pgrp matches.
+        assert_eq!(
+            classify_session_comm(valid, 4200, 4001),
+            SessionComm::NotFound
+        );
+        // Control-only / Bidi-only comm inside the session & pgrp returns EmptyInSession
+        // so foreground_snapshot does not trigger a /proc directory scan.
+        let control_only = "4200 (\x1b\x07\u{202E}  ) S 4100 4200 4000 0 -1";
+        assert_eq!(
+            classify_session_comm(control_only, 4200, 4000),
+            SessionComm::EmptyInSession
+        );
+        // Malformed stat returns NotFound.
+        assert_eq!(
+            classify_session_comm("malformed", 4200, 4000),
+            SessionComm::NotFound
+        );
     }
 
     #[test]
