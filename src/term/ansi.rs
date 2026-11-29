@@ -880,12 +880,21 @@ impl Perform for Terminal {
                 }
             }
             'K' => {
-                self.clean_reset = false;
                 self.wrap_next = false;
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
-                let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
+                let cost = match mode {
+                    0 => self.cols.saturating_sub(cx),
+                    1 => cx + 1,
+                    2 => self.cols,
+                    _ => return,
+                };
+                if !self.consume_grid_budget(cost) {
+                    return;
+                }
+                self.clean_reset = false;
+                let blank = self.blank_cell();
                 if mode == 0 || mode == 1 {
                     self.clear_wide_overlap_at(cy, cx);
                 }
@@ -899,11 +908,14 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             'X' => {
-                self.clean_reset = false;
-                let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
-                let end = (cx + n).min(self.cols);
+                let end = cx.saturating_add(n).min(self.cols);
+                if !self.consume_grid_budget(end.saturating_sub(cx)) {
+                    return;
+                }
+                self.clean_reset = false;
+                let blank = self.blank_cell();
                 self.clear_wide_overlap_at(cy, cx);
                 if end > cx {
                     self.clear_wide_overlap_at(cy, end - 1);
@@ -913,10 +925,13 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             'P' => {
-                self.clean_reset = false;
-                let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
+                if !self.consume_grid_budget(self.cols.saturating_sub(cx)) {
+                    return;
+                }
+                self.clean_reset = false;
+                let blank = self.blank_cell();
                 let count = n.min(self.cols - cx);
                 let row = self.row_cells_mut(cy);
                 let len = row.len();
@@ -937,10 +952,13 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             '@' => {
-                self.clean_reset = false;
-                let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
+                if !self.consume_grid_budget(self.cols.saturating_sub(cx)) {
+                    return;
+                }
+                self.clean_reset = false;
+                let blank = self.blank_cell();
                 let count = n.min(self.cols - cx);
                 let row = self.row_cells_mut(cy);
                 let len = row.len();

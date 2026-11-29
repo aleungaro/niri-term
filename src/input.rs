@@ -44,7 +44,7 @@ pub fn translate_key(
     }
 
     // Built-in clipboard & font zoom shortcuts: Ctrl + Shift + (C / V / + / - / 0)
-    if modifiers.ctrl && modifiers.shift {
+    if modifiers.ctrl && modifiers.shift && !modifiers.alt {
         match event.keysym {
             Keysym::C | Keysym::c => return KeyAction::Copy,
             Keysym::V | Keysym::v => return KeyAction::Paste,
@@ -258,6 +258,9 @@ pub fn encode_mouse_event(
         };
         format!("\x1b[<{code};{cx};{cy}{suffix}").into_bytes()
     } else {
+        if cx > 223 || cy > 223 {
+            return Vec::new();
+        }
         let code = match kind {
             MouseEventKind::Press(btn) => mouse_button_code(btn) | mods,
             MouseEventKind::Release(_) => 3 | mods,
@@ -269,8 +272,8 @@ pub fn encode_mouse_event(
             b'[',
             b'M',
             32u8.saturating_add(code),
-            32u8.saturating_add(cx.min(223) as u8),
-            32u8.saturating_add(cy.min(223) as u8),
+            32u8.saturating_add(cx as u8),
+            32u8.saturating_add(cy as u8),
         ]
     }
 }
@@ -290,13 +293,16 @@ pub fn encode_mouse_wheel_with_mods(
     if sgr_mode {
         format!("\x1b[<{btn};{cx};{cy}M").into_bytes()
     } else {
+        if cx > 223 || cy > 223 {
+            return Vec::new();
+        }
         vec![
             0x1b,
             b'[',
             b'M',
             32u8.saturating_add(btn),
-            32u8.saturating_add(cx.min(223) as u8),
-            32u8.saturating_add(cy.min(223) as u8),
+            32u8.saturating_add(cx as u8),
+            32u8.saturating_add(cy as u8),
         ]
     }
 }
@@ -601,6 +607,137 @@ mod tests {
         assert_eq!(
             translate_key(&key(Keysym::KP_Enter), none, false, false),
             KeyAction::SendBytes(b"\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_shortcuts_are_not_hijacked_into_clipboard_or_zoom() {
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let ctrl_alt_shift = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        // Ctrl+Shift without Alt still triggers clipboard & zoom shortcuts.
+        assert_eq!(
+            translate_key(&key(Keysym::V), ctrl_shift, false, false),
+            KeyAction::Paste
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::C), ctrl_shift, false, false),
+            KeyAction::Copy
+        );
+
+        // Ctrl+Alt+Shift+V must NOT trigger Paste; it must pass ESC+Ctrl-V to the PTY.
+        assert_eq!(
+            translate_key(&key(Keysym::V), ctrl_alt_shift, false, false),
+            KeyAction::SendBytes(vec![0x1b, 0x16])
+        );
+        assert_eq!(
+            translate_key(&key(Keysym::v), ctrl_alt_shift, false, false),
+            KeyAction::SendBytes(vec![0x1b, 0x16])
+        );
+        // Ctrl+Alt+Shift+C must NOT trigger Copy; it passes ESC+Ctrl-C.
+        assert_eq!(
+            translate_key(&key(Keysym::C), ctrl_alt_shift, false, false),
+            KeyAction::SendBytes(vec![0x1b, 0x03])
+        );
+        // Zoom/reset shortcuts must also ignore Alt-modified combos.
+        assert_ne!(
+            translate_key(&key(Keysym::plus), ctrl_alt_shift, false, false),
+            KeyAction::ZoomFont(1.0)
+        );
+        assert_ne!(
+            translate_key(&key(Keysym::underscore), ctrl_alt_shift, false, false),
+            KeyAction::ZoomFont(-1.0)
+        );
+        assert_ne!(
+            translate_key(&key(Keysym::parenright), ctrl_alt_shift, false, false),
+            KeyAction::ResetFont
+        );
+    }
+
+    #[test]
+    fn x10_mouse_drops_unrepresentable_coords_while_sgr_encodes_them() {
+        let none = Modifiers::default();
+
+        // Max representable X10 coords: col=222, row=222 -> cx=223, cy=223 -> byte 255.
+        assert_eq!(
+            encode_mouse_event(
+                MouseEventKind::Press(MouseButton::Left),
+                222,
+                222,
+                none,
+                false
+            ),
+            vec![0x1b, b'[', b'M', 32, 255, 255]
+        );
+        assert_eq!(
+            encode_mouse_wheel_with_mods(true, 222, 222, none, false),
+            vec![0x1b, b'[', b'M', 32 + 64, 255, 255]
+        );
+
+        // Unrepresentable X10 coords (col >= 223 or row >= 223) must return empty Vec.
+        for &(col, row) in &[(223, 0), (0, 223), (223, 223), (300, 250), (usize::MAX, 0)] {
+            assert!(
+                encode_mouse_event(
+                    MouseEventKind::Press(MouseButton::Left),
+                    col,
+                    row,
+                    none,
+                    false
+                )
+                .is_empty(),
+                "expected empty X10 press for ({col}, {row})"
+            );
+            assert!(
+                encode_mouse_event(
+                    MouseEventKind::Release(MouseButton::Left),
+                    col,
+                    row,
+                    none,
+                    false
+                )
+                .is_empty(),
+                "expected empty X10 release for ({col}, {row})"
+            );
+            assert!(
+                encode_mouse_event(
+                    MouseEventKind::Motion(Some(MouseButton::Left)),
+                    col,
+                    row,
+                    none,
+                    false
+                )
+                .is_empty(),
+                "expected empty X10 motion for ({col}, {row})"
+            );
+            assert!(
+                encode_mouse_wheel_with_mods(true, col, row, none, false).is_empty(),
+                "expected empty X10 wheel for ({col}, {row})"
+            );
+        }
+
+        // SGR mode still encodes coords >= 223 cleanly.
+        assert_eq!(
+            encode_mouse_event(
+                MouseEventKind::Press(MouseButton::Left),
+                223,
+                223,
+                none,
+                true
+            ),
+            b"\x1b[<0;224;224M"
+        );
+        assert_eq!(
+            encode_mouse_wheel_with_mods(false, 300, 250, none, true),
+            b"\x1b[<65;301;251M"
         );
     }
 }

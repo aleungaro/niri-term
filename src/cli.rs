@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process;
 
@@ -12,20 +13,32 @@ pub const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLI_IDENTITY_CHARS: usize = 128;
 
-const fn is_bidi_override(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
+const fn is_disallowed_identity_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
 }
 
 fn sanitize_cli_identity(raw: &str, empty_err: impl FnOnce() -> String) -> Result<String, String> {
-    let clean: String = raw
-        .trim()
+    let mut clean: String = raw
         .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_override(c))
+        .filter(|&c| !is_disallowed_identity_char(c))
+        .skip_while(|c| c.is_whitespace())
         .take(MAX_CLI_IDENTITY_CHARS)
         .collect();
+    let trimmed_len = clean.trim_end().len();
+    clean.truncate(trimmed_len);
     if clean.is_empty() {
         return Err(empty_err());
     }
@@ -41,7 +54,7 @@ pub enum CliOutcome {
 
 /// Parses config file + CLI overrides, exiting cleanly on `-h`/`--help` or `-V`/`--version`.
 pub fn parse_cli_or_exit() -> AppConfig {
-    match parse_args(env::args().skip(1)) {
+    match parse_os_args(env::args_os().skip(1)) {
         Ok(CliOutcome::Run(cfg)) => cfg,
         Ok(CliOutcome::ShowHelp(text)) | Ok(CliOutcome::ShowVersion(text)) => {
             print!("{text}");
@@ -86,6 +99,22 @@ OPTIONS:
 
 pub fn version_message() -> String {
     format!("{PKG_NAME} {PKG_VERSION}\n")
+}
+
+pub fn parse_os_args<I>(args: I) -> Result<CliOutcome, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut utf8_args = Vec::new();
+    for (idx, arg) in args.into_iter().enumerate() {
+        match arg.into_string() {
+            Ok(s) => utf8_args.push(s),
+            Err(_) => {
+                return Err(format!("argument #{} contains invalid UTF-8", idx + 1));
+            }
+        }
+    }
+    parse_args(utf8_args)
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<CliOutcome, String>
@@ -511,6 +540,68 @@ mod tests {
             CliOutcome::Run(cfg) => {
                 assert_eq!(cfg.title.as_deref().map(|s| s.chars().count()), Some(128));
                 assert_eq!(cfg.app_id.as_deref().map(|s| s.chars().count()), Some(128));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_non_utf8_os_args_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_first = [OsString::from_vec(vec![b'-', b't', 0xff])];
+        let err1 = parse_os_args(bad_first).expect_err("invalid UTF-8 arg must return Err");
+        assert!(err1.contains("invalid UTF-8"), "unexpected error: {err1}");
+
+        let bad_second = [
+            OsString::from("-D"),
+            OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xfe, 0xff]),
+        ];
+        let err2 = parse_os_args(bad_second).expect_err("invalid UTF-8 value must return Err");
+        assert!(err2.contains("argument #2"), "unexpected error: {err2}");
+
+        let ok = parse_os_args([OsString::from("--version")]).expect("valid UTF-8 os args");
+        assert_eq!(ok, CliOutcome::ShowVersion(version_message()));
+    }
+
+    #[test]
+    fn rejects_and_strips_invisible_line_sep_and_control_wrapped_spaces_in_identity() {
+        // Pure line/paragraph separators, zero-width/invisible format chars, and control-wrapped spaces reject as empty.
+        let rejected = [
+            "\u{2028}",
+            "\u{2029}",
+            "\u{200B}\u{200C}\u{200D}\u{FEFF}",
+            "\u{00AD}\u{034F}\u{180E}\u{2060}\u{2064}\u{206A}\u{206F}\u{E0000}\u{E007F}",
+            "\x1b   \x07",
+            "\x1b \u{200B} \u{2028} \x00",
+        ];
+        for sample in rejected {
+            assert!(
+                parse_args_with_options(["--title", sample], false, None).is_err(),
+                "expected --title {sample:?} to be rejected"
+            );
+            assert!(
+                parse_args_with_options(["--app-id", sample], false, None).is_err(),
+                "expected --app-id {sample:?} to be rejected"
+            );
+        }
+
+        // Mixed strings strip disallowed chars and trim surrounding spaces that were wrapped in controls/ZWSP.
+        let out = parse_args_with_options(
+            [
+                "--title",
+                "\x1b  \u{200B}Dev\u{2028}Shell\u{2029}\u{FEFF}\u{E0041}  \x07",
+                "--app-id",
+                "\u{200B} \x1b niri\u{00AD}\u{034F}\u{180E}\u{2060}\u{206F}-term \x07",
+            ],
+            false,
+            None,
+        )
+        .expect("parse sanitized identity");
+        match out {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.title.as_deref(), Some("DevShell"));
+                assert_eq!(cfg.app_id.as_deref(), Some("niri-term"));
             }
             other => panic!("unexpected: {other:?}"),
         }

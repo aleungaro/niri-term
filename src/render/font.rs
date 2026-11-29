@@ -1,7 +1,12 @@
 use std::collections::HashMap;
 use std::env;
+use std::io::{self, Read};
 use std::mem;
-use std::process::Command;
+use std::os::fd::AsFd;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ttf_parser::{Face, GlyphId};
 
@@ -16,6 +21,14 @@ const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const ASCII_FIRST: usize = 0x20;
 const ASCII_COUNT: usize = 95; // Printable ASCII 0x20..=0x7E
 const FALLBACK_FONT_PATH: &str = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf";
+const FC_MATCH_PATHS: &[&str] = &[
+    "/usr/bin/fc-match",
+    "/usr/local/bin/fc-match",
+    "/bin/fc-match",
+];
+const FC_MATCH_MAX_OUTPUT_BYTES: usize = 4096;
+const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
+const FC_MATCH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 enum FallbackFont {
     Unloaded,
@@ -462,19 +475,121 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, Strin
         }
     }
 
-    if let Ok(output) = Command::new("fc-match")
-        .args(["-f", "%{file}", "monospace"])
-        .output()
-    {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout);
-            if let Some(mapped) = MappedFont::open(path.trim()) {
-                return Ok(mapped);
+    if let Some(fc_match) = FC_MATCH_PATHS.iter().copied().find(|p| Path::new(p).is_file()) {
+        if let Some(stdout) = run_command_bounded_stdout(
+            fc_match,
+            &["-f", "%{file}", "monospace"],
+            FC_MATCH_MAX_OUTPUT_BYTES,
+            FC_MATCH_TIMEOUT,
+        ) {
+            let path = String::from_utf8_lossy(&stdout);
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                if let Some(mapped) = MappedFont::open(trimmed) {
+                    return Ok(mapped);
+                }
             }
         }
     }
 
     Err("Could not locate any monospace TTF font on the system".to_string())
+}
+
+/// Runs `program` with `args`, stripping startup-notification env vars, reading stdout
+/// non-blockingly up to `max_bytes` within `timeout`, and killing/reaping the child if
+/// the output cap or deadline is exceeded.
+fn run_command_bounded_stdout(
+    program: &str,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    if crate::pty::set_nonblocking(stdout.as_fd()).is_err() {
+        drop(stdout);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    drop(stdout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(stdout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(FC_MATCH_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    drop(stdout);
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(FC_MATCH_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if status.success() {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -664,6 +779,81 @@ mod tests {
                 italic: false,
                 bold_dx: 2,
             },
+        );
+    }
+
+    #[test]
+    fn fc_match_paths_are_fixed_absolute_paths() {
+        assert!(!FC_MATCH_PATHS.is_empty());
+        for path in FC_MATCH_PATHS {
+            assert!(
+                Path::new(path).is_absolute(),
+                "fc-match candidate must be an absolute path: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_command_bounded_stdout_reads_output_and_enforces_cap_and_timeout() {
+        // Normal bounded output succeeds.
+        let out = run_command_bounded_stdout(
+            "/bin/sh",
+            &["-c", "printf '/usr/share/fonts/test.ttf\n'"],
+            64,
+            Duration::from_secs(2),
+        )
+        .expect("bounded stdout read should succeed");
+        assert_eq!(out, b"/usr/share/fonts/test.ttf\n");
+
+        // Output exceeding max_bytes is rejected cleanly.
+        let over = run_command_bounded_stdout(
+            "/bin/sh",
+            &["-c", "printf '0123456789abcdef'"],
+            8,
+            Duration::from_secs(2),
+        );
+        assert_eq!(over, None, "output exceeding cap must return None");
+
+        // Non-zero exit status returns None.
+        let failed = run_command_bounded_stdout(
+            "/bin/sh",
+            &["-c", "printf '/tmp/font.ttf'; exit 1"],
+            64,
+            Duration::from_secs(2),
+        );
+        assert_eq!(failed, None, "non-zero exit must return None");
+
+        // Hanging process with stdout open is killed at deadline.
+        let start = Instant::now();
+        let timed_out = run_command_bounded_stdout(
+            "/bin/sh",
+            &["-c", "exec sleep 5"],
+            64,
+            Duration::from_millis(120),
+        );
+        assert_eq!(timed_out, None, "timed out child must return None");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout kill took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Hanging process that closes stdout early is also killed at deadline.
+        let start_closed = Instant::now();
+        let closed_out = run_command_bounded_stdout(
+            "/bin/sh",
+            &["-c", "exec >&-; exec sleep 5"],
+            64,
+            Duration::from_millis(120),
+        );
+        assert_eq!(
+            closed_out, None,
+            "child that closes stdout and hangs must return None"
+        );
+        assert!(
+            start_closed.elapsed() < Duration::from_secs(2),
+            "closed-stdout timeout kill took too long: {:?}",
+            start_closed.elapsed()
         );
     }
 }

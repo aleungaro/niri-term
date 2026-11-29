@@ -21,7 +21,7 @@ pub const MAX_ROWS: usize = 512;
 pub(crate) const DEFAULT_REP_BUDGET: usize = 65_536;
 
 /// Per-PTY-read-batch cell operation budget for bulk grid mutations (`CSI J`,
-/// `ESC c`, alt-screen switches, and scrolling) to prevent CPU-amplification DoS.
+/// `CSI K`/`X`/`P`/`@`, `ESC c`, alt-screen switches, and scrolling) to prevent CPU-amplification DoS.
 pub(crate) const DEFAULT_GRID_OP_BUDGET: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -723,14 +723,26 @@ impl Terminal {
         }
         let region_rows = bottom - top + 1;
         let count = count.min(region_rows);
-        if !self.consume_grid_budget(count.saturating_mul(self.cols)) {
+        let full_screen = top == 0 && bottom + 1 == self.rows;
+        let budget_cost = if full_screen {
+            count.saturating_mul(self.cols)
+        } else {
+            region_rows
+                .saturating_mul(self.cols)
+                .saturating_add(if self.grid_top != 0 {
+                    self.cells.len()
+                } else {
+                    0
+                })
+        };
+        if !self.consume_grid_budget(budget_cost) {
             return;
         }
         self.clean_reset = false;
         let blank = self.blank_cell();
 
         // Fast O(1) circular ring rotation for full-screen scrolling (zero full-grid memmove).
-        if top == 0 && bottom + 1 == self.rows {
+        if full_screen {
             for _ in 0..count {
                 if !self.is_alt_screen() {
                     if self.max_scrollback > 0 {
@@ -769,13 +781,25 @@ impl Terminal {
         }
         let region_rows = bottom - top + 1;
         let count = count.min(region_rows);
-        if !self.consume_grid_budget(count.saturating_mul(self.cols)) {
+        let full_screen = top == 0 && bottom + 1 == self.rows;
+        let budget_cost = if full_screen {
+            count.saturating_mul(self.cols)
+        } else {
+            region_rows
+                .saturating_mul(self.cols)
+                .saturating_add(if self.grid_top != 0 {
+                    self.cells.len()
+                } else {
+                    0
+                })
+        };
+        if !self.consume_grid_budget(budget_cost) {
             return;
         }
         self.clean_reset = false;
         let blank = self.blank_cell();
 
-        if top == 0 && bottom + 1 == self.rows {
+        if full_screen {
             for _ in 0..count {
                 self.grid_top = (self.grid_top + self.rows - 1) % self.rows;
                 self.row_cells_mut(0).fill(blank);

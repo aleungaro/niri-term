@@ -47,20 +47,23 @@ impl Pty {
         let program = match program {
             Some(p) => p,
             None => {
-                resolved_shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                resolved_shell = env::var("SHELL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/bin/sh".to_string());
                 resolved_shell.as_str()
             }
         };
 
-        // Prepare all CStrings and environment arrays BEFORE fork() so the child
-        // performs zero heap allocations and never mutates global `environ`.
+        // Prepare all CStrings, working directory FD, and environment arrays BEFORE fork()
+        // so the child performs zero heap allocations and never mutates global `environ`.
         let prog_c = CString::new(program).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "program path contains interior NUL byte",
             )
         })?;
-        let cwd_c = match working_dir {
+        let cwd_fd: Option<OwnedFd> = match working_dir {
             Some(dir) => {
                 let cs = CString::new(dir).map_err(|_| {
                     io::Error::new(
@@ -68,14 +71,24 @@ impl Pty {
                         "working directory contains interior NUL byte",
                     )
                 })?;
-                let meta = fs::metadata(dir)?;
-                if !meta.is_dir() {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                // SAFETY: `cs` is a valid NUL-terminated path CString. Opening with
+                // `O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOCTTY` verifies directory
+                // existence/type/permissions pre-fork without TOCTOU and prevents FD leaks.
+                let fd = unsafe {
+                    libc::open(
+                        cs.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOCTTY,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-                Some(cs)
+                // SAFETY: `open` succeeded and returned a newly opened owned descriptor.
+                Some(unsafe { OwnedFd::from_raw_fd(fd) })
             }
             None => None,
         };
+        let cwd_raw = cwd_fd.as_ref().map(AsRawFd::as_raw_fd);
         let mut arg_cstrings = Vec::with_capacity(extra_args.len());
         for arg in extra_args {
             let cs = CString::new(*arg).map_err(|_| {
@@ -170,20 +183,39 @@ impl Pty {
 
         if pid == 0 {
             // SAFETY: Child process executes strictly async-signal-safe POSIX/Linux calls
-            // using pre-allocated `prog_c`, `cwd_c`, `argv`, and `envp` pointers.
+            // using pre-allocated `prog_c`, `cwd_raw`, `argv`, and `envp`.
             unsafe {
-                libc::close(master_raw);
-                libc::setsid();
-                libc::ioctl(slave_raw, libc::TIOCSCTTY, 0);
+                // Apply pre-opened working directory FD before closing/duplicating descriptors
+                // so it remains valid even if the parent had stdio FDs 0..=2 closed.
+                if let Some(dir_raw) = cwd_raw {
+                    if libc::fchdir(dir_raw) != 0 {
+                        libc::_exit(126);
+                    }
+                }
 
-                libc::dup2(slave_raw, libc::STDIN_FILENO);
-                libc::dup2(slave_raw, libc::STDOUT_FILENO);
-                libc::dup2(slave_raw, libc::STDERR_FILENO);
+                libc::close(master_raw);
+                if libc::setsid() < 0 {
+                    libc::_exit(126);
+                }
+                if libc::ioctl(slave_raw, libc::TIOCSCTTY, 0) < 0 {
+                    libc::_exit(126);
+                }
+
+                for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                    loop {
+                        if libc::dup2(slave_raw, target) >= 0 {
+                            break;
+                        }
+                        if *libc::__errno_location() != libc::EINTR {
+                            libc::_exit(126);
+                        }
+                    }
+                }
                 if slave_raw > libc::STDERR_FILENO {
                     libc::close(slave_raw);
                 }
 
-                // Close all inherited descriptors >= 3 (Wayland socket, epoll, etc.).
+                // Close all inherited descriptors >= 3 (Wayland socket, epoll, cwd_raw, etc.).
                 let first_fd: libc::c_uint = 3;
                 let flags: libc::c_uint = 0;
                 if libc::syscall(
@@ -200,42 +232,78 @@ impl Pty {
                     }
                 }
 
-                if let Some(ref dir) = cwd_c {
-                    if libc::chdir(dir.as_ptr()) != 0 {
-                        libc::_exit(126);
-                    }
+                let mut empty = MaybeUninit::<libc::sigset_t>::uninit();
+                if libc::sigemptyset(empty.as_mut_ptr()) == 0 {
+                    let _ = libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), ptr::null_mut());
                 }
-
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                libc::signal(libc::SIGTSTP, libc::SIG_DFL);
-                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                for sig in [
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTERM,
+                    libc::SIGTSTP,
+                    libc::SIGTTIN,
+                    libc::SIGTTOU,
+                    libc::SIGCHLD,
+                    libc::SIGPIPE,
+                ] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
 
                 libc::execvpe(prog_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
                 libc::_exit(1);
             }
         }
 
-        // SAFETY: Parent closes unused `slave_raw` and configures `master_raw` flags before
-        // transferring sole ownership of `master_raw` into `OwnedFd`.
+        // SAFETY: Parent closes unused `slave_raw` and immediately wraps `master_raw` in
+        // `OwnedFd` so any subsequent error path closes the master FD cleanly.
         let master_fd = unsafe {
             libc::close(slave_raw);
-
-            let fd_flags = libc::fcntl(master_raw, libc::F_GETFD);
-            if fd_flags >= 0 {
-                libc::fcntl(master_raw, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-            }
-
-            let status_flags = libc::fcntl(master_raw, libc::F_GETFL);
-            if status_flags >= 0 {
-                libc::fcntl(master_raw, libc::F_SETFL, status_flags | libc::O_NONBLOCK);
-            }
-
             OwnedFd::from_raw_fd(master_raw)
         };
+        drop(cwd_fd);
 
-        let poll_fd = master_fd.try_clone()?;
+        let cleanup_child = || {
+            // SAFETY: `pid` is our direct child process (> 0) spawned above; `waitpid(WNOHANG)`
+            // verifies it is still un-reaped before delivering `SIGHUP`.
+            unsafe {
+                let mut status: libc::c_int = 0;
+                if libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
+                    libc::kill(pid, libc::SIGHUP);
+                    let _ = libc::waitpid(pid, &mut status, libc::WNOHANG);
+                }
+            }
+        };
+
+        // SAFETY: `master_fd` is a valid open PTY master descriptor owned by this function.
+        let fcntl_res: io::Result<()> = unsafe {
+            let fd = master_fd.as_raw_fd();
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                let status_flags = libc::fcntl(fd, libc::F_GETFL);
+                if status_flags < 0
+                    || libc::fcntl(fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) < 0
+                {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(err) = fcntl_res {
+            cleanup_child();
+            return Err(err);
+        }
+
+        let poll_fd = match master_fd.try_clone() {
+            Ok(fd) => fd,
+            Err(err) => {
+                cleanup_child();
+                return Err(err);
+            }
+        };
         let home_dir = env::var("HOME")
             .ok()
             .map(|h| h.trim_end_matches('/').to_string())
@@ -391,7 +459,7 @@ pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces a matching `$HOME` directory prefix with `~` and strips control/Bidi characters.
+/// Replaces a matching `$HOME` directory prefix with `~` and strips unsafe label characters.
 pub fn format_display_cwd(raw_path: &str, home_dir: Option<&str>) -> String {
     const MAX_PATH_CHARS: usize = 256;
     let trimmed = raw_path.trim();
@@ -414,28 +482,62 @@ pub fn format_display_cwd(raw_path: &str, home_dir: Option<&str>) -> String {
         if count >= MAX_PATH_CHARS {
             break;
         }
-        if !c.is_control() && !is_bidi_override(c) {
+        if !is_unsafe_label_char(c) {
             out.push(c);
             count += 1;
         }
     }
+    let final_trimmed = out.trim();
+    if final_trimmed.len() == out.len() {
+        out
+    } else {
+        final_trimmed.to_string()
+    }
+}
+
+/// Sanitizes untrusted process or terminal labels by stripping control, Bidi override,
+/// line/paragraph separator, and invisible format characters before trimming whitespace.
+pub fn sanitize_label(raw: &str) -> String {
+    const MAX_LABEL_CHARS: usize = 64;
+    let mut out: String = raw
+        .chars()
+        .filter(|&c| !is_unsafe_label_char(c))
+        .skip_while(|c| c.is_whitespace())
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
     out
 }
 
-/// Sanitizes untrusted process or terminal labels by stripping control & Unicode Bidi characters.
-pub fn sanitize_label(raw: &str) -> String {
-    const MAX_LABEL_CHARS: usize = 64;
-    raw.trim()
-        .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_override(c))
-        .take(MAX_LABEL_CHARS)
-        .collect()
+/// Returns `true` for control, Bidi override, line/paragraph separator, and invisible format
+/// characters that must be stripped from untrusted labels and display paths.
+pub const fn is_unsafe_label_char(c: char) -> bool {
+    matches!(c, '\u{0000}'..='\u{001F}' | '\u{007F}'..='\u{009F}')
+        || is_bidi_override(c)
+        || is_invisible_or_line_sep(c)
 }
 
 const fn is_bidi_override(c: char) -> bool {
     matches!(
         c,
         '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+    )
+}
+
+const fn is_invisible_or_line_sep(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -459,6 +561,7 @@ where
             || k == OsStr::new("TERM_PROGRAM_VERSION")
             || k == OsStr::new("XDG_ACTIVATION_TOKEN")
             || k == OsStr::new("DESKTOP_STARTUP_ID")
+            || k == OsStr::new("WAYLAND_SOCKET")
         {
             continue;
         }
@@ -570,8 +673,11 @@ fn find_process_in_pgrp(
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // SAFETY: `waitpid` with `WNOHANG` checks whether our direct child `self.child_pid`
-        // is still un-reaped before delivering `SIGHUP`, preventing PID-reuse races.
+        if self.child_pid <= 0 {
+            return;
+        }
+        // SAFETY: `self.child_pid > 0` and `waitpid` with `WNOHANG` checks whether our direct
+        // child is still un-reaped before delivering `SIGHUP`, preventing PID-reuse races.
         unsafe {
             let mut status: libc::c_int = 0;
             let waited = libc::waitpid(self.child_pid, &mut status, libc::WNOHANG);
@@ -662,6 +768,27 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_label_strips_line_separators_invisible_chars_and_trims_after_filtering() {
+        assert_eq!(sanitize_label("\x01   \x01"), "");
+        assert_eq!(sanitize_label("\u{200B}"), "");
+        assert_eq!(sanitize_label("\u{202E}   \u{202E}"), "");
+        assert_eq!(
+            sanitize_label("\u{FEFF}  a\u{2028}b\u{2029}c\u{200B}\u{200C}\u{200D}\u{00AD}\u{034F}\u{180E}\u{2060}\u{2064}\u{206A}\u{206F}\u{E0001}\u{E007F}d  \u{FEFF}"),
+            "abcd"
+        );
+        assert_eq!(
+            format_display_cwd("/tmp/\u{2028}a\u{2029}b\u{200B}\u{FEFF}", None),
+            "/tmp/ab"
+        );
+        assert_eq!(format_display_cwd("\x01   \x01", None), "");
+        assert!(is_unsafe_label_char('\u{2028}'));
+        assert!(is_unsafe_label_char('\u{2029}'));
+        assert!(is_unsafe_label_char('\u{200B}'));
+        assert!(is_unsafe_label_char('\u{FEFF}'));
+        assert!(!is_unsafe_label_char('a'));
+    }
+
+    #[test]
     fn formats_cwd_with_tilde_and_boundary_safety() {
         assert_eq!(format_display_cwd("/home/ungaro", Some("/home/ungaro")), "~");
         assert_eq!(
@@ -731,13 +858,14 @@ mod tests {
     #[test]
     fn strips_activation_tokens_and_sets_term_program_vars() {
         let env = build_child_env_from([
-            ("PATH", "/usr/bin"),
-            ("TERM", "dumb"),
-            ("COLORTERM", "none"),
-            ("TERM_PROGRAM", "other-term"),
-            ("TERM_PROGRAM_VERSION", "0.0.1"),
-            ("XDG_ACTIVATION_TOKEN", "stale-compositor-token"),
-            ("DESKTOP_STARTUP_ID", "stale-startup-id"),
+            (OsStr::new("PATH"), OsStr::new("/usr/bin")),
+            (OsStr::new("TERM"), OsStr::new("dumb")),
+            (OsStr::new("COLORTERM"), OsStr::new("none")),
+            (OsStr::new("TERM_PROGRAM"), OsStr::new("other-term")),
+            (OsStr::new("TERM_PROGRAM_VERSION"), OsStr::new("0.0.1")),
+            (OsStr::new("XDG_ACTIVATION_TOKEN"), OsStr::new("stale-compositor-token")),
+            (OsStr::new("DESKTOP_STARTUP_ID"), OsStr::new("stale-startup-id")),
+            (OsStr::new("WAYLAND_SOCKET"), OsStr::from_bytes(b"3\xff")),
         ]);
         let entries: Vec<&str> = env
             .iter()
@@ -753,6 +881,7 @@ mod tests {
         );
         assert!(!entries.iter().any(|e| e.starts_with("XDG_ACTIVATION_TOKEN=")));
         assert!(!entries.iter().any(|e| e.starts_with("DESKTOP_STARTUP_ID=")));
+        assert!(!entries.iter().any(|e| e.starts_with("WAYLAND_SOCKET=")));
         assert_eq!(
             entries.iter().filter(|e| e.starts_with("TERM_PROGRAM=")).count(),
             1

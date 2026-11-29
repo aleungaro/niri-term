@@ -207,6 +207,8 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         frame_pending: false,
         exit: false,
         keyboard: None,
+        keyboard_seat: None,
+        pointer_seat: None,
         focused: false,
         modifiers: Modifiers::default(),
         loop_handle,

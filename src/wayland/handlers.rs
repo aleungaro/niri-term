@@ -154,6 +154,42 @@ impl ActivationHandler for App {
     fn new_token(&mut self, _token: String, _data: &RequestData<()>) {}
 }
 
+impl App {
+    fn release_keyboard_for_seat(&mut self, seat: &wl_seat::WlSeat) {
+        if self.keyboard_seat.as_ref() != Some(seat) {
+            return;
+        }
+        self.keyboard_seat = None;
+        if let Some(kbd) = self.keyboard.take() {
+            kbd.release();
+        }
+        if self.focused && self.term.focus_reporting {
+            self.write_pty(b"\x1b[O");
+        }
+        self.focused = false;
+        self.last_serial = 0;
+        self.modifiers = Modifiers::default();
+        self.dirty = true;
+    }
+
+    fn release_pointer_for_seat(&mut self, seat: &wl_seat::WlSeat) {
+        if self.pointer_seat.as_ref() != Some(seat) {
+            return;
+        }
+        self.pointer_seat = None;
+        if let Some(dev) = self.pointer_state.cursor_shape_device.take() {
+            dev.destroy();
+        }
+        self.pointer_state.pointer_inside = false;
+        self.pointer_state.enter_serial = None;
+        self.pointer_state.current_shape = None;
+        self.pointer_state.cancel_drag();
+        if let Some(ptr) = self.pointer_state.pointer.take() {
+            ptr.release();
+        }
+    }
+}
+
 impl SeatHandler for App {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
@@ -176,11 +212,14 @@ impl SeatHandler for App {
                 &seat,
                 None,
                 self.loop_handle.clone(),
-                Box::new(|state, _wl_kbd, event| {
-                    state.handle_key_input(event);
+                Box::new(|state, wl_kbd, event| {
+                    if state.keyboard.as_ref() == Some(wl_kbd) {
+                        state.handle_key_input(event);
+                    }
                 }),
             ) {
                 self.keyboard = Some(kbd);
+                self.keyboard_seat = Some(seat.clone());
             }
         }
 
@@ -190,6 +229,7 @@ impl SeatHandler for App {
                     self.pointer_state.cursor_shape_device = Some(mgr.get_shape_device(&ptr, qh));
                 }
                 self.pointer_state.pointer = Some(ptr);
+                self.pointer_seat = Some(seat);
             }
         }
     }
@@ -198,30 +238,22 @@ impl SeatHandler for App {
         &mut self,
         _conn: &Connection,
         _: &QueueHandle<Self>,
-        _: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
         if capability == Capability::Keyboard {
-            if let Some(kbd) = self.keyboard.take() {
-                kbd.release();
-            }
+            self.release_keyboard_for_seat(&seat);
         }
         if capability == Capability::Pointer {
-            if let Some(dev) = self.pointer_state.cursor_shape_device.take() {
-                dev.destroy();
-            }
-            self.pointer_state.pointer_inside = false;
-            self.pointer_state.enter_serial = None;
-            self.pointer_state.current_shape = None;
-            self.pointer_state.cancel_drag();
-            if let Some(ptr) = self.pointer_state.pointer.take() {
-                ptr.release();
-            }
+            self.release_pointer_for_seat(&seat);
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {
-        self.clipboard.clear_device();
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.release_keyboard_for_seat(&seat);
+        self.release_pointer_for_seat(&seat);
+        self.clipboard
+            .clear_device_for_seat(&seat, &self.loop_handle);
     }
 }
 
@@ -361,7 +393,9 @@ impl PointerHandler for App {
                                 self.modifiers,
                                 self.term.sgr_mouse,
                             );
-                            self.write_pty(&seq);
+                            if !seq.is_empty() {
+                                self.write_pty(&seq);
+                            }
                         }
                     } else if button == BTN_LEFT {
                         let (col, row) = self.pointer_grid_cell();
@@ -404,7 +438,9 @@ impl PointerHandler for App {
                                 self.modifiers,
                                 self.term.sgr_mouse,
                             );
-                            self.write_pty(&seq);
+                            if !seq.is_empty() {
+                                self.write_pty(&seq);
+                            }
                         }
                     }
                 }
@@ -440,7 +476,9 @@ impl PointerHandler for App {
                                 self.modifiers,
                                 self.term.sgr_mouse,
                             );
-                            self.write_pty(&seq);
+                            if !seq.is_empty() {
+                                self.write_pty(&seq);
+                            }
                         }
                     }
                 }

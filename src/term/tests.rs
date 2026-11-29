@@ -1165,3 +1165,121 @@ fn scroll_display_isize_min_does_not_overflow_and_osc_title_updates_propagate_re
     assert_eq!(title_term.take_osc_title_update(), Some(None));
     assert_eq!(title_term.take_osc_title_update(), None);
 }
+
+#[test]
+fn partial_region_scroll_charges_full_region_and_ring_flatten_budget() {
+    let mut parser = vte::Parser::new();
+
+    // Small grid for exact accounting checks (20x10 = 200 cells).
+    let mut term = Terminal::new(20, 10);
+
+    // 1) Full-screen scroll_up / scroll_down still charges count * cols.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[2S");
+    assert_eq!(before - term.grid_op_budget, 2 * 20);
+    assert_ne!(term.grid_top, 0);
+
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1T");
+    assert_eq!(before - term.grid_op_budget, 20);
+    assert_ne!(term.grid_top, 0);
+
+    // 2) Partial-region scroll_up with rotated ring (grid_top != 0) charges region_rows * cols + cells.len().
+    // Region rows 2..=9 (8 rows) -> 8 * 20 + 200 = 360.
+    parser.advance(&mut term, b"\x1b[2;9r");
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1S");
+    assert_eq!(before - term.grid_op_budget, 8 * 20 + 200);
+    assert_eq!(term.grid_top, 0);
+
+    // Next partial-region scroll_up (grid_top == 0) charges region_rows * cols (8 * 20 = 160).
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1S");
+    assert_eq!(before - term.grid_op_budget, 8 * 20);
+
+    // Partial-region scroll_down with grid_top == 0 charges region_rows * cols (160).
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1T");
+    assert_eq!(before - term.grid_op_budget, 8 * 20);
+
+    // Rotate ring again, then partial-region scroll_down (grid_top != 0) charges region_rows * cols + cells.len().
+    parser.advance(&mut term, b"\x1b[r\x1b[1S");
+    assert_ne!(term.grid_top, 0);
+    parser.advance(&mut term, b"\x1b[2;9r");
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1T");
+    assert_eq!(before - term.grid_op_budget, 8 * 20 + 200);
+    assert_eq!(term.grid_top, 0);
+
+    // 3) DoS regression: on MAX_COLS x MAX_ROWS (1024x512) with partial scroll region 1..511,
+    // 17 newlines exhaust DEFAULT_GRID_OP_BUDGET (17 * 511 * 1024 > 8 Mi) and halt scrolling.
+    let mut big = Terminal::new(MAX_COLS, MAX_ROWS);
+    parser.advance(&mut big, b"\x1b[1;511r\x1b[511;1H");
+    let newlines = vec![b'\n'; 17];
+    parser.advance(&mut big, &newlines);
+    assert!(big.is_read_budget_exhausted());
+    assert_eq!(big.grid_op_budget, 0);
+
+    // Further partial-region scroll_up/scroll_down is skipped while budget is exhausted.
+    parser.advance(&mut big, b"\x1b[1;1HKEEP_TOP\x1b[511;1H");
+    parser.advance(&mut big, b"\n\x1b[1S\x1b[1T");
+    assert_eq!(row_text(big.visible_row(0)), "KEEP_TOP");
+}
+
+#[test]
+fn row_bulk_ops_k_x_p_at_consume_grid_budget_and_stop_when_exhausted() {
+    let mut term = Terminal::new(100, 4);
+    let mut parser = vte::Parser::new();
+
+    // Place cursor at col 20 (1-based col 21).
+    parser.advance(&mut term, b"\x1b[1;21H");
+    assert_eq!(term.cursor_x, 20);
+
+    // CSI 0K charges cols - cx = 80.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[0K");
+    assert_eq!(before - term.grid_op_budget, 80);
+
+    // CSI 1K charges cx + 1 = 21.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1K");
+    assert_eq!(before - term.grid_op_budget, 21);
+
+    // CSI 2K charges cols = 100.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[2K");
+    assert_eq!(before - term.grid_op_budget, 100);
+
+    // Unknown CSI K mode charges 0.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[9K");
+    assert_eq!(before - term.grid_op_budget, 0);
+
+    // CSI 15X charges end - cx = 15; CSI 999X clamps to cols - cx = 80.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[15X");
+    assert_eq!(before - term.grid_op_budget, 15);
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[999X");
+    assert_eq!(before - term.grid_op_budget, 80);
+
+    // CSI P and CSI @ charge cols - cx = 80.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1P");
+    assert_eq!(before - term.grid_op_budget, 80);
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1@");
+    assert_eq!(before - term.grid_op_budget, 80);
+
+    // Exhaust budget on MAX_COLS grid with repeated CSI P at col 0 (8192 * 1024 == 8 Mi).
+    let mut wide = Terminal::new(MAX_COLS, 2);
+    let burst = b"\x1b[P".repeat(super::DEFAULT_GRID_OP_BUDGET / MAX_COLS);
+    parser.advance(&mut wide, &burst);
+    assert!(wide.is_read_budget_exhausted());
+    assert_eq!(wide.grid_op_budget, 0);
+
+    // With budget exhausted, CSI K, CSI X, CSI P, CSI @ must not mutate the row.
+    parser.advance(&mut wide, b"\x1b[1;1HABCDEF");
+    parser.advance(&mut wide, b"\x1b[1;2H\x1b[0K\x1b[1K\x1b[2K\x1b[3X\x1b[2P\x1b[2@");
+    assert_eq!(row_text(wide.visible_row(0)), "ABCDEF");
+}

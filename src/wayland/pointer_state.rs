@@ -174,24 +174,40 @@ impl PointerState {
         scale_120: u32,
         cell_height: usize,
     ) -> ScrollDelta {
+        const MAX_SCROLL_LINES_PER_EVENT: isize = 10_000;
         let mut out = ScrollDelta::default();
 
         if vertical.value120 != 0 {
             self.scroll_px_accum = 0.0;
-            self.scroll_v120_accum += vertical.value120;
+            self.scroll_v120_accum = self.scroll_v120_accum.saturating_add(vertical.value120);
             let ticks = self.scroll_v120_accum / 120;
             self.scroll_v120_accum %= 120;
-            out.wheel_notches = -(ticks as isize);
+            out.wheel_notches = (ticks as isize).saturating_neg();
         } else if vertical.discrete != 0 {
             self.scroll_px_accum = 0.0;
-            out.wheel_notches = -(vertical.discrete as isize);
-        } else if vertical.absolute.abs() > f64::EPSILON {
+            out.wheel_notches = (vertical.discrete as isize).saturating_neg();
+        } else if vertical.absolute.is_finite() && vertical.absolute.abs() > f64::EPSILON {
+            if !self.scroll_px_accum.is_finite() {
+                self.scroll_px_accum = 0.0;
+            }
             let scale = f64::from(scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120)) / 120.0;
             let cell_h = (cell_height.max(8)) as f64;
-            self.scroll_px_accum += vertical.absolute * scale;
-            let rows = (self.scroll_px_accum / cell_h).trunc() as isize;
-            self.scroll_px_accum -= (rows as f64) * cell_h;
-            out.smooth_lines = -rows;
+            let max_lines_f = MAX_SCROLL_LINES_PER_EVENT as f64;
+            let max_px = max_lines_f * cell_h;
+            let next_px = (self.scroll_px_accum + vertical.absolute * scale).clamp(-max_px, max_px);
+            if next_px.is_finite() {
+                self.scroll_px_accum = next_px;
+                let rows = (self.scroll_px_accum / cell_h)
+                    .trunc()
+                    .clamp(-max_lines_f, max_lines_f) as isize;
+                self.scroll_px_accum -= (rows as f64) * cell_h;
+                if !self.scroll_px_accum.is_finite() {
+                    self.scroll_px_accum = 0.0;
+                }
+                out.smooth_lines = rows.saturating_neg();
+            } else {
+                self.scroll_px_accum = 0.0;
+            }
         }
 
         if vertical.stop {
@@ -365,5 +381,85 @@ mod tests {
         assert!(!ptr.update_selection(&mut term, 10, 0));
         assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
         assert_eq!(term.selected_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn vertical_scroll_handles_extreme_value120_and_non_finite_smooth_inputs() {
+        let mut ptr = PointerState::default();
+
+        // Seed non-zero residual then add i32::MAX / i32::MIN without overflowing.
+        let _ = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                value120: 60,
+                ..AxisScroll::default()
+            },
+            120,
+            20,
+        );
+        let d_max = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                value120: i32::MAX,
+                ..AxisScroll::default()
+            },
+            120,
+            20,
+        );
+        assert!(d_max.wheel_notches < 0);
+
+        let _ = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                value120: -60,
+                ..AxisScroll::default()
+            },
+            120,
+            20,
+        );
+        let d_min = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                value120: i32::MIN,
+                ..AxisScroll::default()
+            },
+            120,
+            20,
+        );
+        assert!(d_min.wheel_notches > 0);
+
+        // Extreme discrete i32::MIN must not overflow negation.
+        let d_disc = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                discrete: i32::MIN,
+                ..AxisScroll::default()
+            },
+            120,
+            20,
+        );
+        assert!(d_disc.wheel_notches > 0);
+
+        // Non-finite and huge smooth scroll values must not panic or poison subsequent valid scrolls.
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1e30, 1e30, f64::MAX] {
+            let d = ptr.accumulate_vertical_scroll(
+                AxisScroll {
+                    absolute: bad,
+                    ..AxisScroll::default()
+                },
+                240,
+                20,
+            );
+            if !bad.is_finite() {
+                assert_eq!(d.smooth_lines, 0);
+            }
+            assert!(ptr.scroll_px_accum.is_finite());
+        }
+
+        // Subsequent normal smooth scroll still works cleanly without requiring `stop`.
+        let valid = ptr.accumulate_vertical_scroll(
+            AxisScroll {
+                absolute: 20.0,
+                ..AxisScroll::default()
+            },
+            120,
+            20,
+        );
+        assert_eq!(valid.smooth_lines, -1);
     }
 }

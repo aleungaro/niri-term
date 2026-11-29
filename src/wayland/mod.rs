@@ -23,7 +23,7 @@ use smithay_client_toolkit::{
         },
         client::{
             Connection, QueueHandle,
-            protocol::{wl_keyboard, wl_shm},
+            protocol::{wl_keyboard, wl_seat, wl_shm},
         },
         protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     },
@@ -319,6 +319,8 @@ pub struct App {
     pub(crate) frame_pending: bool,
     pub(crate) exit: bool,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub(crate) keyboard_seat: Option<wl_seat::WlSeat>,
+    pub(crate) pointer_seat: Option<wl_seat::WlSeat>,
     pub(crate) focused: bool,
     pub(crate) modifiers: Modifiers,
     pub(crate) loop_handle: LoopHandle<'static, App>,
@@ -768,7 +770,7 @@ impl App {
             }
             KeyAction::ScrollPages(pages) => {
                 let page_rows = (self.term.rows.saturating_sub(2)).max(1) as isize;
-                if self.term.scroll_display(pages * page_rows) {
+                if self.term.scroll_display(pages.saturating_mul(page_rows)) {
                     self.dirty_topbar = true;
                     self.dirty = true;
                 }
@@ -867,15 +869,17 @@ impl App {
                     self.modifiers,
                     self.term.sgr_mouse,
                 );
-                for _ in 0..events.unsigned_abs().min(16) {
-                    self.write_pty(&seq);
+                if !seq.is_empty() {
+                    for _ in 0..events.unsigned_abs().min(16) {
+                        self.write_pty(&seq);
+                    }
                 }
             }
             return;
         }
 
         let lines = if delta.wheel_notches != 0 {
-            delta.wheel_notches * WHEEL_LINES_PER_NOTCH
+            delta.wheel_notches.saturating_mul(WHEEL_LINES_PER_NOTCH)
         } else {
             delta.smooth_lines
         };

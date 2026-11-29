@@ -61,6 +61,7 @@ impl Drop for SendSlotGuard {
 /// Encapsulates Wayland `wl_data_device` clipboard and `zwp_primary_selection_v1` state
 /// with bounded non-blocking pipe concurrency and 5s stall timeouts.
 pub struct WaylandClipboard {
+    seat: Option<WlSeat>,
     manager: Option<DataDeviceManagerState>,
     device: Option<DataDevice>,
     source: Option<CopyPasteSource>,
@@ -82,6 +83,7 @@ impl WaylandClipboard {
         primary_manager: Option<PrimarySelectionManagerState>,
     ) -> Self {
         Self {
+            seat: None,
             manager,
             device: None,
             source: None,
@@ -97,25 +99,45 @@ impl WaylandClipboard {
     }
 
     pub fn ensure_device(&mut self, qh: &QueueHandle<App>, seat: &WlSeat) {
+        if let Some(ref owned_seat) = self.seat {
+            if owned_seat != seat {
+                return;
+            }
+        }
+        let mut bound = false;
         if self.device.is_none() {
             if let Some(ref mgr) = self.manager {
                 self.device = Some(mgr.get_data_device(qh, seat));
+                bound = true;
             }
         }
         if self.primary_device.is_none() {
             if let Some(ref mgr) = self.primary_manager {
                 self.primary_device = Some(mgr.get_selection_device(qh, seat));
+                bound = true;
             }
+        }
+        if bound && self.seat.is_none() {
+            self.seat = Some(seat.clone());
         }
     }
 
-    pub fn clear_device(&mut self) {
+    pub fn clear_device_for_seat(
+        &mut self,
+        seat: &WlSeat,
+        loop_handle: &LoopHandle<'static, App>,
+    ) {
+        if self.seat.as_ref() != Some(seat) {
+            return;
+        }
+        self.seat = None;
         self.device = None;
         self.source = None;
         self.owned_bytes = None;
         self.primary_device = None;
         self.primary_source = None;
         self.primary_owned_bytes = None;
+        self.cancel_active_paste(loop_handle);
     }
 
     pub fn owns_source(&self, wl_source: &WlDataSource) -> bool {
