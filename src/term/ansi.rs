@@ -92,6 +92,7 @@ impl Terminal {
             .checked_add(bytes.len())
             .is_some_and(|total| total <= MAX_PENDING_REPLY_BYTES)
         {
+            self.clean_reset = false;
             self.pending_reply.extend_from_slice(bytes);
         }
     }
@@ -107,6 +108,7 @@ impl Terminal {
     }
 
     fn handle_sgr(&mut self, params: &Params) {
+        self.clean_reset = false;
         let mut iter = params.iter();
         let mut saw_any = false;
 
@@ -197,8 +199,12 @@ impl Terminal {
         };
         for sub in params.iter() {
             match sub.first().copied().unwrap_or(0) {
-                1 => self.app_cursor_keys = enable,
+                1 => {
+                    self.clean_reset = false;
+                    self.app_cursor_keys = enable;
+                }
                 6 => {
+                    self.clean_reset = false;
                     let old_y = self.cursor_y;
                     self.origin_mode = enable;
                     self.cursor_x = 0;
@@ -208,12 +214,14 @@ impl Terminal {
                     self.mark_live_row_dirty(self.cursor_y);
                 }
                 7 => {
+                    self.clean_reset = false;
                     self.auto_wrap = enable;
                     if !enable {
                         self.wrap_next = false;
                     }
                 }
                 25 => {
+                    self.clean_reset = false;
                     if self.cursor_visible != enable {
                         self.cursor_visible = enable;
                         self.mark_live_row_dirty(self.cursor_y);
@@ -227,6 +235,7 @@ impl Terminal {
                     }
                 }
                 1000 => {
+                    self.clean_reset = false;
                     if enable {
                         self.mouse_mode = MouseMode::Normal;
                     } else if self.mouse_mode == MouseMode::Normal {
@@ -235,6 +244,7 @@ impl Terminal {
                     self.mouse_reporting = self.mouse_mode != MouseMode::None;
                 }
                 1002 => {
+                    self.clean_reset = false;
                     if enable {
                         self.mouse_mode = MouseMode::ButtonMotion;
                     } else if self.mouse_mode == MouseMode::ButtonMotion {
@@ -243,6 +253,7 @@ impl Terminal {
                     self.mouse_reporting = self.mouse_mode != MouseMode::None;
                 }
                 1003 => {
+                    self.clean_reset = false;
                     if enable {
                         self.mouse_mode = MouseMode::AnyMotion;
                     } else if self.mouse_mode == MouseMode::AnyMotion {
@@ -250,10 +261,22 @@ impl Terminal {
                     }
                     self.mouse_reporting = self.mouse_mode != MouseMode::None;
                 }
-                1004 => self.focus_reporting = enable,
-                1006 => self.sgr_mouse = enable,
-                2004 => self.bracketed_paste = enable,
-                2026 => self.sync_update = enable,
+                1004 => {
+                    self.clean_reset = false;
+                    self.focus_reporting = enable;
+                }
+                1006 => {
+                    self.clean_reset = false;
+                    self.sgr_mouse = enable;
+                }
+                2004 => {
+                    self.clean_reset = false;
+                    self.bracketed_paste = enable;
+                }
+                2026 => {
+                    self.clean_reset = false;
+                    self.sync_update = enable;
+                }
                 _ => {}
             }
         }
@@ -344,6 +367,7 @@ impl Terminal {
                 }
             }
         };
+        self.clean_reset = false;
         self.pending_clipboard = Some(sanitize_osc52_text(text));
     }
 }
@@ -359,6 +383,7 @@ impl Perform for Terminal {
         if width == 0 {
             return;
         }
+        self.clean_reset = false;
         self.last_char = Some(ch);
 
         if self.wrap_next {
@@ -459,6 +484,7 @@ impl Perform for Terminal {
     fn execute(&mut self, byte: u8) {
         match byte {
             0x07 => {
+                self.clean_reset = false;
                 self.bell_rung = true;
             }
             0x08 => {
@@ -466,6 +492,7 @@ impl Perform for Terminal {
                 let old_x = self.cursor_x;
                 self.cursor_x = self.cursor_x.saturating_sub(1);
                 if self.cursor_x != old_x {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
@@ -475,6 +502,7 @@ impl Perform for Terminal {
                 let next_tab = ((self.cursor_x / 8) + 1) * 8;
                 self.cursor_x = next_tab.min(self.cols - 1);
                 if self.cursor_x != old_x {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
@@ -485,14 +513,17 @@ impl Perform for Terminal {
             b'\r' => {
                 self.wrap_next = false;
                 if self.cursor_x != 0 {
+                    self.clean_reset = false;
                     self.cursor_x = 0;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
             0x0E => {
+                self.clean_reset = false;
                 self.active_charset = 1;
             }
             0x0F => {
+                self.clean_reset = false;
                 self.active_charset = 0;
             }
             _ => {}
@@ -505,16 +536,28 @@ impl Perform for Terminal {
         }
         if intermediates == b"(" {
             match byte {
-                b'0' => self.charset_g0 = Charset::DecSpecialGraphics,
-                b'B' => self.charset_g0 = Charset::Ascii,
+                b'0' => {
+                    self.clean_reset = false;
+                    self.charset_g0 = Charset::DecSpecialGraphics;
+                }
+                b'B' => {
+                    self.clean_reset = false;
+                    self.charset_g0 = Charset::Ascii;
+                }
                 _ => {}
             }
             return;
         }
         if intermediates == b")" {
             match byte {
-                b'0' => self.charset_g1 = Charset::DecSpecialGraphics,
-                b'B' => self.charset_g1 = Charset::Ascii,
+                b'0' => {
+                    self.clean_reset = false;
+                    self.charset_g1 = Charset::DecSpecialGraphics;
+                }
+                b'B' => {
+                    self.clean_reset = false;
+                    self.charset_g1 = Charset::Ascii;
+                }
                 _ => {}
             }
             return;
@@ -523,8 +566,14 @@ impl Perform for Terminal {
             return;
         }
         match byte {
-            b'7' => self.save_cursor(),
-            b'8' => self.restore_cursor(),
+            b'7' => {
+                self.clean_reset = false;
+                self.save_cursor();
+            }
+            b'8' => {
+                self.clean_reset = false;
+                self.restore_cursor();
+            }
             b'D' => {
                 self.wrap_next = false;
                 self.linefeed();
@@ -551,9 +600,13 @@ impl Perform for Terminal {
             b"0" | b"2" if params.len() >= 2 => {
                 if let Ok(title) = std::str::from_utf8(params[1]) {
                     let clean = sanitize_label(title);
-                    if !clean.is_empty() {
+                    if clean.is_empty() {
+                        self.osc_title = None;
+                    } else {
                         self.osc_title = Some(clean);
                     }
+                    self.osc_title_dirty = true;
+                    self.clean_reset = false;
                 }
             }
             b"10" if params.len() >= 2 && params[1] == b"?" => {
@@ -635,6 +688,7 @@ impl Perform for Terminal {
                     _ => self.cursor_shape,
                 };
                 if next_shape != self.cursor_shape {
+                    self.clean_reset = false;
                     self.cursor_shape = next_shape;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
@@ -669,6 +723,7 @@ impl Perform for Terminal {
                 };
                 self.cursor_y = self.cursor_y.saturating_sub(n).max(top_bound);
                 if self.cursor_y != old_y {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(old_y);
                     self.mark_live_row_dirty(self.cursor_y);
                 }
@@ -683,6 +738,7 @@ impl Perform for Terminal {
                 };
                 self.cursor_y = (self.cursor_y + n).min(bot_bound);
                 if self.cursor_y != old_y {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(old_y);
                     self.mark_live_row_dirty(self.cursor_y);
                 }
@@ -692,6 +748,7 @@ impl Perform for Terminal {
                 let old_x = self.cursor_x;
                 self.cursor_x = (self.cursor_x + n).min(self.cols - 1);
                 if self.cursor_x != old_x {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
@@ -700,10 +757,12 @@ impl Perform for Terminal {
                 let old_x = self.cursor_x;
                 self.cursor_x = self.cursor_x.saturating_sub(n);
                 if self.cursor_x != old_x {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
             'E' => {
+                self.clean_reset = false;
                 self.wrap_next = false;
                 let old_y = self.cursor_y;
                 let bot_bound = if self.origin_mode {
@@ -717,6 +776,7 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(self.cursor_y);
             }
             'F' => {
+                self.clean_reset = false;
                 self.wrap_next = false;
                 let old_y = self.cursor_y;
                 let top_bound = if self.origin_mode {
@@ -734,6 +794,7 @@ impl Perform for Terminal {
                 let old_x = self.cursor_x;
                 self.cursor_x = n.saturating_sub(1).min(self.cols - 1);
                 if self.cursor_x != old_x {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
@@ -746,6 +807,7 @@ impl Perform for Terminal {
                     self.cursor_y = n.saturating_sub(1).min(self.rows - 1);
                 }
                 if self.cursor_y != old_y {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(old_y);
                     self.mark_live_row_dirty(self.cursor_y);
                 }
@@ -772,6 +834,7 @@ impl Perform for Terminal {
                 }
                 self.cursor_x = (col - 1).min(self.cols - 1);
                 if self.cursor_x != old_x || self.cursor_y != old_y {
+                    self.clean_reset = false;
                     self.mark_live_row_dirty(old_y);
                     self.mark_live_row_dirty(self.cursor_y);
                 }
@@ -779,6 +842,10 @@ impl Perform for Terminal {
             'J' => {
                 self.wrap_next = false;
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
+                if !matches!(mode, 0..=3) || !self.consume_grid_budget(self.cells.len()) {
+                    return;
+                }
+                self.clean_reset = false;
                 let blank = self.blank_cell();
                 match mode {
                     0 => {
@@ -813,6 +880,7 @@ impl Perform for Terminal {
                 }
             }
             'K' => {
+                self.clean_reset = false;
                 self.wrap_next = false;
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
                 let blank = self.blank_cell();
@@ -831,6 +899,7 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             'X' => {
+                self.clean_reset = false;
                 let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
@@ -844,25 +913,31 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             'P' => {
+                self.clean_reset = false;
                 let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
                 let count = n.min(self.cols - cx);
                 let row = self.row_cells_mut(cy);
                 let len = row.len();
-                if cx > 0 && row[cx].is_wide_spacer() {
+                if cx > 0 && row[cx].is_wide_spacer() && row[cx - 1].is_wide() {
                     row[cx - 1] = blank;
                 }
                 if cx + count < len && row[cx + count].is_wide_spacer() {
                     row[cx + count] = blank;
                 }
                 if cx + count < len {
+                    if len >= 2 && row[len - 1].is_wide_spacer() && !row[len - 2].is_wide() {
+                        row[len - 1] = blank;
+                    }
+                    row[len - 1].flags &= !CELL_WRAP;
                     row.copy_within((cx + count)..len, cx);
                 }
                 row[(len - count)..len].fill(blank);
                 self.mark_live_row_dirty(cy);
             }
             '@' => {
+                self.clean_reset = false;
                 let blank = self.blank_cell();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
@@ -870,7 +945,7 @@ impl Perform for Terminal {
                 let row = self.row_cells_mut(cy);
                 let len = row.len();
                 if row[cx].is_wide_spacer() {
-                    if cx > 0 {
+                    if cx > 0 && row[cx - 1].is_wide() {
                         row[cx - 1] = blank;
                     }
                     row[cx] = blank;
@@ -907,6 +982,7 @@ impl Perform for Terminal {
                 let top_idx = (top - 1).min(self.rows - 1);
                 let bot_idx = (bottom - 1).min(self.rows - 1);
                 if top_idx < bot_idx {
+                    self.clean_reset = false;
                     let old_y = self.cursor_y;
                     self.scroll_top = top_idx;
                     self.scroll_bottom = bot_idx;
@@ -917,8 +993,14 @@ impl Perform for Terminal {
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
-            's' => self.save_cursor(),
-            'u' => self.restore_cursor(),
+            's' => {
+                self.clean_reset = false;
+                self.save_cursor();
+            }
+            'u' => {
+                self.clean_reset = false;
+                self.restore_cursor();
+            }
             'm' => self.handle_sgr(params),
             'n' => match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
                 5 => self.queue_reply(b"\x1b[0n"),

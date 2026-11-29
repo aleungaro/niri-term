@@ -986,3 +986,182 @@ fn adjacent_vt_guards_da1_and_wide_char_dch_ich() {
     assert_eq!(ich_term.visible_row(1)[5].ch, ' ');
     assert!(!ich_term.visible_row(1)[5].is_wide());
 }
+
+#[test]
+fn grid_op_budget_exhaustion_refill_clean_ris_and_alt_cache_reuse() {
+    // 1) Clean ESC c short-circuit: back-to-back RIS is O(1) and spends zero extra budget.
+    let mut term = Terminal::new(64, 16); // 1024 cells
+    let mut parser = vte::Parser::new();
+
+    parser.advance(&mut term, b"dirty");
+    let budget_before_ris = term.grid_op_budget;
+    assert_eq!(budget_before_ris, super::DEFAULT_GRID_OP_BUDGET);
+    assert!(!term.is_read_budget_exhausted());
+
+    parser.advance(&mut term, b"\x1bc");
+    let budget_after_first_ris = term.grid_op_budget;
+    assert_eq!(budget_after_first_ris, budget_before_ris - term.cells.len());
+    assert_eq!(term.take_osc_title_update(), Some(None));
+
+    // 1000 back-to-back RIS sequences must spend 0 additional grid_op_budget and not re-dirty title.
+    let ris_burst = b"\x1bc".repeat(1000);
+    parser.advance(&mut term, &ris_burst);
+    assert_eq!(term.grid_op_budget, budget_after_first_ris);
+    assert_eq!(term.take_osc_title_update(), None);
+
+    // Any grid mutation clears clean_reset so the next RIS executes and charges cells.len().
+    parser.advance(&mut term, b"A\x1bc");
+    assert_eq!(
+        term.grid_op_budget,
+        budget_after_first_ris - term.cells.len()
+    );
+    assert_eq!(row_text(term.visible_row(0)), "");
+
+    // 2) alt_cells_cache pointer reuse across ?1049h / ?1049l cycles.
+    parser.advance(&mut term, b"PRIMARY");
+    parser.advance(&mut term, b"\x1b[?1049hALT1");
+    assert!(term.is_alt_screen());
+    let alt_ptr_1 = term.cells.as_ptr();
+    parser.advance(&mut term, b"\x1b[?1049l");
+    assert!(!term.is_alt_screen());
+    assert_eq!(row_text(term.visible_row(0)), "PRIMARY");
+
+    parser.advance(&mut term, b"\x1b[?1049h");
+    assert!(term.is_alt_screen());
+    assert_eq!(term.cells.as_ptr(), alt_ptr_1);
+    // Reused alt buffer must be freshly cleared.
+    assert_eq!(row_text(term.visible_row(0)), "");
+    parser.advance(&mut term, b"\x1b[?1049l");
+
+    // 3) grid_op_budget exhaustion & refill across bulk ops (CSI 2J, scroll, alt screen, ESC c).
+    // 1024 * 512 = 524_288 cells per full-grid op; 8_388_608 / 524_288 = 16 ops exhaust budget.
+    let mut big = Terminal::new(MAX_COLS, MAX_ROWS);
+    parser.advance(&mut big, b"KEEP");
+    let erase_burst = b"\x1b[2J".repeat(16);
+    parser.advance(&mut big, &erase_burst);
+    assert!(big.is_read_budget_exhausted());
+    assert_eq!(big.grid_op_budget, 0);
+
+    // While exhausted, bulk ops (CSI 2J, CSI S, ?1049h, ESC c) are skipped without mutating grid.
+    parser.advance(&mut big, b"\x1b[HSTAY");
+    parser.advance(&mut big, b"\x1b[2J\x1b[5S\x1b[5T\x1b[?1049h\x1bc");
+    assert!(!big.is_alt_screen());
+    assert_eq!(row_text(big.visible_row(0)), "STAY");
+
+    // reset_read_budget() refills both grid_op_budget and rep_budget.
+    big.rep_budget = 0;
+    big.reset_read_budget();
+    assert!(!big.is_read_budget_exhausted());
+    assert_eq!(big.grid_op_budget, super::DEFAULT_GRID_OP_BUDGET);
+    assert_eq!(big.rep_budget, super::DEFAULT_REP_BUDGET);
+
+    // Bulk ops resume working after refill.
+    parser.advance(&mut big, b"\x1b[2J");
+    assert_eq!(row_text(big.visible_row(0)), "");
+}
+
+#[test]
+fn dch_and_ich_preserve_cols_minus_2_and_strip_wrap_on_right_margin_wrap_spacer() {
+    let mut parser = vte::Parser::new();
+
+    // Case 1: CSI P (DCH) at cols - 1 on right-margin wrap-spacer must NOT blank cols - 2 ('d').
+    let mut term = Terminal::new(5, 3);
+    parser.advance(&mut term, "abcd中".as_bytes());
+    assert!(term.visible_row(0)[4].is_wide_spacer());
+    assert!(term.visible_row(0)[4].is_wrapped());
+    assert_eq!(term.visible_row(0)[3].ch, 'd');
+
+    parser.advance(&mut term, b"\x1b[1;5H\x1b[1P");
+    assert_wide_invariants(term.visible_row(0));
+    assert_eq!(row_text(term.visible_row(0)), "abcd");
+    assert_eq!(term.visible_row(0)[3].ch, 'd');
+    assert!(!term.visible_row(0)[4].is_wide_spacer());
+
+    // Case 2: CSI @ (ICH) at cols - 1 on right-margin wrap-spacer must NOT blank cols - 2 ('d').
+    let mut term = Terminal::new(5, 3);
+    parser.advance(&mut term, "abcd中".as_bytes());
+    assert!(term.visible_row(0)[4].is_wide_spacer());
+    parser.advance(&mut term, b"\x1b[1;5H\x1b[1@");
+    assert_wide_invariants(term.visible_row(0));
+    assert_eq!(row_text(term.visible_row(0)), "abcd");
+    assert_eq!(term.visible_row(0)[3].ch, 'd');
+    assert!(!term.visible_row(0)[4].is_wide_spacer());
+
+    // Case 3: CSI P (DCH) in interior of row with right-margin wrap-spacer must NOT shift
+    // wrap-spacer or CELL_WRAP inward.
+    let mut term = Terminal::new(5, 3);
+    parser.advance(&mut term, "abcd中".as_bytes());
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[1P");
+    assert_wide_invariants(term.visible_row(0));
+    assert_eq!(row_text(term.visible_row(0)), "acd");
+    for (col, cell) in term.visible_row(0).iter().enumerate() {
+        assert!(!cell.is_wrapped(), "unexpected CELL_WRAP at col {col}");
+        assert!(!cell.is_wide_spacer(), "unexpected orphan spacer at col {col}");
+    }
+
+    // Case 4: CSI P (DCH) on regular soft-wrapped row must strip CELL_WRAP before shifting left.
+    let mut term = Terminal::new(5, 3);
+    parser.advance(&mut term, b"abcdeF");
+    assert!(term.visible_row(0)[4].is_wrapped());
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[1P");
+    assert_eq!(row_text(term.visible_row(0)), "acde");
+    for (col, cell) in term.visible_row(0).iter().enumerate() {
+        assert!(
+            !cell.is_wrapped(),
+            "CELL_WRAP must not shift inward to col {col}"
+        );
+    }
+}
+
+#[test]
+fn scroll_display_isize_min_does_not_overflow_and_osc_title_updates_propagate_resets() {
+    // L1: scroll_display(isize::MIN) must not panic in debug mode and must clamp to 0.
+    let mut term = Terminal::with_config(12, 3, DEFAULT_FG, DEFAULT_BG, 10);
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut term, b"L1\r\nL2\r\nL3\r\nL4\r\nL5");
+    assert!(term.scroll_display(2));
+    assert_eq!(term.display_offset, 2);
+    assert!(term.scroll_display(isize::MIN));
+    assert_eq!(term.display_offset, 0);
+    assert!(!term.scroll_display(isize::MIN));
+
+    // L3: take_osc_title_update distinguishes unchanged (None), set (Some(Some(_))),
+    // and cleared via empty OSC 0/2 or ESC c (Some(None)).
+    let mut title_term = Terminal::new(20, 4);
+    assert_eq!(title_term.take_osc_title_update(), None);
+
+    parser.advance(&mut title_term, b"\x1b]0;shell\x07");
+    assert_eq!(
+        title_term.take_osc_title_update(),
+        Some(Some("shell".to_string()))
+    );
+    assert_eq!(title_term.take_osc_title_update(), None);
+
+    // Empty OSC 0 clears title and reports Some(None).
+    parser.advance(&mut title_term, b"\x1b]0;\x07");
+    assert_eq!(title_term.osc_title, None);
+    assert_eq!(title_term.take_osc_title_update(), Some(None));
+    assert_eq!(title_term.take_osc_title_update(), None);
+
+    // Set via OSC 2, then clear via whitespace-only OSC 2.
+    parser.advance(&mut title_term, b"\x1b]2;editor\x1b\\");
+    assert_eq!(
+        title_term.take_osc_title_update(),
+        Some(Some("editor".to_string()))
+    );
+    parser.advance(&mut title_term, b"\x1b]2;   \x1b\\");
+    assert_eq!(title_term.osc_title, None);
+    assert_eq!(title_term.take_osc_title_update(), Some(None));
+    assert_eq!(title_term.take_osc_title_update(), None);
+
+    // Set via OSC 0, then reset via ESC c -> reports Some(None).
+    parser.advance(&mut title_term, b"\x1b]0;before-ris\x07");
+    assert_eq!(
+        title_term.take_osc_title_update(),
+        Some(Some("before-ris".to_string()))
+    );
+    parser.advance(&mut title_term, b"\x1bc");
+    assert_eq!(title_term.osc_title, None);
+    assert_eq!(title_term.take_osc_title_update(), Some(None));
+    assert_eq!(title_term.take_osc_title_update(), None);
+}

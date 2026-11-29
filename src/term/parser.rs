@@ -133,7 +133,7 @@ impl BoundedVteParser {
                     let rest = &bytes[pos..];
                     if let Some(rel) = rest
                         .iter()
-                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B | 0x9C))
+                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B))
                     {
                         let b = rest[rel];
                         pos += rel + 1;
@@ -288,7 +288,6 @@ mod tests {
         let terminators: &[(&str, &[u8])] = &[
             ("BEL", b"\x07"),
             ("ST", b"\x1b\\"),
-            ("C1_ST", b"\x9c"),
             ("CAN", b"\x18"),
             ("SUB", b"\x1a"),
         ];
@@ -422,5 +421,47 @@ mod tests {
         feed_chunks(&mut parser, &mut term, &bypass, 13);
         assert_eq!(term.osc_title, None);
         assert_eq!(row_text(term.visible_row(0)), "ZSAFE");
+    }
+
+    #[test]
+    fn oversized_osc_utf8_0x9c_stays_discarded_until_7bit_terminator() {
+        // UTF-8 sequences containing continuation byte 0x9C:
+        // `“` = E2 80 9C, `Ü` = C3 9C, `М` = D0 9C.
+        let utf8_with_9c = "“ÜМLEAKED_IF_TERMINATED";
+        assert!(utf8_with_9c.as_bytes().contains(&0x9C));
+
+        for &(label, terminator) in &[("BEL", b"\x07" as &[u8]), ("ST", b"\x1b\\")] {
+            let mut term = Terminal::new(32, 4);
+            let mut parser = BoundedVteParser::new();
+
+            // Push past MAX_OSC_BYTES so parser enters DropOsc, then emit UTF-8 0x9C bytes
+            // and trailing text before the real 7-bit terminator.
+            let mut prefix = b"\x1b]0;".to_vec();
+            prefix.resize(prefix.len() + MAX_OSC_BYTES + 16, b'A');
+            parser.advance(&mut term, &prefix);
+            assert_eq!(
+                parser.state,
+                State::DropOsc { esc_seen: false },
+                "must be in DropOsc before 0x9C ({label})"
+            );
+
+            // Feed UTF-8 chars containing 0x9C; parser MUST stay in DropOsc and print nothing.
+            feed_chunks(&mut parser, &mut term, utf8_with_9c.as_bytes(), 3);
+            assert_eq!(
+                parser.state,
+                State::DropOsc { esc_seen: false },
+                "0x9C must NOT exit DropOsc ({label})"
+            );
+            assert_eq!(row_text(term.visible_row(0)), "", "must not leak text ({label})");
+            assert_eq!(term.osc_title, None);
+
+            // Real 7-bit terminator exits DropOsc and resumes normal ground output.
+            let mut tail = terminator.to_vec();
+            tail.extend_from_slice(b"CLEAN");
+            feed_chunks(&mut parser, &mut term, &tail, 1);
+            assert_eq!(parser.state, State::Ground, "must resume Ground ({label})");
+            assert_eq!(term.osc_title, None);
+            assert_eq!(row_text(term.visible_row(0)), "CLEAN");
+        }
     }
 }

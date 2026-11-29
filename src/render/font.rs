@@ -319,20 +319,37 @@ fn blit_glyph(
     if glyph.width == 0 || glyph.height == 0 {
         return;
     }
-    let x0 = cell_x as isize + glyph.xmin as isize;
-    let y0 = cell_y as isize + baseline - glyph.height as isize - glyph.ymin as isize;
+    let x0 = (cell_x as isize).saturating_add(glyph.xmin as isize);
+    let y0 = (cell_y as isize)
+        .saturating_add(baseline)
+        .saturating_sub(glyph.height as isize)
+        .saturating_sub(glyph.ymin as isize);
 
     if style.italic {
         canvas.blend_bitmap_italic(x0, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
         if style.bold {
             let dx = style.bold_dx.max(1) as isize;
-            canvas.blend_bitmap_italic(x0 + dx, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+            canvas.blend_bitmap_italic(
+                x0.saturating_add(dx),
+                y0,
+                glyph.width,
+                glyph.height,
+                &glyph.bitmap,
+                fg,
+            );
         }
     } else {
         canvas.blend_bitmap(x0, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
         if style.bold {
             let dx = style.bold_dx.max(1) as isize;
-            canvas.blend_bitmap(x0 + dx, y0, glyph.width, glyph.height, &glyph.bitmap, fg);
+            canvas.blend_bitmap(
+                x0.saturating_add(dx),
+                y0,
+                glyph.width,
+                glyph.height,
+                &glyph.bitmap,
+                fg,
+            );
         }
     }
 }
@@ -348,6 +365,9 @@ fn ensure_primary_face<'a, 'b>(
 }
 
 fn compute_face_metrics(font_bytes: &[u8], px: f32) -> (usize, usize, isize) {
+    if !px.is_finite() || px <= 0.0 {
+        return (9, 18, 14);
+    }
     let Ok(face) = Face::parse(font_bytes, 0) else {
         return (9, 18, 14);
     };
@@ -365,8 +385,9 @@ fn compute_face_metrics(font_bytes: &[u8], px: f32) -> (usize, usize, isize) {
     let descent = face.descender() as f32 * scale;
     let gap = face.line_gap() as f32 * scale;
     let cell_h = ((ascent - descent + gap).ceil().max(px) as usize).clamp(8, 512);
+    let baseline = (ascent.ceil() as isize).clamp(0, cell_h as isize);
 
-    (cell_w, cell_h, ascent.ceil() as isize)
+    (cell_w, cell_h, baseline)
 }
 
 fn rasterize_uncached(
@@ -581,12 +602,68 @@ mod tests {
         let renderer = FontRenderer::new(16.0).expect("init font");
         let bytes = renderer.primary.as_bytes();
 
-        let (tiny_w, tiny_h, _) = compute_face_metrics(bytes, 0.1);
+        let (tiny_w, tiny_h, tiny_base) = compute_face_metrics(bytes, 0.1);
         assert_eq!(tiny_w, 4);
         assert_eq!(tiny_h, 8);
+        assert!((0..=tiny_h as isize).contains(&tiny_base));
 
-        let (huge_w, huge_h, _) = compute_face_metrics(bytes, 10_000.0);
+        let (huge_w, huge_h, huge_base) = compute_face_metrics(bytes, 10_000.0);
         assert_eq!(huge_w, 512);
         assert_eq!(huge_h, 512);
+        assert!(
+            (0..=huge_h as isize).contains(&huge_base),
+            "baseline must be clamped within 0..=cell_h, got {huge_base}"
+        );
+
+        let (max_w, max_h, max_base) = compute_face_metrics(bytes, f32::MAX);
+        assert_eq!(max_w, 512);
+        assert_eq!(max_h, 512);
+        assert!((0..=max_h as isize).contains(&max_base));
+    }
+
+    #[test]
+    fn compute_face_metrics_rejects_non_finite_and_non_positive_px() {
+        let renderer = FontRenderer::new(16.0).expect("init font");
+        let bytes = renderer.primary.as_bytes();
+
+        for bad_px in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            assert_eq!(
+                compute_face_metrics(bytes, bad_px),
+                (9, 18, 14),
+                "expected fallback metrics for px={bad_px}"
+            );
+        }
+    }
+
+    #[test]
+    fn blit_glyph_saturates_extreme_coordinates_without_panic() {
+        let mut raw = vec![0u8; 8 * 8 * 4];
+        let mut canvas = Canvas::new(&mut raw, 8, 8);
+        let glyph = RasterizedGlyph {
+            xmin: i32::MAX,
+            ymin: i32::MIN,
+            width: 2,
+            height: 2,
+            bitmap: vec![255u8; 4].into_boxed_slice(),
+        };
+        let style = GlyphStyle {
+            bold: true,
+            italic: true,
+            bold_dx: usize::MAX / 2,
+        };
+        blit_glyph(&mut canvas, isize::MAX as usize, isize::MAX as usize, isize::MAX, &glyph, Rgb(255, 255, 255), style);
+        blit_glyph(
+            &mut canvas,
+            isize::MAX as usize,
+            0,
+            isize::MIN,
+            &glyph,
+            Rgb(255, 255, 255),
+            GlyphStyle {
+                bold: true,
+                italic: false,
+                bold_dx: 2,
+            },
+        );
     }
 }

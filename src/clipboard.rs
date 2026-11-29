@@ -128,7 +128,7 @@ pub fn word_bounds_at(chars: &[char], col: usize) -> (usize, usize) {
 /// complete 4-character quartets with valid padding (`=` only in the final 1 or 2 positions
 /// of the final quartet) and zeroed trailing pad bits.
 pub fn decode_base64_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() / 4 * 3).min(max_bytes));
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3).min(max_bytes));
     let mut buf = [0u8; 4];
     let mut data_len = 0usize;
     let mut pad_len = 0usize;

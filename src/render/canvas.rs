@@ -28,14 +28,18 @@ impl<'a> Canvas<'a> {
     /// Draws a solid axis-aligned rectangle using contiguous row slice fills.
     #[inline]
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
+        if self.width == 0 {
+            return;
+        }
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        let eff_height = self.height.min(pixels.len() / self.width);
         let x_end = x.saturating_add(w).min(self.width);
-        let y_end = y.saturating_add(h).min(self.height);
+        let y_end = y.saturating_add(h).min(eff_height);
         if x >= x_end || y >= y_end {
             return;
         }
 
         let px = color.to_argb8888().to_le_bytes();
-        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
         if x == 0 && x_end == self.width {
             pixels[y * self.width..y_end * self.width].fill(px);
             return;
@@ -56,22 +60,23 @@ impl<'a> Canvas<'a> {
         color: Rgb,
         alpha: u8,
     ) {
-        if alpha == 0 {
+        if alpha == 0 || self.width == 0 {
             return;
         }
         if alpha == 255 {
             self.fill_rect(x, y, w, h, color);
             return;
         }
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        let eff_height = self.height.min(pixels.len() / self.width);
         let x_end = x.saturating_add(w).min(self.width);
-        let y_end = y.saturating_add(h).min(self.height);
+        let y_end = y.saturating_add(h).min(eff_height);
         if x >= x_end || y >= y_end {
             return;
         }
 
         let a = alpha as u32;
         let inv = 255 - a;
-        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
         for py in y..y_end {
             let row_start = py * self.width;
             for dst in &mut pixels[row_start + x..row_start + x_end] {
@@ -220,7 +225,7 @@ impl<'a> Canvas<'a> {
 
         for row in row_start..row_end {
             let shift = (half_h - row as isize) >> 2;
-            let row_x0 = x0 + shift;
+            let row_x0 = x0.saturating_add(shift);
             let col_start = row_x0.saturating_neg().max(0) as usize;
             let col_end = (width as isize)
                 .saturating_sub(row_x0)
@@ -338,5 +343,35 @@ mod tests {
             let idx = (ey * 16 + x) * 4;
             assert_eq!(&canvas.bytes[idx..idx + 4], &red_px, "wave mismatch at x={x}, y={ey}");
         }
+    }
+
+    #[test]
+    fn fill_rect_and_alpha_never_panic_on_undersized_or_zero_width_canvas() {
+        // Backing buffer only holds 8x2 pixels, while Canvas claims 8x8.
+        let mut raw = vec![0u8; 8 * 2 * 4];
+        let mut canvas = Canvas::new(&mut raw, 8, 8);
+        let white = Rgb(0xFF, 0xFF, 0xFF);
+
+        // Full-width fast path & partial-width path must clamp to 2 available rows.
+        canvas.fill_rect(0, 0, 8, 8, white);
+        canvas.fill_rect(2, 0, 4, 8, Rgb(0x10, 0x20, 0x30));
+        canvas.fill_rect(0, 4, 8, 4, white);
+        canvas.fill_rect_alpha(0, 0, 8, 8, white, 128);
+        canvas.fill_rect_alpha(0, 5, 8, 3, white, 128);
+
+        // Zero-width canvas must return cleanly without dividing by zero.
+        let mut zero_canvas = Canvas::new(&mut raw, 0, 8);
+        zero_canvas.fill_rect(0, 0, 4, 4, white);
+        zero_canvas.fill_rect_alpha(0, 0, 4, 4, white, 128);
+    }
+
+    #[test]
+    fn blend_bitmap_italic_saturates_extreme_x0_without_overflow() {
+        let mut raw = vec![0u8; 8 * 8 * 4];
+        let mut canvas = Canvas::new(&mut raw, 8, 8);
+        let mask = [255u8; 8];
+        let white = Rgb(0xFF, 0xFF, 0xFF);
+        canvas.blend_bitmap_italic(isize::MAX, 0, 1, 8, &mask, white);
+        canvas.blend_bitmap_italic(isize::MIN, 0, 1, 8, &mask, white);
     }
 }

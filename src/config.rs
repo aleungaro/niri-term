@@ -77,15 +77,21 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns `$XDG_CONFIG_HOME/niri-term/config` or `~/.config/niri-term/config`.
+/// Returns `$XDG_CONFIG_HOME/niri-term/config` (when absolute) or `~/.config/niri-term/config`.
 pub fn default_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+    let xdg = env::var("XDG_CONFIG_HOME").ok();
+    let home = env::var("HOME").ok();
+    default_config_path_from(xdg.as_deref(), home.as_deref())
+}
+
+fn default_config_path_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg {
         let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
             return Some(PathBuf::from(trimmed).join("niri-term").join("config"));
         }
     }
-    let home = env::var("HOME").ok()?;
+    let home = home?;
     if home.trim().is_empty() {
         return None;
     }
@@ -138,11 +144,11 @@ fn load_optional_config_file(path: &Path) -> Result<AppConfig, String> {
 }
 
 fn read_bounded_config(path: &Path) -> Result<String, ReadConfigError> {
-    // Open non-blockingly first and inspect `fstat` on the open FD + bounded `take` read
-    // (prevents TOCTOU and avoids hangs if `path` points to a FIFO or blocking device).
+    // Open non-blockingly first (`O_NONBLOCK | O_CLOEXEC | O_NOCTTY`) and inspect `fstat` on the
+    // open FD + bounded `take` read (prevents TOCTOU, controlling-TTY acquisition, and FIFO hangs).
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
         .open(path)
         .map_err(ReadConfigError::Io)?;
     let meta = file.metadata().map_err(ReadConfigError::Io)?;
@@ -600,5 +606,23 @@ mod tests {
             err.contains("not a regular file"),
             "expected non-regular file message for FIFO, got: {err}"
         );
+    }
+
+    #[test]
+    fn default_config_path_requires_absolute_xdg_config_home() {
+        assert_eq!(
+            default_config_path_from(Some("/etc/xdg/custom"), Some("/home/alice")),
+            Some(PathBuf::from("/etc/xdg/custom/niri-term/config"))
+        );
+
+        for rel in ["./evil", "relative/dir", "../escape", "   ", ""] {
+            assert_eq!(
+                default_config_path_from(Some(rel), Some("/home/alice")),
+                Some(PathBuf::from("/home/alice/.config/niri-term/config")),
+                "expected relative/empty XDG_CONFIG_HOME '{rel}' to fall back to $HOME/.config"
+            );
+        }
+
+        assert_eq!(default_config_path_from(Some("./evil"), None), None);
     }
 }

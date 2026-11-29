@@ -20,6 +20,10 @@ pub const MAX_ROWS: usize = 512;
 /// Per-PTY-read-batch character repetition budget for `CSI b` (REP) DoS protection.
 pub(crate) const DEFAULT_REP_BUDGET: usize = 65_536;
 
+/// Per-PTY-read-batch cell operation budget for bulk grid mutations (`CSI J`,
+/// `ESC c`, alt-screen switches, and scrolling) to prevent CPU-amplification DoS.
+pub(crate) const DEFAULT_GRID_OP_BUDGET: usize = 8 * 1024 * 1024;
+
 #[cfg(test)]
 pub const DEFAULT_MAX_SCROLLBACK: usize = 3_000;
 
@@ -273,6 +277,9 @@ pub struct Terminal {
     pub(crate) wrap_next: bool,
     pub(crate) last_char: Option<char>,
     pub(crate) rep_budget: usize,
+    pub(crate) grid_op_budget: usize,
+    pub(crate) clean_reset: bool,
+    pub(crate) osc_title_dirty: bool,
     pub(crate) pen: Pen,
     pub(crate) charset_g0: Charset,
     pub(crate) charset_g1: Charset,
@@ -283,6 +290,7 @@ pub struct Terminal {
     dirty_rows: [u64; 4],
     all_dirty: bool,
     alt_screen: Option<SavedScreen>,
+    alt_cells_cache: Option<Vec<Cell>>,
 }
 
 impl Terminal {
@@ -352,6 +360,9 @@ impl Terminal {
             wrap_next: false,
             last_char: None,
             rep_budget: DEFAULT_REP_BUDGET,
+            grid_op_budget: DEFAULT_GRID_OP_BUDGET,
+            clean_reset: false,
+            osc_title_dirty: false,
             pen: init_pen,
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
@@ -362,6 +373,7 @@ impl Terminal {
             dirty_rows: [0; 4],
             all_dirty: true,
             alt_screen: None,
+            alt_cells_cache: None,
         }
     }
 
@@ -387,16 +399,50 @@ impl Terminal {
 
     pub fn reset_read_budget(&mut self) {
         self.rep_budget = DEFAULT_REP_BUDGET;
+        self.grid_op_budget = DEFAULT_GRID_OP_BUDGET;
+    }
+
+    #[inline]
+    pub fn is_read_budget_exhausted(&self) -> bool {
+        self.grid_op_budget == 0
+    }
+
+    #[inline]
+    pub(crate) fn consume_grid_budget(&mut self, cells: usize) -> bool {
+        if self.grid_op_budget == 0 {
+            return false;
+        }
+        self.grid_op_budget = self.grid_op_budget.saturating_sub(cells.max(1));
+        true
+    }
+
+    /// Returns `Some(Some(title))` on non-empty OSC 0/2, `Some(None)` on empty OSC 0/2
+    /// or `ESC c` reset, and `None` when the OSC title has not changed since the last poll.
+    pub fn take_osc_title_update(&mut self) -> Option<Option<String>> {
+        if self.osc_title_dirty {
+            self.osc_title_dirty = false;
+            Some(self.osc_title.clone())
+        } else {
+            None
+        }
     }
 
     /// Resets terminal state in place for `ESC c` (RIS) without reallocating `self.cells`.
     pub(crate) fn reset_in_place(&mut self) {
+        if self.clean_reset {
+            return;
+        }
+        if !self.consume_grid_budget(self.cells.len()) {
+            return;
+        }
         let empty = Cell::empty(self.default_fg, self.default_bg);
         let init_pen = Pen::with_colors(self.default_fg, self.default_bg);
 
         self.cells.fill(empty);
         self.scrollback.clear();
-        self.alt_screen = None;
+        if let Some(saved) = self.alt_screen.take() {
+            self.alt_cells_cache = Some(saved.cells);
+        }
         self.grid_top = 0;
         self.display_offset = 0;
 
@@ -414,6 +460,7 @@ impl Terminal {
         self.auto_wrap = true;
         self.origin_mode = false;
         self.osc_title = None;
+        self.osc_title_dirty = true;
         self.pending_reply.clear();
         self.pending_clipboard = None;
         self.bell_rung = false;
@@ -438,6 +485,7 @@ impl Terminal {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.dirty_rows = [0; 4];
+        self.clean_reset = true;
         self.mark_all_dirty();
     }
 
@@ -451,6 +499,9 @@ impl Terminal {
 
     pub fn set_selection(&mut self, selection: Option<Selection>) {
         if self.selection != selection {
+            if selection.is_some() {
+                self.clean_reset = false;
+            }
             self.selection = selection;
             self.mark_all_dirty();
         }
@@ -662,15 +713,20 @@ impl Terminal {
             saved.cursor_y = saved.cursor_y.min(new_rows - 1);
         }
 
+        self.clean_reset = false;
         self.mark_all_dirty();
     }
 
     pub(crate) fn scroll_up(&mut self, top: usize, bottom: usize, count: usize) {
-        if top > bottom || bottom >= self.rows {
+        if top > bottom || bottom >= self.rows || count == 0 {
             return;
         }
         let region_rows = bottom - top + 1;
         let count = count.min(region_rows);
+        if !self.consume_grid_budget(count.saturating_mul(self.cols)) {
+            return;
+        }
+        self.clean_reset = false;
         let blank = self.blank_cell();
 
         // Fast O(1) circular ring rotation for full-screen scrolling (zero full-grid memmove).
@@ -708,11 +764,15 @@ impl Terminal {
     }
 
     pub(crate) fn scroll_down(&mut self, top: usize, bottom: usize, count: usize) {
-        if top > bottom || bottom >= self.rows {
+        if top > bottom || bottom >= self.rows || count == 0 {
             return;
         }
         let region_rows = bottom - top + 1;
         let count = count.min(region_rows);
+        if !self.consume_grid_budget(count.saturating_mul(self.cols)) {
+            return;
+        }
+        self.clean_reset = false;
         let blank = self.blank_cell();
 
         if top == 0 && bottom + 1 == self.rows {
@@ -746,6 +806,7 @@ impl Terminal {
             self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
         } else if self.cursor_y + 1 < self.rows {
             self.cursor_y += 1;
+            self.clean_reset = false;
             self.mark_live_row_dirty(old_y);
             self.mark_live_row_dirty(self.cursor_y);
         }
@@ -757,6 +818,7 @@ impl Terminal {
             self.scroll_down(self.scroll_top, self.scroll_bottom, 1);
         } else if self.cursor_y > 0 {
             self.cursor_y -= 1;
+            self.clean_reset = false;
             self.mark_live_row_dirty(old_y);
             self.mark_live_row_dirty(self.cursor_y);
         }
@@ -764,15 +826,25 @@ impl Terminal {
 
     pub(crate) fn enter_alt_screen(&mut self) {
         if self.alt_screen.is_none() {
+            if !self.consume_grid_budget(self.cells.len()) {
+                return;
+            }
+            self.clean_reset = false;
             self.flatten_ring();
             let cell_count = self
                 .cols
                 .checked_mul(self.rows)
                 .unwrap_or(MAX_COLS * MAX_ROWS);
-            let saved = std::mem::replace(
-                &mut self.cells,
-                vec![Cell::empty(self.default_fg, self.default_bg); cell_count],
-            );
+            let empty = Cell::empty(self.default_fg, self.default_bg);
+            let alt_cells = match self.alt_cells_cache.take() {
+                Some(mut cached) => {
+                    cached.clear();
+                    cached.resize(cell_count, empty);
+                    cached
+                }
+                None => vec![empty; cell_count],
+            };
+            let saved = std::mem::replace(&mut self.cells, alt_cells);
             self.alt_screen = Some(SavedScreen {
                 cells: saved,
                 cursor_x: self.cursor_x,
@@ -799,7 +871,9 @@ impl Terminal {
 
     pub(crate) fn leave_alt_screen(&mut self) {
         if let Some(saved) = self.alt_screen.take() {
-            self.cells = saved.cells;
+            self.clean_reset = false;
+            let old_alt = std::mem::replace(&mut self.cells, saved.cells);
+            self.alt_cells_cache = Some(old_alt);
             self.grid_top = 0;
             self.selection = None;
             self.display_offset = 0;

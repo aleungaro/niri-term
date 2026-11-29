@@ -10,6 +10,27 @@ use crate::term::color::Rgb;
 
 pub const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CLI_IDENTITY_CHARS: usize = 128;
+
+const fn is_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn sanitize_cli_identity(raw: &str, empty_err: impl FnOnce() -> String) -> Result<String, String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() && !is_bidi_override(c))
+        .take(MAX_CLI_IDENTITY_CHARS)
+        .collect();
+    if clean.is_empty() {
+        return Err(empty_err());
+    }
+    Ok(clean)
+}
 
 #[derive(Debug, PartialEq)]
 pub enum CliOutcome {
@@ -166,19 +187,17 @@ where
                 let val = iter
                     .next()
                     .ok_or_else(|| format!("option '{arg}' requires a <TITLE> value"))?;
-                if val.is_empty() {
-                    return Err(format!("option '{arg}' title cannot be empty"));
-                }
-                cfg.title = Some(val.to_string());
+                cfg.title = Some(sanitize_cli_identity(val, || {
+                    format!("option '{arg}' title cannot be empty")
+                })?);
             }
             "--app-id" | "--class" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| format!("option '{arg}' requires an <ID> value"))?;
-                if val.is_empty() {
-                    return Err(format!("option '{arg}' value cannot be empty"));
-                }
-                cfg.app_id = Some(val.to_string());
+                cfg.app_id = Some(sanitize_cli_identity(val, || {
+                    format!("option '{arg}' value cannot be empty")
+                })?);
             }
             "--no-topbar" => {
                 cfg.topbar = false;
@@ -223,18 +242,16 @@ where
                     .strip_prefix("--title=")
                     .or_else(|| arg.strip_prefix("-t="))
                 {
-                    if val.is_empty() {
-                        return Err("window title cannot be empty".to_string());
-                    }
-                    cfg.title = Some(val.to_string());
+                    cfg.title = Some(sanitize_cli_identity(val, || {
+                        "window title cannot be empty".to_string()
+                    })?);
                 } else if let Some(val) = arg
                     .strip_prefix("--app-id=")
                     .or_else(|| arg.strip_prefix("--class="))
                 {
-                    if val.is_empty() {
-                        return Err("app-id value cannot be empty".to_string());
-                    }
-                    cfg.app_id = Some(val.to_string());
+                    cfg.app_id = Some(sanitize_cli_identity(val, || {
+                        "app-id value cannot be empty".to_string()
+                    })?);
                 } else {
                     return Err(format!("unrecognized option '{arg}'"));
                 }
@@ -464,5 +481,38 @@ mod tests {
         assert!(parse_args_with_options(["--title="], false, None).is_err());
         assert!(parse_args_with_options(["--app-id"], false, None).is_err());
         assert!(parse_args_with_options(["--class="], false, None).is_err());
+        assert!(parse_args_with_options(["-t", "\x1b\x07\u{202E}\0  "], false, None).is_err());
+        assert!(parse_args_with_options(["--app-id", "\x00\x1b\u{2066}\r\n"], false, None).is_err());
+    }
+
+    #[test]
+    fn sanitizes_and_caps_cli_title_and_app_id() {
+        let dirty_title = " \x1b]0;Dev\x07\u{202E}Shell\0\r\n ";
+        let dirty_app_id = "\u{2066}niri\x00-term\x1b\u{200F}";
+        let out = parse_args_with_options(
+            ["-t", dirty_title, "--app-id", dirty_app_id],
+            false,
+            None,
+        )
+        .expect("parse dirty title and app-id");
+        match out {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.title.as_deref(), Some("]0;DevShell"));
+                assert_eq!(cfg.app_id.as_deref(), Some("niri-term"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let long_title = format!("--title={}", "T".repeat(200));
+        let long_class = format!("--class={}", "C".repeat(200));
+        let out_long = parse_args_with_options([long_title, long_class], false, None)
+            .expect("parse overlong title and class");
+        match out_long {
+            CliOutcome::Run(cfg) => {
+                assert_eq!(cfg.title.as_deref().map(|s| s.chars().count()), Some(128));
+                assert_eq!(cfg.app_id.as_deref().map(|s| s.chars().count()), Some(128));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

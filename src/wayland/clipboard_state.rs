@@ -150,13 +150,13 @@ impl WaylandClipboard {
         conn: &Connection,
         serial: u32,
     ) {
-        self.owned_bytes = Some(Arc::from(text.into_bytes()));
         let (Some(mgr), Some(device)) = (&self.manager, &self.device) else {
             return;
         };
 
         let source = mgr.create_copy_paste_source(qh, CLIPBOARD_MIMES);
         source.set_selection(device, serial);
+        self.owned_bytes = Some(Arc::from(text.into_bytes()));
         self.source = Some(source);
         let _ = conn.flush();
     }
@@ -169,13 +169,13 @@ impl WaylandClipboard {
         conn: &Connection,
         serial: u32,
     ) {
-        self.primary_owned_bytes = Some(Arc::from(text.into_bytes()));
         let (Some(mgr), Some(device)) = (&self.primary_manager, &self.primary_device) else {
             return;
         };
 
         let source = mgr.create_selection_source(qh, CLIPBOARD_MIMES);
         source.set_selection(device, serial);
+        self.primary_owned_bytes = Some(Arc::from(text.into_bytes()));
         self.primary_source = Some(source);
         let _ = conn.flush();
     }
@@ -308,14 +308,15 @@ impl WaylandClipboard {
         conn: &Connection,
         loop_handle: &LoopHandle<'static, App>,
     ) -> Option<String> {
+        // Cancel any previous in-flight paste pipe before taking the local fast path
+        // so a slow external peer cannot inject stale text after a newer paste request.
+        self.cancel_active_paste(loop_handle);
+
         if self.source.is_some() {
             if let Some(ref bytes) = self.owned_bytes {
                 return Some(String::from_utf8_lossy(bytes).into_owned());
             }
         }
-
-        // Cancel any previous in-flight paste pipe (e.g. from key repeat) to prevent FD leaks.
-        self.cancel_active_paste(loop_handle);
 
         let offer = self.device.as_ref()?.data().selection_offer()?;
         let mime = offer.with_mime_types(|offered| pick_preferred_mime(offered))?;
@@ -333,6 +334,8 @@ impl WaylandClipboard {
         conn: &Connection,
         loop_handle: &LoopHandle<'static, App>,
     ) -> Option<String> {
+        self.cancel_active_paste(loop_handle);
+
         if self.primary_manager.is_none() || self.primary_device.is_none() {
             return self.request_paste(conn, loop_handle);
         }
@@ -342,8 +345,6 @@ impl WaylandClipboard {
                 return Some(String::from_utf8_lossy(bytes).into_owned());
             }
         }
-
-        self.cancel_active_paste(loop_handle);
 
         let offer = self.primary_device.as_ref()?.data().selection_offer()?;
         let mime = offer.with_mime_types(|offered| pick_preferred_mime(offered))?;

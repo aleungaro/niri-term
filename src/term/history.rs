@@ -141,7 +141,7 @@ impl Terminal {
         let next = if delta_lines >= 0 {
             self.display_offset.saturating_add(delta_lines as usize).min(max_off)
         } else {
-            self.display_offset.saturating_sub((-delta_lines) as usize)
+            self.display_offset.saturating_sub(delta_lines.unsigned_abs())
         };
         if next != self.display_offset {
             self.display_offset = next;

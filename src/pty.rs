@@ -435,7 +435,7 @@ pub fn sanitize_label(raw: &str) -> String {
 const fn is_bidi_override(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
     )
 }
 
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn strips_control_and_bidi_override_characters() {
-        let spoofed = " \x1b]0;evil\x07\u{202E}mivn\r\n ";
+        let spoofed = " \x1b]0;evil\x07\u{061C}\u{202E}mivn\r\n ";
         assert_eq!(sanitize_label(spoofed), "]0;evilmivn");
     }
 

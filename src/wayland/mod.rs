@@ -55,7 +55,7 @@ use crate::render::{
     render_frame,
     topbar::{TopbarTracker, topbar_height_phys},
 };
-use crate::term::{BoundedVteParser, MouseMode, Terminal};
+use crate::term::{BoundedVteParser, MAX_COLS, MAX_ROWS, MouseMode, Terminal};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
@@ -84,6 +84,12 @@ const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_PTY_READ_BYTES: usize = 256 * 1024;
 /// Maximum queued outbound bytes waiting for PTY writability (2 MiB cap).
 const MAX_PTY_WRITE_QUEUE: usize = 2 * 1024 * 1024;
+/// Maximum PTY write-queue occupancy allowed for automated terminal replies (DA/DSR/DECRQM)
+/// so a child that stops draining stdin can never starve interactive `Ctrl+C` input.
+const MAX_AUTOMATED_REPLY_QUEUE: usize = 64 * 1024;
+const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+const BRACKETED_PASTE_OVERHEAD: usize = BRACKETED_PASTE_START.len() + BRACKETED_PASTE_END.len();
 
 const fn interest_eq(a: Interest, b: Interest) -> bool {
     a.readable == b.readable && a.writable == b.writable
@@ -127,6 +133,93 @@ pub fn physical_dimensions(logical_w: u32, logical_h: u32, scale_120: u32) -> (u
         }
     }
     (w, h)
+}
+
+/// Computes physical buffer dimensions for a surface, rounding down to multiples of the integer
+/// `wl_surface.set_buffer_scale` factor when `wp_viewporter` is unavailable so compositors never
+/// raise `wl_surface::error::invalid_size`.
+pub fn physical_dimensions_for_surface(
+    logical_w: u32,
+    logical_h: u32,
+    scale_120: u32,
+    has_viewport: bool,
+) -> (u32, u32) {
+    let (mut w, mut h) = physical_dimensions(logical_w, logical_h, scale_120);
+    if !has_viewport {
+        let int_scale = (scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120) / 120)
+            .clamp(1, MAX_SCALE_FACTOR as u32);
+        if w > 0 {
+            w = (w / int_scale).max(1) * int_scale;
+        }
+        if h > 0 {
+            h = (h / int_scale).max(1) * int_scale;
+        }
+    }
+    (w, h)
+}
+
+fn truncate_utf8_prefix(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => {
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &bytes[..end]
+        }
+        Err(_) => {
+            let mut end = max_bytes;
+            while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+            }
+            &bytes[..end]
+        }
+    }
+}
+
+/// Fits a formatted paste payload into `available` remaining bytes of `pty_write_queue`,
+/// truncating inner text on a valid UTF-8 boundary before bracketed-paste framing so
+/// the closing `\x1b[201~` terminator is never clipped by the queue cap.
+fn fit_paste_payload_to_budget(
+    payload: Vec<u8>,
+    bracketed_paste: bool,
+    available: usize,
+) -> Option<Vec<u8>> {
+    if payload.is_empty() {
+        return None;
+    }
+    if payload.len() <= available {
+        return Some(payload);
+    }
+    if bracketed_paste {
+        if available <= BRACKETED_PASTE_OVERHEAD {
+            return None;
+        }
+        let inner = payload
+            .strip_prefix(BRACKETED_PASTE_START)
+            .and_then(|rest| rest.strip_suffix(BRACKETED_PASTE_END))?;
+        let truncated = truncate_utf8_prefix(inner, available - BRACKETED_PASTE_OVERHEAD);
+        if truncated.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(BRACKETED_PASTE_OVERHEAD + truncated.len());
+        out.extend_from_slice(BRACKETED_PASTE_START);
+        out.extend_from_slice(truncated);
+        out.extend_from_slice(BRACKETED_PASTE_END);
+        Some(out)
+    } else {
+        if available == 0 {
+            return None;
+        }
+        let truncated = truncate_utf8_prefix(&payload, available);
+        if truncated.is_empty() {
+            return None;
+        }
+        Some(truncated.to_vec())
+    }
 }
 
 /// Level-triggered PTY event source whose read/write interest updates dynamically without `RefCell` panics.
@@ -257,8 +350,8 @@ impl App {
         let topbar_h = topbar_height_phys(show_topbar, MIN_SCALE_120);
         let usable_w = (INITIAL_WIDTH as usize).saturating_sub(padding_logical * 2);
         let usable_h = (INITIAL_HEIGHT as usize).saturating_sub(topbar_h + padding_logical * 2);
-        let cols = (usable_w / font.cell_width).max(2);
-        let rows = (usable_h / font.cell_height).max(1);
+        let cols = (usable_w / font.cell_width).clamp(2, MAX_COLS);
+        let rows = (usable_h / font.cell_height).clamp(1, MAX_ROWS);
         (cols, rows)
     }
 
@@ -337,6 +430,9 @@ impl App {
                     total_read += n;
                     self.parser.advance(&mut self.term, &buf[..n]);
                     self.dirty = true;
+                    if self.term.is_read_budget_exhausted() {
+                        break;
+                    }
                 }
                 Ok(None) => {
                     self.exit = true;
@@ -353,7 +449,9 @@ impl App {
 
         if !self.term.pending_reply.is_empty() {
             let reply = mem::take(&mut self.term.pending_reply);
-            self.write_pty(&reply);
+            if self.pty_write_queue.len().saturating_add(reply.len()) <= MAX_AUTOMATED_REPLY_QUEUE {
+                self.write_pty(&reply);
+            }
         }
 
         // DEC ?2026 synchronized output safety timer (one-shot, 0 idle wakeups).
@@ -379,10 +477,12 @@ impl App {
             self.update_cursor_shape(false);
         }
 
-        // OSC 52 clipboard write-only integration.
+        // OSC 52 clipboard write-only integration (only while focused with a valid input serial).
         if let Some(text) = self.term.take_pending_clipboard() {
-            self.clipboard
-                .copy(text, &self.qh, &self.conn, self.last_serial);
+            if self.focused && self.last_serial != 0 {
+                self.clipboard
+                    .copy(text, &self.qh, &self.conn, self.last_serial);
+            }
         }
 
         // BEL (0x07) one-shot visual indicator flash (120 ms, 0 idle wakeups).
@@ -390,10 +490,11 @@ impl App {
             self.trigger_bell();
         }
 
-        // OSC 0 / OSC 2 dynamic title.
-        if let Some(raw_title) = self.term.osc_title.take() {
-            let clean = sanitize_label(&raw_title);
-            let next = if clean.is_empty() { None } else { Some(clean) };
+        // OSC 0 / OSC 2 dynamic title (including explicit clear via empty title or RIS).
+        if let Some(next_title) = self.term.take_osc_title_update() {
+            let next = next_title
+                .map(|raw| sanitize_label(&raw))
+                .filter(|clean| !clean.is_empty());
             if self.osc_title != next {
                 self.osc_title = next;
                 self.sync_window_title();
@@ -600,7 +701,12 @@ impl App {
 
     pub(crate) fn update_grid_geometry(&mut self) {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
-        let (phys_w, phys_h) = physical_dimensions(self.logical_width, self.logical_height, scale_120);
+        let (phys_w, phys_h) = physical_dimensions_for_surface(
+            self.logical_width,
+            self.logical_height,
+            scale_120,
+            self.fractional_scale.viewport().is_some(),
+        );
         let phys_w = phys_w as usize;
         let phys_h = phys_h as usize;
         let pad = scale_logical_to_phys_usize(self.padding_logical, scale_120);
@@ -609,14 +715,14 @@ impl App {
         let usable_w = phys_w.saturating_sub(pad * 2);
         let usable_h = phys_h.saturating_sub(topbar_h + pad * 2);
 
-        let cols = (usable_w / self.font.cell_width).max(2);
-        let rows = (usable_h / self.font.cell_height).max(1);
+        let cols = (usable_w / self.font.cell_width).clamp(2, MAX_COLS);
+        let rows = (usable_h / self.font.cell_height).clamp(1, MAX_ROWS);
 
         if cols != self.term.cols || rows != self.term.rows {
             self.term.resize(cols, rows);
             self.pty.resize(
-                cols.min(u16::MAX as usize) as u16,
-                rows.min(u16::MAX as usize) as u16,
+                self.term.cols.min(u16::MAX as usize) as u16,
+                self.term.rows.min(u16::MAX as usize) as u16,
                 usable_w.min(u16::MAX as usize) as u16,
                 usable_h.min(u16::MAX as usize) as u16,
             );
@@ -708,10 +814,15 @@ impl App {
     }
 
     pub(crate) fn send_pasted_text(&mut self, text: &str) {
-        let payload = format_paste_payload(text, self.term.bracketed_paste);
-        if payload.is_empty() {
+        let available = MAX_PTY_WRITE_QUEUE.saturating_sub(self.pty_write_queue.len());
+        let bracketed = self.term.bracketed_paste;
+        let Some(payload) = fit_paste_payload_to_budget(
+            format_paste_payload(text, bracketed),
+            bracketed,
+            available,
+        ) else {
             return;
-        }
+        };
         if self.term.scroll_to_bottom() {
             self.dirty_topbar = true;
             self.dirty = true;
@@ -792,7 +903,12 @@ impl App {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let logical_w = self.logical_width.min(MAX_LOGICAL_DIM);
         let logical_h = self.logical_height.min(MAX_LOGICAL_DIM);
-        let (width, height) = physical_dimensions(logical_w, logical_h, scale_120);
+        let (width, height) = physical_dimensions_for_surface(
+            logical_w,
+            logical_h,
+            scale_120,
+            self.fractional_scale.viewport().is_some(),
+        );
         if width == 0 || height == 0 {
             return;
         }
@@ -995,6 +1111,77 @@ mod tests {
         assert_eq!(physical_dimensions(1920, 1080, 240), (3840, 2160));
         // Exact 128 MiB boundary (8192x4096 @ 1x) is preserved.
         assert_eq!(physical_dimensions(8192, 4096, 120), (8192, 4096));
+    }
+
+    #[test]
+    fn physical_dimensions_for_surface_aligns_non_viewporter_hidpi_to_buffer_scale() {
+        let (w, h) = physical_dimensions_for_surface(8192, 8192, 360, false);
+        assert!(w > 0 && h > 0);
+        assert_eq!(w % 3, 0, "width {w} must be divisible by buffer scale 3");
+        assert_eq!(h % 3, 0, "height {h} must be divisible by buffer scale 3");
+        assert!(w <= MAX_PHYS_DIM);
+        assert!(h <= MAX_PHYS_DIM);
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .expect("buffer bytes must not overflow");
+        assert!(bytes <= MAX_SHM_BUFFER_BYTES);
+
+        // Also check higher integer scale (6x) without viewport.
+        let (w6, h6) = physical_dimensions_for_surface(8192, 8192, 720, false);
+        assert!(w6 > 0 && h6 > 0);
+        assert_eq!(w6 % 6, 0);
+        assert_eq!(h6 % 6, 0);
+        assert!(w6 <= MAX_PHYS_DIM && h6 <= MAX_PHYS_DIM);
+        assert!((w6 as usize) * (h6 as usize) * 4 <= MAX_SHM_BUFFER_BYTES);
+
+        // With wp_viewporter present, fractional/downscaled dimensions need no integer-scale rounding.
+        assert_eq!(
+            physical_dimensions_for_surface(8192, 8192, 360, true),
+            physical_dimensions(8192, 8192, 360)
+        );
+    }
+
+    #[test]
+    fn fit_paste_payload_preserves_bracketed_paste_terminator_and_utf8_boundaries() {
+        let bracketed = format_paste_payload("ab😀cd", true);
+        // Fits comfortably: returned untouched.
+        assert_eq!(
+            fit_paste_payload_to_budget(bracketed.clone(), true, 64),
+            Some(bracketed.clone())
+        );
+
+        // Remaining space <= 12 bytes cannot fit brackets + content: dropped cleanly.
+        assert_eq!(fit_paste_payload_to_budget(bracketed.clone(), true, 0), None);
+        assert_eq!(fit_paste_payload_to_budget(bracketed.clone(), true, 12), None);
+
+        // Remaining space = 12 + 4 = 16 bytes: "ab" (2 bytes) fits, "😀" (4 bytes) would overflow,
+        // so it truncates on the UTF-8 boundary and preserves `\x1b[200~...\x1b[201~`.
+        let fitted = fit_paste_payload_to_budget(bracketed.clone(), true, 16)
+            .expect("truncated bracketed paste should succeed");
+        assert!(fitted.len() <= 16);
+        assert_eq!(fitted, b"\x1b[200~ab\x1b[201~");
+
+        // Remaining space = 12 + 6 = 18 bytes: "ab😀" (6 bytes) fits completely.
+        let fitted_emoji = fit_paste_payload_to_budget(bracketed, true, 18)
+            .expect("emoji should fit cleanly at 18 bytes");
+        assert_eq!(fitted_emoji, "\x1b[200~ab😀\x1b[201~".as_bytes());
+
+        // First character larger than inner budget (1 byte inner for 4-byte emoji): drop cleanly.
+        let emoji_only = format_paste_payload("😀", true);
+        assert_eq!(fit_paste_payload_to_budget(emoji_only, true, 13), None);
+
+        // Plain (non-bracketed) paste also respects UTF-8 boundaries and drops on 0 budget.
+        let plain = format_paste_payload("a€b", false);
+        assert_eq!(fit_paste_payload_to_budget(plain.clone(), false, 0), None);
+        assert_eq!(
+            fit_paste_payload_to_budget(plain.clone(), false, 2),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            fit_paste_payload_to_budget(plain, false, 4),
+            Some("a€".as_bytes().to_vec())
+        );
     }
 
     #[test]
