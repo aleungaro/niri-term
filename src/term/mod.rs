@@ -440,6 +440,7 @@ impl Terminal {
 
         self.cells.fill(empty);
         self.scrollback.clear();
+        self.scrollback.shrink_to_fit();
         if let Some(saved) = self.alt_screen.take() {
             self.alt_cells_cache = Some(saved.cells);
         }
@@ -498,12 +499,41 @@ impl Terminal {
     }
 
     pub fn set_selection(&mut self, selection: Option<Selection>) {
-        if self.selection != selection {
-            if selection.is_some() {
-                self.clean_reset = false;
-            }
-            self.selection = selection;
-            self.mark_all_dirty();
+        if self.selection == selection {
+            return;
+        }
+        if selection.is_some() {
+            self.clean_reset = false;
+        }
+        let old_selection = self.selection;
+        self.selection = selection;
+
+        let old_empty = old_selection.is_none_or(|s| s.is_empty());
+        let new_empty = selection.is_none_or(|s| s.is_empty());
+        if old_empty && new_empty {
+            return;
+        }
+
+        if let Some(old) = old_selection.filter(|s| !s.is_empty()) {
+            let (start, end) = old.ordered();
+            self.mark_abs_row_range_dirty(start.abs_row, end.abs_row);
+        }
+        if let Some(new) = selection.filter(|s| !s.is_empty()) {
+            let (start, end) = new.ordered();
+            self.mark_abs_row_range_dirty(start.abs_row, end.abs_row);
+        }
+    }
+
+    #[inline]
+    fn mark_abs_row_range_dirty(&mut self, start_abs: usize, end_abs: usize) {
+        let top_abs = self.screen_to_abs_row(0);
+        if end_abs < top_abs {
+            return;
+        }
+        let r0 = start_abs.saturating_sub(top_abs);
+        let r1 = (end_abs - top_abs).min(self.rows.saturating_sub(1));
+        for row in r0..=r1 {
+            self.mark_row_dirty(row);
         }
     }
 
@@ -586,7 +616,10 @@ impl Terminal {
 
     #[inline]
     pub(crate) fn phys_row_offset(&self, logical_row: usize) -> usize {
-        ((self.grid_top + logical_row) % self.rows) * self.cols
+        debug_assert!(self.grid_top < self.rows && logical_row < self.rows);
+        let p = self.grid_top + logical_row;
+        let phys = if p >= self.rows { p - self.rows } else { p };
+        phys * self.cols
     }
 
     #[inline]
@@ -755,7 +788,11 @@ impl Terminal {
                     self.shift_selection_after_eviction(hist_len);
                 }
                 self.row_cells_mut(0).fill(blank);
-                self.grid_top = (self.grid_top + 1) % self.rows;
+                self.grid_top = if self.grid_top + 1 < self.rows {
+                    self.grid_top + 1
+                } else {
+                    0
+                };
             }
             self.mark_all_dirty();
             return;
@@ -801,7 +838,11 @@ impl Terminal {
 
         if full_screen {
             for _ in 0..count {
-                self.grid_top = (self.grid_top + self.rows - 1) % self.rows;
+                self.grid_top = if self.grid_top == 0 {
+                    self.rows - 1
+                } else {
+                    self.grid_top - 1
+                };
                 self.row_cells_mut(0).fill(blank);
             }
             self.mark_all_dirty();

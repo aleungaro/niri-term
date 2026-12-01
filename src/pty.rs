@@ -356,9 +356,10 @@ impl Pty {
         }
     }
 
-    /// Captures both the active foreground command (if any) and sanitized working directory
-    /// using a single `tcgetpgrp` syscall and session/pgrp-verified `/proc` reads.
-    pub fn foreground_snapshot(&mut self) -> (Option<String>, Option<String>) {
+    /// Captures the active foreground command (if any) and, when `include_cwd` is `true`,
+    /// the sanitized working directory using a single `tcgetpgrp` syscall and session/pgrp-verified
+    /// `/proc` reads.
+    pub fn foreground_snapshot(&mut self, include_cwd: bool) -> (Option<String>, Option<String>) {
         // SAFETY: `tcgetpgrp` reads the foreground process group ID of our valid PTY master FD.
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
 
@@ -379,13 +380,17 @@ impl Pty {
             (None, self.child_pid)
         };
 
-        let cwd = self.read_display_cwd(cwd_pid).or_else(|| {
-            if cwd_pid != self.child_pid {
-                self.read_display_cwd(self.child_pid)
-            } else {
-                None
-            }
-        });
+        let cwd = if include_cwd {
+            self.read_display_cwd(cwd_pid).or_else(|| {
+                if cwd_pid != self.child_pid {
+                    self.read_display_cwd(self.child_pid)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         (cmd, cwd)
     }
@@ -423,12 +428,12 @@ impl Pty {
     /// Returns the sanitized working directory of the foreground process (or login shell),
     /// with `$HOME` shortened to `~`.
     pub fn working_directory(&mut self) -> Option<String> {
-        self.foreground_snapshot().1
+        self.foreground_snapshot(true).1
     }
 
     #[cfg(test)]
     pub fn foreground_command(&mut self) -> Option<String> {
-        self.foreground_snapshot().0
+        self.foreground_snapshot(false).0
     }
 
     fn read_display_cwd(&self, pid: libc::pid_t) -> Option<String> {
@@ -815,6 +820,8 @@ mod tests {
             }),
             "working directory did not update to /tmp"
         );
+        assert_eq!(pty.foreground_snapshot(false).1, None);
+        assert_eq!(pty.foreground_snapshot(true).1.as_deref(), Some("/tmp"));
     }
 
     #[test]

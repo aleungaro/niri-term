@@ -852,9 +852,10 @@ impl Perform for Terminal {
                         let cy = self.cursor_y;
                         let cx = self.cursor_x;
                         self.clear_wide_overlap_at(cy, cx);
-                        self.flatten_ring();
-                        let cur = cy * self.cols + cx;
-                        self.cells[cur..].fill(blank);
+                        self.row_cells_mut(cy)[cx..].fill(blank);
+                        for r in (cy + 1)..self.rows {
+                            self.row_cells_mut(r).fill(blank);
+                        }
                         for r in cy..self.rows {
                             self.mark_live_row_dirty(r);
                         }
@@ -863,9 +864,10 @@ impl Perform for Terminal {
                         let cy = self.cursor_y;
                         let cx = self.cursor_x;
                         self.clear_wide_overlap_at(cy, cx);
-                        self.flatten_ring();
-                        let cur = cy * self.cols + cx;
-                        self.cells[..=cur].fill(blank);
+                        for r in 0..cy {
+                            self.row_cells_mut(r).fill(blank);
+                        }
+                        self.row_cells_mut(cy)[..=cx].fill(blank);
                         for r in 0..=cy {
                             self.mark_live_row_dirty(r);
                         }

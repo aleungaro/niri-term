@@ -140,8 +140,14 @@ impl WindowHandler for App {
         let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.logical_width);
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.logical_height);
 
-        self.logical_width = new_w.clamp(120, MAX_LOGICAL_DIM);
-        self.logical_height = new_h.clamp(80, MAX_LOGICAL_DIM);
+        let clamped_w = new_w.clamp(120, MAX_LOGICAL_DIM);
+        let clamped_h = new_h.clamp(80, MAX_LOGICAL_DIM);
+        if self.configured && clamped_w == self.logical_width && clamped_h == self.logical_height {
+            return;
+        }
+
+        self.logical_width = clamped_w;
+        self.logical_height = clamped_h;
         self.configured = true;
         self.frame_pending = false;
         self.update_grid_geometry();
@@ -414,8 +420,8 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Motion { .. } => {
                     self.update_cursor_shape(false);
-                    let (col, row) = self.pointer_grid_cell();
                     if self.pointer_state.is_selecting() {
+                        let (col, row) = self.pointer_grid_cell();
                         if self.pointer_state.update_selection(&mut self.term, col, row) {
                             self.dirty = true;
                         }
@@ -427,19 +433,20 @@ impl PointerHandler for App {
                             }
                             MouseMode::Normal | MouseMode::None => false,
                         };
-                        if should_report
-                            && self.pointer_state.last_reported_cell != Some((col, row))
-                        {
-                            self.pointer_state.last_reported_cell = Some((col, row));
-                            let seq = encode_mouse_event(
-                                MouseEventKind::Motion(self.pointer_state.pressed_mouse_button),
-                                col,
-                                row,
-                                self.modifiers,
-                                self.term.sgr_mouse,
-                            );
-                            if !seq.is_empty() {
-                                self.write_pty(&seq);
+                        if should_report {
+                            let (col, row) = self.pointer_grid_cell();
+                            if self.pointer_state.last_reported_cell != Some((col, row)) {
+                                self.pointer_state.last_reported_cell = Some((col, row));
+                                let seq = encode_mouse_event(
+                                    MouseEventKind::Motion(self.pointer_state.pressed_mouse_button),
+                                    col,
+                                    row,
+                                    self.modifiers,
+                                    self.term.sgr_mouse,
+                                );
+                                if !seq.is_empty() {
+                                    self.write_pty(&seq);
+                                }
                             }
                         }
                     }

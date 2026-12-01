@@ -49,13 +49,13 @@ use crate::input::{
 };
 use crate::pty::{Pty, sanitize_label};
 use crate::render::{
-    FrameParams,
+    DamageRect, FrameParams,
     canvas::Canvas,
     font::FontRenderer,
-    render_frame,
+    render_frame_into,
     topbar::{TopbarTracker, topbar_height_phys},
 };
-use crate::term::{BoundedVteParser, MAX_COLS, MAX_ROWS, MouseMode, Terminal};
+use crate::term::{BoundedVteParser, CursorShape, MAX_COLS, MAX_ROWS, MouseMode, Terminal};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
@@ -74,9 +74,10 @@ pub const MAX_SCALE_120: u32 = 960;
 const MAX_SHM_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
 const ACTIVE_CMD_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const ACTIVE_CMD_BACKOFF_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const PROC_POLL_MIN_INTERVAL: Duration = Duration::from_millis(25);
+const PROC_POLL_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const BELL_FLASH_DURATION: Duration = Duration::from_millis(120);
 const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -93,6 +94,39 @@ const BRACKETED_PASTE_OVERHEAD: usize = BRACKETED_PASTE_START.len() + BRACKETED_
 
 const fn interest_eq(a: Interest, b: Interest) -> bool {
     a.readable == b.readable && a.writable == b.writable
+}
+
+/// Returns `true` when the `SlotPool` exceeds `2.5x` the current frame buffer size (`pool_len * 2 > needed * 5`),
+/// reclaiming large `Pss_Shmem` allocations after un-maximizing or halving without resize-drag thrash.
+#[inline]
+const fn should_shrink_pool(pool_len: usize, needed_bytes: usize) -> bool {
+    pool_len.saturating_mul(2) > needed_bytes.saturating_mul(5)
+}
+
+/// Computes the next calloop timer action for foreground `/proc` polling so even idle foreground
+/// TUIs (`nvim`, `tmux`, `ssh`, `less`) back off (`150 ms` -> `500 ms` -> `Drop`) to `0.0` wakeups/sec.
+fn next_foreground_poll_action(
+    has_pending: bool,
+    has_active_command: bool,
+    idle_poll_ticks_left: &mut u8,
+) -> TimeoutAction {
+    if has_pending {
+        return TimeoutAction::ToDuration(DEBOUNCE_POLL_INTERVAL);
+    }
+    if *idle_poll_ticks_left > 0 {
+        *idle_poll_ticks_left -= 1;
+        let delay = if has_active_command {
+            if *idle_poll_ticks_left >= 2 {
+                ACTIVE_CMD_POLL_INTERVAL
+            } else {
+                ACTIVE_CMD_BACKOFF_INTERVAL
+            }
+        } else {
+            IDLE_SETTLE_POLL_INTERVAL
+        };
+        return TimeoutAction::ToDuration(delay);
+    }
+    TimeoutAction::Drop
 }
 
 /// Converts a logical pixel dimension to physical pixels using half-away-from-zero rounding
@@ -297,10 +331,13 @@ pub struct App {
     pub(crate) last_serial: u32,
 
     pub(crate) window: Window,
-    pub(crate) pool: SlotPool,
+    pub(crate) pool: Option<SlotPool>,
     pub(crate) buffer: Option<Buffer>,
     pub(crate) buf_dimensions: (u32, u32),
     pub(crate) opaque_region_size: Option<(u32, u32)>,
+    pub(crate) last_viewport_size: Option<(i32, i32)>,
+    pub(crate) last_buffer_scale: Option<i32>,
+    pub(crate) damage_buf: Vec<DamageRect>,
     pub(crate) logical_width: u32,
     pub(crate) logical_height: u32,
     pub(crate) scale_120: u32,
@@ -531,9 +568,11 @@ impl App {
     }
 
     fn trigger_bell(&mut self) {
-        self.bell_active = true;
-        self.dirty_topbar = true;
-        self.dirty = true;
+        if !self.bell_active {
+            self.bell_active = true;
+            self.dirty_topbar = true;
+            self.dirty = true;
+        }
         if let Some(old) = self.bell_timer_token.take() {
             self.loop_handle.remove(old);
         }
@@ -603,7 +642,7 @@ impl App {
                 }
             }
         }
-        if self.pty_write_queue.is_empty() && self.pty_write_queue.capacity() > 64 * 1024 {
+        if self.pty_write_queue.is_empty() && self.pty_write_queue.capacity() > 4096 {
             self.pty_write_queue.shrink_to(0);
         }
         self.sync_pty_write_interest();
@@ -635,7 +674,7 @@ impl App {
         }
         self.last_proc_poll = Some(now);
 
-        let (current_cmd, current_cwd) = self.pty.foreground_snapshot();
+        let (current_cmd, current_cwd) = self.pty.foreground_snapshot(self.show_topbar);
         let cmd_changed = self.topbar.observe(current_cmd, now);
         let cwd_changed = if self.show_topbar {
             self.topbar.update_cwd(current_cwd)
@@ -685,20 +724,15 @@ impl App {
         }
         self.refresh_foreground_command(true);
 
-        if self.topbar.has_pending() {
-            return TimeoutAction::ToDuration(DEBOUNCE_POLL_INTERVAL);
+        let action = next_foreground_poll_action(
+            self.topbar.has_pending(),
+            self.topbar.active_command().is_some(),
+            &mut self.idle_poll_ticks_left,
+        );
+        if matches!(action, TimeoutAction::Drop) {
+            self.fg_timer_armed = false;
         }
-        if self.topbar.active_command().is_some() {
-            self.idle_poll_ticks_left = 2;
-            return TimeoutAction::ToDuration(ACTIVE_CMD_POLL_INTERVAL);
-        }
-        if self.idle_poll_ticks_left > 0 {
-            self.idle_poll_ticks_left -= 1;
-            return TimeoutAction::ToDuration(IDLE_SETTLE_POLL_INTERVAL);
-        }
-
-        self.fg_timer_armed = false;
-        TimeoutAction::Drop
+        action
     }
 
     pub(crate) fn update_grid_geometry(&mut self) {
@@ -902,8 +936,9 @@ impl App {
     }
 
     /// Renders the top bar + dirty terminal rows into a Wayland shared-memory buffer with
-    /// partial `damage_buffer` rects, opaque region hint, and `SlotPool` high-water shrinking.
-    pub fn draw(&mut self) {
+    /// partial `damage_buffer` rects, opaque region hint, lazy `SlotPool` allocation, and
+    /// `2.5x` high-water shrinking. Returns `true` only when a frame was committed.
+    pub fn draw(&mut self) -> bool {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let logical_w = self.logical_width.min(MAX_LOGICAL_DIM);
         let logical_h = self.logical_height.min(MAX_LOGICAL_DIM);
@@ -914,31 +949,31 @@ impl App {
             self.fractional_scale.viewport().is_some(),
         );
         if width == 0 || height == 0 {
-            return;
+            return false;
         }
         let Some(needed_bytes) = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
         else {
-            return;
+            return false;
         };
         if needed_bytes > MAX_SHM_BUFFER_BYTES || needed_bytes > i32::MAX as usize {
-            return;
+            return false;
         }
         let Ok(width_i32) = i32::try_from(width) else {
-            return;
+            return false;
         };
         let Ok(height_i32) = i32::try_from(height) else {
-            return;
+            return false;
         };
         let Ok(logical_w_i32) = i32::try_from(logical_w) else {
-            return;
+            return false;
         };
         let Ok(logical_h_i32) = i32::try_from(logical_h) else {
-            return;
+            return false;
         };
         let Some(stride) = width_i32.checked_mul(4) else {
-            return;
+            return false;
         };
 
         if self.buf_dimensions != (width, height) {
@@ -946,42 +981,14 @@ impl App {
             self.buf_dimensions = (width, height);
             self.force_full_redraw = true;
 
-            if self.pool.len() > needed_bytes.saturating_mul(4) {
-                if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
-                    self.pool = new_pool;
+            if let Some(pool) = self.pool.as_ref() {
+                if should_shrink_pool(pool.len(), needed_bytes) {
+                    if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
+                        self.pool = Some(new_pool);
+                    }
                 }
             }
         }
-
-        if self.buffer.is_none() {
-            let Ok((new_buf, _)) =
-                self.pool
-                    .create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
-            else {
-                return;
-            };
-            self.buffer = Some(new_buf);
-            self.force_full_redraw = true;
-        }
-
-        let Some(buffer) = self.buffer.as_mut() else {
-            return;
-        };
-
-        let raw_slice = match self.pool.canvas(buffer) {
-            Some(slice) => slice,
-            None => {
-                let Ok((next_buffer, slice)) =
-                    self.pool
-                        .create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
-                else {
-                    return;
-                };
-                *buffer = next_buffer;
-                self.force_full_redraw = true;
-                slice
-            }
-        };
 
         let mut dirty = self.term.take_dirty_state();
         let cur_cursor = if self.term.cursor_visible {
@@ -991,8 +998,13 @@ impl App {
             None
         };
 
-        if self.force_full_redraw || self.prev_focused != self.focused {
+        if self.force_full_redraw {
             dirty.all = true;
+        }
+        if self.prev_focused != self.focused && self.term.cursor_shape == CursorShape::Block {
+            if let Some((_cx, visual_cursor_y)) = cur_cursor {
+                dirty.mark_row(visual_cursor_y);
+            }
         }
         if self.prev_cursor != cur_cursor {
             if let Some((_ox, oy)) = self.prev_cursor {
@@ -1002,9 +1014,66 @@ impl App {
                 dirty.mark_row(ny);
             }
         }
-        let dirty_topbar = self.dirty_topbar
+        let mut dirty_topbar = self.dirty_topbar
             || self.force_full_redraw
             || self.prev_display_offset != self.term.display_offset;
+
+        let has_dirty_rows =
+            dirty.all || (dirty.rows[0] | dirty.rows[1] | dirty.rows[2] | dirty.rows[3]) != 0;
+        if !self.force_full_redraw && !dirty_topbar && !has_dirty_rows && self.buffer.is_some() {
+            self.dirty_topbar = false;
+            self.prev_cursor = cur_cursor;
+            self.prev_focused = self.focused;
+            self.prev_display_offset = self.term.display_offset;
+            self.dirty = false;
+            return false;
+        }
+
+        let pool = match self.pool.as_mut() {
+            Some(pool) => pool,
+            None => {
+                let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) else {
+                    self.force_full_redraw = true;
+                    return false;
+                };
+                self.pool.insert(new_pool)
+            }
+        };
+
+        if self.buffer.is_none() {
+            let Ok((new_buf, _)) =
+                pool.create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
+            else {
+                self.force_full_redraw = true;
+                return false;
+            };
+            self.buffer = Some(new_buf);
+            self.force_full_redraw = true;
+            dirty.all = true;
+            dirty_topbar = true;
+        }
+
+        let Some(buffer) = self.buffer.as_mut() else {
+            self.force_full_redraw = true;
+            return false;
+        };
+
+        let raw_slice = match pool.canvas(buffer) {
+            Some(slice) => slice,
+            None => {
+                let Ok((next_buffer, slice)) =
+                    pool.create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
+                else {
+                    self.force_full_redraw = true;
+                    return false;
+                };
+                *buffer = next_buffer;
+                self.force_full_redraw = true;
+                dirty.all = true;
+                dirty_topbar = true;
+                slice
+            }
+        };
 
         let mut canvas = Canvas::new(raw_slice, width as usize, height as usize);
         let active_cmd = self.topbar.active_command();
@@ -1016,7 +1085,7 @@ impl App {
             .unwrap_or(APP_NAME);
         let topbar_cwd = self.topbar.cwd();
 
-        let rects = render_frame(
+        render_frame_into(
             &mut canvas,
             &mut self.font,
             FrameParams {
@@ -1032,7 +1101,18 @@ impl App {
                 dirty,
                 dirty_topbar,
             },
+            &mut self.damage_buf,
         );
+
+        if self.damage_buf.is_empty() && !self.force_full_redraw {
+            self.force_full_redraw = false;
+            self.dirty_topbar = false;
+            self.prev_cursor = cur_cursor;
+            self.prev_focused = self.focused;
+            self.prev_display_offset = self.term.display_offset;
+            self.dirty = false;
+            return false;
+        }
 
         let surface = self.window.wl_surface();
 
@@ -1045,23 +1125,19 @@ impl App {
         }
 
         if let Some(viewport) = self.fractional_scale.viewport() {
-            viewport.set_destination(logical_w_i32, logical_h_i32);
+            if self.last_viewport_size != Some((logical_w_i32, logical_h_i32)) {
+                viewport.set_destination(logical_w_i32, logical_h_i32);
+                self.last_viewport_size = Some((logical_w_i32, logical_h_i32));
+            }
         } else {
             let int_scale = (scale_120 / 120).clamp(1, MAX_SCALE_FACTOR as u32) as i32;
-            surface.set_buffer_scale(int_scale);
+            if self.last_buffer_scale != Some(int_scale) {
+                surface.set_buffer_scale(int_scale);
+                self.last_buffer_scale = Some(int_scale);
+            }
         }
 
-        if rects.is_empty() {
-            self.force_full_redraw = false;
-            self.dirty_topbar = false;
-            self.prev_cursor = cur_cursor;
-            self.prev_focused = self.focused;
-            self.prev_display_offset = self.term.display_offset;
-            self.dirty = false;
-            return;
-        }
-
-        for rect in rects {
+        for rect in &self.damage_buf {
             if rect.width > 0 && rect.height > 0 {
                 surface.damage_buffer(rect.x, rect.y, rect.width, rect.height);
             }
@@ -1077,7 +1153,10 @@ impl App {
             self.prev_focused = self.focused;
             self.prev_display_offset = self.term.display_offset;
             self.dirty = false;
+            return true;
         }
+
+        false
     }
 }
 
@@ -1229,5 +1308,59 @@ mod tests {
             .dispatch(Some(Duration::from_millis(10)), &mut write_events)
             .expect("dispatch after disarm");
         assert_eq!(write_events, 1);
+    }
+
+    #[test]
+    fn pool_shrink_hysteresis_uses_2_5x_threshold() {
+        let frame = 1_000_000usize;
+        assert!(!should_shrink_pool(frame, frame));
+        assert!(!should_shrink_pool(frame * 2, frame));
+        assert!(!should_shrink_pool(2_500_000, frame)); // exact 2.5x boundary: keep
+        assert!(should_shrink_pool(2_500_001, frame)); // strictly > 2.5x: shrink
+        assert!(should_shrink_pool(frame * 3, frame));
+        assert!(!should_shrink_pool(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn foreground_poll_backs_off_active_command_to_zero_idle_wakeups() {
+        let mut ticks = 3u8;
+        // Pending debounce polls at 20 ms without consuming settle ticks.
+        assert!(matches!(
+            next_foreground_poll_action(true, false, &mut ticks),
+            TimeoutAction::ToDuration(d) if d == DEBOUNCE_POLL_INTERVAL
+        ));
+        assert_eq!(ticks, 3);
+
+        // Active foreground TUI (`nvim`/`tmux`/`ssh`) backs off 150ms -> 500ms -> 500ms -> Drop.
+        assert!(matches!(
+            next_foreground_poll_action(false, true, &mut ticks),
+            TimeoutAction::ToDuration(d) if d == ACTIVE_CMD_POLL_INTERVAL
+        ));
+        assert!(matches!(
+            next_foreground_poll_action(false, true, &mut ticks),
+            TimeoutAction::ToDuration(d) if d == ACTIVE_CMD_BACKOFF_INTERVAL
+        ));
+        assert!(matches!(
+            next_foreground_poll_action(false, true, &mut ticks),
+            TimeoutAction::ToDuration(d) if d == ACTIVE_CMD_BACKOFF_INTERVAL
+        ));
+        assert!(matches!(
+            next_foreground_poll_action(false, true, &mut ticks),
+            TimeoutAction::Drop
+        ));
+        assert_eq!(ticks, 0);
+
+        // Idle shell settles in 3 x 100ms ticks then drops.
+        let mut idle_ticks = 3u8;
+        for _ in 0..3 {
+            assert!(matches!(
+                next_foreground_poll_action(false, false, &mut idle_ticks),
+                TimeoutAction::ToDuration(d) if d == IDLE_SETTLE_POLL_INTERVAL
+            ));
+        }
+        assert!(matches!(
+            next_foreground_poll_action(false, false, &mut idle_ticks),
+            TimeoutAction::Drop
+        ));
     }
 }

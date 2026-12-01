@@ -30,6 +30,8 @@ pub struct BoundedVteParser {
     state: State,
     #[cfg(test)]
     reset_count: usize,
+    #[cfg(test)]
+    advance_calls: usize,
 }
 
 impl Default for BoundedVteParser {
@@ -45,7 +47,18 @@ impl BoundedVteParser {
             state: State::Ground,
             #[cfg(test)]
             reset_count: 0,
+            #[cfg(test)]
+            advance_calls: 0,
         }
+    }
+
+    #[inline]
+    fn advance_inner(&mut self, term: &mut Terminal, bytes: &[u8]) {
+        #[cfg(test)]
+        {
+            self.advance_calls += 1;
+        }
+        self.inner.advance(term, bytes);
     }
 
     #[inline]
@@ -63,20 +76,39 @@ impl BoundedVteParser {
         while pos < bytes.len() {
             match self.state {
                 State::Ground => {
-                    let rest = &bytes[pos..];
-                    if let Some(rel) = rest.iter().position(|&b| b == 0x1B) {
-                        self.inner.advance(term, &rest[..=rel]);
-                        pos += rel + 1;
+                    let start = pos;
+                    let mut scan = pos;
+                    let mut enter_esc_at = None;
+
+                    while let Some(rel) = bytes[scan..].iter().position(|&b| b == 0x1B) {
+                        let esc_idx = scan + rel;
+                        if bytes.get(esc_idx + 1).is_some_and(|&next| {
+                            matches!(next, 0x18 | 0x1A | 0x20..=0x5C | 0x5E..=0x7E)
+                        }) {
+                            // In `vte 0.15.0`, `ESC` followed by any of these bytes exits
+                            // `Escape` immediately without entering `OscString` (`0x5D` `']'`)
+                            // or staying in `Escape` (`0x1B`, C0, DEL, `>= 0x80`), so coalesce
+                            // CSI/SGR-dense spans into a single `vte::Parser::advance()` call.
+                            scan = esc_idx + 2;
+                            continue;
+                        }
+                        enter_esc_at = Some(esc_idx);
+                        break;
+                    }
+
+                    if let Some(esc_idx) = enter_esc_at {
+                        self.advance_inner(term, &bytes[start..=esc_idx]);
+                        pos = esc_idx + 1;
                         self.state = State::Esc;
                     } else {
-                        self.inner.advance(term, rest);
+                        self.advance_inner(term, &bytes[start..]);
                         pos = bytes.len();
                     }
                 }
                 State::Esc => {
                     let b = bytes[pos];
                     pos += 1;
-                    self.inner.advance(term, &[b]);
+                    self.advance_inner(term, &[b]);
                     self.state = match b {
                         b']' => State::InOsc { bytes: 0 },
                         // Matches `vte::Parser::advance_esc`: these bytes keep `vte` in `Escape`.
@@ -104,7 +136,7 @@ impl BoundedVteParser {
                     let new_osc_bytes = osc_bytes + payload_len;
                     if let Some(rel) = term_pos {
                         let tb = rest[rel];
-                        self.inner.advance(term, &rest[..=rel]);
+                        self.advance_inner(term, &rest[..=rel]);
                         pos += rel + 1;
 
                         if tb == 0x1B {
@@ -112,7 +144,7 @@ impl BoundedVteParser {
                                 self.reset_inner();
                                 // Preserve `vte`'s `Escape` state so a following `\` completes ST
                                 // or another introducer (`[`, `]`, ...) parses seamlessly.
-                                self.inner.advance(term, &[0x1B]);
+                                self.advance_inner(term, &[0x1B]);
                             }
                             self.state = State::Esc;
                         } else {
@@ -122,7 +154,7 @@ impl BoundedVteParser {
                             self.state = State::Ground;
                         }
                     } else {
-                        self.inner.advance(term, rest);
+                        self.advance_inner(term, rest);
                         pos = bytes.len();
                         self.state = State::InOsc {
                             bytes: new_osc_bytes,
@@ -156,7 +188,7 @@ impl BoundedVteParser {
                         }
                         // `ESC ]` starts a fresh OSC sequence.
                         b']' => {
-                            self.inner.advance(term, &[0x1B, b']']);
+                            self.advance_inner(term, &[0x1B, b']']);
                             self.state = State::InOsc { bytes: 0 };
                         }
                         // Consecutive `ESC` stays waiting for ST or next introducer.
@@ -165,12 +197,12 @@ impl BoundedVteParser {
                         }
                         // Bytes that keep `vte` in `Escape` after `0x1B`.
                         0x00..=0x17 | 0x19 | 0x1C..=0x1F | 0x7F..=0xFF => {
-                            self.inner.advance(term, &[0x1B, b]);
+                            self.advance_inner(term, &[0x1B, b]);
                             self.state = State::Esc;
                         }
                         // Any other escape sequence (e.g. `ESC [`, `ESC c`, `ESC (`).
                         _ => {
-                            self.inner.advance(term, &[0x1B, b]);
+                            self.advance_inner(term, &[0x1B, b]);
                             self.state = State::Ground;
                         }
                     }
@@ -462,6 +494,98 @@ mod tests {
             assert_eq!(parser.state, State::Ground, "must resume Ground ({label})");
             assert_eq!(term.osc_title, None);
             assert_eq!(row_text(term.visible_row(0)), "CLEAN");
+        }
+    }
+
+    #[test]
+    fn csi_span_coalescing_matches_raw_vte_and_enforces_osc_cap() {
+        // 1) Pure CSI/SGR-dense chunk with non-OSC escapes forwards in a single `vte::Parser::advance`.
+        let mut csi_dense = Vec::new();
+        for i in 0..40u8 {
+            let ch = (b'A' + (i % 26)) as char;
+            csi_dense.extend_from_slice(
+                format!("\x1b[38;2;{};{};{};1m{ch}\x1b[0m", i * 5, 255 - i * 4, i * 3).as_bytes(),
+            );
+        }
+        csi_dense.extend_from_slice(b"\x1b(0lqk\x1b(B\x1b7!\x1b8?");
+
+        let mut raw_term = Terminal::new(60, 4);
+        let mut raw_parser = vte::Parser::new();
+        raw_parser.advance(&mut raw_term, &csi_dense);
+
+        let mut bounded_term = Terminal::new(60, 4);
+        let mut bounded_parser = BoundedVteParser::new();
+        bounded_parser.advance(&mut bounded_term, &csi_dense);
+
+        assert_eq!(
+            bounded_parser.advance_calls, 1,
+            "CSI/SGR-dense chunk must coalesce into one vte::Parser::advance call"
+        );
+        assert_eq!(bounded_parser.state, State::Ground);
+        assert_eq!(bounded_parser.reset_count, 0);
+        assert_eq!(bounded_term.cells, raw_term.cells);
+        assert_eq!(
+            (bounded_term.cursor_x, bounded_term.cursor_y),
+            (raw_term.cursor_x, raw_term.cursor_y)
+        );
+
+        // 2) CSI-dense prefix immediately followed in the same chunk by an oversized `ESC ]` OSC
+        //    and trailing CSI-colored text still triggers MAX_OSC_BYTES and matches raw vte on valid parts.
+        let suffix = b"\x1b[32mAFTER";
+        let mut combined = csi_dense.clone();
+        combined.extend_from_slice(b"\x1b]0;");
+        combined.resize(combined.len() + MAX_OSC_BYTES + 2048, b'X');
+        combined.push(0x07);
+        combined.extend_from_slice(suffix);
+
+        let mut expected_term = Terminal::new(60, 4);
+        let mut expected_parser = vte::Parser::new();
+        expected_parser.advance(&mut expected_term, &csi_dense);
+        expected_parser.advance(&mut expected_term, suffix);
+
+        let mut test_term = Terminal::new(60, 4);
+        let mut test_parser = BoundedVteParser::new();
+        test_parser.advance(&mut test_term, &combined);
+
+        assert_eq!(test_term.osc_title, None, "oversized OSC must be dropped");
+        assert_eq!(test_parser.reset_count, 1);
+        assert_eq!(test_parser.state, State::Ground);
+        assert_eq!(test_term.cells, expected_term.cells);
+        assert_eq!(
+            (test_term.cursor_x, test_term.cursor_y),
+            (expected_term.cursor_x, expected_term.cursor_y)
+        );
+
+        // 3) Trailing `0x1B` at chunk end, double `0x1B`, and C0/DEL/high bytes after `0x1B`
+        //    must never be skipped in Ground and must still enforce MAX_OSC_BYTES.
+        let mut split_term = Terminal::new(20, 2);
+        let mut split_parser = BoundedVteParser::new();
+        split_parser.advance(&mut split_term, b"\x1b[31mA\x1b");
+        assert_eq!(split_parser.state, State::Esc);
+        let mut osc_rest = b"]0;".to_vec();
+        osc_rest.resize(osc_rest.len() + MAX_OSC_BYTES + 16, b'Q');
+        osc_rest.extend_from_slice(b"\x07B");
+        split_parser.advance(&mut split_term, &osc_rest);
+        assert_eq!(split_term.osc_title, None);
+        assert_eq!(split_parser.reset_count, 1);
+        assert_eq!(row_text(split_term.visible_row(0)), "AB");
+
+        for &guard_byte in &[0x1Bu8, 0x00, 0x7F, 0x80] {
+            let mut t = Terminal::new(20, 2);
+            let mut p = BoundedVteParser::new();
+            let mut buf = b"\x1b[34mX\x1b".to_vec();
+            buf.push(guard_byte);
+            buf.extend_from_slice(b"]0;");
+            buf.resize(buf.len() + MAX_OSC_BYTES + 16, b'Z');
+            buf.extend_from_slice(b"\x07Y");
+            p.advance(&mut t, &buf);
+            assert_eq!(
+                t.osc_title, None,
+                "ESC followed by 0x{guard_byte:02X} must not bypass OSC cap"
+            );
+            assert_eq!(p.reset_count, 1);
+            assert_eq!(p.state, State::Ground);
+            assert_eq!(row_text(t.visible_row(0)), "XY");
         }
     }
 }

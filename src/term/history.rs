@@ -35,6 +35,7 @@ impl Terminal {
             .unwrap_or_else(|| self.row_cells(self.rows.saturating_sub(1)))
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_screen_cell_selected(&self, screen_row: usize, col: usize) -> bool {
         let Some(sel) = self.selection else {
@@ -62,11 +63,10 @@ impl Terminal {
         if cells[right].is_wide() && right + 1 < cells.len() {
             right += 1;
         }
-        self.selection = Some(Selection::range(
+        self.set_selection(Some(Selection::range(
             GridPoint { abs_row, col: left },
             GridPoint { abs_row, col: right },
-        ));
-        self.mark_all_dirty();
+        )));
     }
 
     /// Extracts currently selected text across scrollback + live rows, bounded by `MAX_PASTE_BYTES`.
@@ -178,6 +178,7 @@ impl Terminal {
 
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
+        self.scrollback.shrink_to_fit();
         self.display_offset = 0;
         self.selection = None;
         self.mark_all_dirty();

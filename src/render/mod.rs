@@ -6,6 +6,7 @@ mod font_mmap;
 pub mod raster;
 pub mod topbar;
 
+use crate::clipboard::GridPoint;
 use crate::term::color::{
     CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, SELECTION_BG, SELECTION_FG,
 };
@@ -15,7 +16,7 @@ use canvas::Canvas;
 use font::{FontRenderer, GlyphBatch, GlyphStyle};
 use topbar::{TopbarParams, bell_accent_color, draw_topbar, topbar_height_phys};
 
-/// Wayland buffer-space damage rectangle emitted by `render_frame`.
+/// Wayland buffer-space damage rectangle emitted by `render_frame_into`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DamageRect {
     pub x: i32,
@@ -42,7 +43,7 @@ pub struct FrameParams<'a> {
 struct RowRenderContext<'a> {
     term: &'a Terminal,
     default_bg: Rgb,
-    has_selection: bool,
+    selection_bounds: Option<(GridPoint, GridPoint)>,
     focused: bool,
     grid_origin_x: usize,
     grid_right_x: usize,
@@ -58,18 +59,25 @@ struct RowRenderContext<'a> {
 }
 
 /// Composes the top bar, visible history/live cell backgrounds, selection, `DECSCUSR` cursor,
-/// SGR attributes, wide chars, box drawing, and glyphs. Returns coalesced buffer-space `DamageRect`s.
-pub fn render_frame(
+/// SGR attributes, wide chars, box drawing, and glyphs, populating coalesced buffer-space
+/// `DamageRect`s into `out_damage` (zero heap allocation once `out_damage` has capacity).
+pub fn render_frame_into(
     canvas: &mut Canvas<'_>,
     font: &mut FontRenderer,
     params: FrameParams<'_>,
-) -> Vec<DamageRect> {
+    out_damage: &mut Vec<DamageRect>,
+) {
+    out_damage.clear();
+
     let scale_120 = params.scale_120.max(120);
     let stroke_px = (((scale_120 as usize) + 60) / 120).max(1);
     let padding = ((params.padding_logical as u64 * scale_120 as u64 + 60) / 120) as usize;
     let term = params.term;
     let default_bg = term.default_bg;
-    let has_selection = term.selection.is_some_and(|s| !s.is_empty());
+    let selection_bounds = term
+        .selection
+        .filter(|s| !s.is_empty())
+        .map(|s| s.ordered());
     let topbar_h = topbar_height_phys(params.show_topbar, scale_120);
     let grid_origin_y = topbar_h + padding;
     let grid_origin_x = padding;
@@ -105,7 +113,7 @@ pub fn render_frame(
     let ctx = RowRenderContext {
         term,
         default_bg,
-        has_selection,
+        selection_bounds,
         focused: params.focused,
         grid_origin_x,
         grid_right_x,
@@ -167,19 +175,18 @@ pub fn render_frame(
             );
         }
 
-        if canvas.width == 0 || canvas.height == 0 {
-            return Vec::new();
+        if canvas.width > 0 && canvas.height > 0 {
+            out_damage.push(DamageRect {
+                x: 0,
+                y: 0,
+                width: canvas.width as i32,
+                height: canvas.height as i32,
+            });
         }
-        return vec![DamageRect {
-            x: 0,
-            y: 0,
-            width: canvas.width as i32,
-            height: canvas.height as i32,
-        }];
+        return;
     }
 
     // Partial dirty-row repaint path.
-    let mut damage = Vec::new();
     let mut extra_dirty_row0 = false;
 
     if params.dirty_topbar {
@@ -199,7 +206,7 @@ pub fn render_frame(
             );
             let h = topbar_h.min(canvas.height);
             if h > 0 && canvas.width > 0 {
-                damage.push(DamageRect {
+                out_damage.push(DamageRect {
                     x: 0,
                     y: 0,
                     width: canvas.width as i32,
@@ -221,7 +228,7 @@ pub fn render_frame(
                     extra_dirty_row0 = true;
                 }
             }
-            damage.push(DamageRect {
+            out_damage.push(DamageRect {
                 x: 0,
                 y: 0,
                 width: canvas.width as i32,
@@ -241,7 +248,7 @@ pub fn render_frame(
             let is_dirty = params.dirty.is_row_dirty(row) || (row == 0 && extra_dirty_row0);
             if !is_dirty {
                 if let Some((sy, ey)) = strip.take() {
-                    push_strip(&mut damage, canvas.width, sy, ey);
+                    push_strip(out_damage, canvas.width, sy, ey);
                 }
                 continue;
             }
@@ -258,7 +265,7 @@ pub fn render_frame(
     }
 
     if let Some((sy, ey)) = strip {
-        push_strip(&mut damage, canvas.width, sy, ey);
+        push_strip(out_damage, canvas.width, sy, ey);
     }
 
     if !params.show_topbar
@@ -275,7 +282,16 @@ pub fn render_frame(
             bell_accent_color(default_bg),
         );
     }
+}
 
+#[cfg(test)]
+pub fn render_frame(
+    canvas: &mut Canvas<'_>,
+    font: &mut FontRenderer,
+    params: FrameParams<'_>,
+) -> Vec<DamageRect> {
+    let mut damage = Vec::new();
+    render_frame_into(canvas, font, params, &mut damage);
     damage
 }
 
@@ -310,7 +326,26 @@ fn render_row(
     let term = ctx.term;
     let row_cells = term.visible_row(row);
     let col_limit = ctx.max_visible_cols.min(row_cells.len());
-    let row_end_col = if ctx.has_selection {
+    let selected_cols: Option<(usize, usize)> = ctx.selection_bounds.and_then(|(start, end)| {
+        let abs_row = term.screen_to_abs_row(row);
+        if abs_row < start.abs_row || abs_row > end.abs_row {
+            return None;
+        }
+        let c0 = if abs_row == start.abs_row {
+            start.col
+        } else {
+            0
+        };
+        let c1 = if abs_row == end.abs_row {
+            end.col
+        } else {
+            usize::MAX
+        };
+        (c0 <= c1).then_some((c0, c1))
+    });
+    let is_col_selected =
+        |col: usize| -> bool { selected_cols.is_some_and(|(c0, c1)| col >= c0 && col <= c1) };
+    let row_end_col = if selected_cols.is_some() {
         ctx.max_visible_cols
     } else {
         col_limit
@@ -320,7 +355,7 @@ fn render_row(
     let mut run_start = 0usize;
     let mut run_bg = ctx.default_bg;
     for col in 0..row_end_col {
-        let bg = if ctx.has_selection && term.is_screen_cell_selected(row, col) {
+        let bg = if is_col_selected(col) {
             SELECTION_BG
         } else if let Some(cell) = row_cells.get(col) {
             cell.bg
@@ -395,7 +430,7 @@ fn render_row(
         };
 
         let on_focused_block = focused_block_cursor_on_row && col == term.cursor_x;
-        let is_selected = ctx.has_selection && term.is_screen_cell_selected(row, col);
+        let is_selected = is_col_selected(col);
         let mut fg = if on_focused_block {
             ctx.cursor_text_fg
         } else if is_selected {
@@ -820,6 +855,98 @@ mod tests {
             count_color_in_rect(&canvas, 0, 2, width, 6, DEFAULT_BG),
             width * 6,
             "show_topbar=false must not paint topbar"
+        );
+    }
+
+    #[test]
+    fn render_frame_into_clears_and_reuses_damage_capacity() {
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let width = 200;
+        let height = 100;
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+        let term = Terminal::new(10, 3);
+
+        let mut damage = Vec::with_capacity(8);
+        let orig_ptr = damage.as_ptr();
+        let orig_cap = damage.capacity();
+
+        render_frame_into(
+            &mut canvas,
+            &mut font,
+            make_params(&term, DirtyState::all()),
+            &mut damage,
+        );
+        assert_eq!(damage.len(), 1);
+        assert_eq!(damage.as_ptr(), orig_ptr);
+        assert_eq!(damage.capacity(), orig_cap);
+
+        // Subsequent empty dirty state must clear stale damage rects without reallocating.
+        render_frame_into(
+            &mut canvas,
+            &mut font,
+            make_params(&term, DirtyState::empty()),
+            &mut damage,
+        );
+        assert!(damage.is_empty());
+        assert_eq!(damage.as_ptr(), orig_ptr);
+        assert_eq!(damage.capacity(), orig_cap);
+    }
+
+    #[test]
+    fn hoisted_selection_renders_single_and_multi_row_ranges_accurately() {
+        use crate::clipboard::Selection;
+
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let width = cell_w * 6;
+        let height = cell_h * 4;
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+
+        let mut term = Terminal::new(6, 4);
+        term.cursor_visible = false;
+        // Reversed multi-row selection from (row 2, col 1) back up to (row 0, col 3):
+        // Row 0: cols 3..=5 selected; Row 1: cols 0..=5 selected; Row 2: cols 0..=1 selected; Row 3: none.
+        term.set_selection(Some(Selection::range(
+            GridPoint { abs_row: 2, col: 1 },
+            GridPoint { abs_row: 0, col: 3 },
+        )));
+
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        render_frame(&mut canvas, &mut font, params);
+
+        let cell_area = cell_w * cell_h;
+        // Row 0: col 2 unselected, col 3 selected
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 2, 0, cell_w, cell_h, SELECTION_BG),
+            0
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 3, 0, cell_w, cell_h, SELECTION_BG),
+            cell_area
+        );
+        // Row 1: full row selected
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, cell_h, cell_w * 6, cell_h, SELECTION_BG),
+            cell_area * 6
+        );
+        // Row 2: col 1 selected, col 2 unselected
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w, cell_h * 2, cell_w, cell_h, SELECTION_BG),
+            cell_area
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 2, cell_h * 2, cell_w, cell_h, SELECTION_BG),
+            0
+        );
+        // Row 3: unselected
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, cell_h * 3, cell_w * 6, cell_h, SELECTION_BG),
+            0
         );
     }
 }

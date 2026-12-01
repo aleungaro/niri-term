@@ -5,14 +5,21 @@ pub struct Canvas<'a> {
     pub bytes: &'a mut [u8],
     pub width: usize,
     pub height: usize,
+    eff_height: usize,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(bytes: &'a mut [u8], width: usize, height: usize) -> Self {
+        let eff_height = if width == 0 {
+            0
+        } else {
+            height.min((bytes.len() / 4) / width)
+        };
         Self {
             bytes,
             width,
             height,
+            eff_height,
         }
     }
 
@@ -28,16 +35,15 @@ impl<'a> Canvas<'a> {
     /// Draws a solid axis-aligned rectangle using contiguous row slice fills.
     #[inline]
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Rgb) {
-        if self.width == 0 {
+        if self.width == 0 || self.eff_height == 0 {
             return;
         }
-        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let eff_height = self.height.min(pixels.len() / self.width);
         let x_end = x.saturating_add(w).min(self.width);
-        let y_end = y.saturating_add(h).min(eff_height);
+        let y_end = y.saturating_add(h).min(self.eff_height);
         if x >= x_end || y >= y_end {
             return;
         }
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
 
         let px = color.to_argb8888().to_le_bytes();
         if x == 0 && x_end == self.width {
@@ -60,20 +66,19 @@ impl<'a> Canvas<'a> {
         color: Rgb,
         alpha: u8,
     ) {
-        if alpha == 0 || self.width == 0 {
+        if alpha == 0 || self.width == 0 || self.eff_height == 0 {
             return;
         }
         if alpha == 255 {
             self.fill_rect(x, y, w, h, color);
             return;
         }
-        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let eff_height = self.height.min(pixels.len() / self.width);
         let x_end = x.saturating_add(w).min(self.width);
-        let y_end = y.saturating_add(h).min(eff_height);
+        let y_end = y.saturating_add(h).min(self.eff_height);
         if x >= x_end || y >= y_end {
             return;
         }
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
 
         let a = alpha as u32;
         let inv = 255 - a;
@@ -119,7 +124,8 @@ impl<'a> Canvas<'a> {
         color: Rgb,
     ) {
         let x_end = x.saturating_add(w).min(self.width);
-        if x >= x_end || base_y >= self.height {
+        let eff_height = self.eff_height;
+        if x >= x_end || base_y >= eff_height {
             return;
         }
         let amp = amplitude.max(1);
@@ -129,7 +135,6 @@ impl<'a> Canvas<'a> {
         let px = color.to_argb8888().to_le_bytes();
         let width = self.width;
         let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let eff_height = self.height.min(pixels.len() / width.max(1));
 
         for gx in x..x_end {
             let phase = gx % period;
@@ -155,27 +160,34 @@ impl<'a> Canvas<'a> {
         fg: Rgb,
     ) {
         let width = self.width;
-        let height = self.height;
-        if bmp_w == 0 || bmp_h == 0 || width == 0 || height == 0 {
+        let eff_height = self.eff_height;
+        if bmp_w == 0 || bmp_h == 0 || width == 0 || eff_height == 0 {
             return;
         }
 
-        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let eff_height = height.min(pixels.len() / width);
-        let max_rows = bmp_h.min(bitmap.len() / bmp_w);
+        let max_rows = match bmp_w.checked_mul(bmp_h) {
+            Some(needed) if bitmap.len() >= needed => bmp_h,
+            _ => bmp_h.min(bitmap.len() / bmp_w),
+        };
+        if max_rows == 0 {
+            return;
+        }
+        let max_rows_i = max_rows.min(isize::MAX as usize) as isize;
+        let bmp_w_i = bmp_w.min(isize::MAX as usize) as isize;
 
         let row_start = y0.saturating_neg().max(0) as usize;
         let row_end = (eff_height as isize)
             .saturating_sub(y0)
-            .clamp(0, max_rows as isize) as usize;
+            .clamp(0, max_rows_i) as usize;
         let col_start = x0.saturating_neg().max(0) as usize;
         let col_end = (width as isize)
             .saturating_sub(x0)
-            .clamp(0, bmp_w as isize) as usize;
+            .clamp(0, bmp_w_i) as usize;
         if row_start >= row_end || col_start >= col_end {
             return;
         }
 
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
         let solid_px = [fg.2, fg.1, fg.0, 0xFF];
         let span = col_end - col_start;
         let dst_x_start = (x0 + col_start as isize) as usize;
@@ -203,23 +215,30 @@ impl<'a> Canvas<'a> {
         fg: Rgb,
     ) {
         let width = self.width;
-        let height = self.height;
-        if bmp_w == 0 || bmp_h == 0 || width == 0 || height == 0 {
+        let eff_height = self.eff_height;
+        if bmp_w == 0 || bmp_h == 0 || width == 0 || eff_height == 0 {
             return;
         }
 
-        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let eff_height = height.min(pixels.len() / width);
-        let max_rows = bmp_h.min(bitmap.len() / bmp_w);
+        let max_rows = match bmp_w.checked_mul(bmp_h) {
+            Some(needed) if bitmap.len() >= needed => bmp_h,
+            _ => bmp_h.min(bitmap.len() / bmp_w),
+        };
+        if max_rows == 0 {
+            return;
+        }
+        let max_rows_i = max_rows.min(isize::MAX as usize) as isize;
+        let bmp_w_i = bmp_w.min(isize::MAX as usize) as isize;
 
         let row_start = y0.saturating_neg().max(0) as usize;
         let row_end = (eff_height as isize)
             .saturating_sub(y0)
-            .clamp(0, max_rows as isize) as usize;
+            .clamp(0, max_rows_i) as usize;
         if row_start >= row_end {
             return;
         }
 
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
         let solid_px = [fg.2, fg.1, fg.0, 0xFF];
         let half_h = (bmp_h / 2) as isize;
 
@@ -229,7 +248,7 @@ impl<'a> Canvas<'a> {
             let col_start = row_x0.saturating_neg().max(0) as usize;
             let col_end = (width as isize)
                 .saturating_sub(row_x0)
-                .clamp(0, bmp_w as isize) as usize;
+                .clamp(0, bmp_w_i) as usize;
             if col_start >= col_end {
                 continue;
             }
@@ -373,5 +392,19 @@ mod tests {
         let white = Rgb(0xFF, 0xFF, 0xFF);
         canvas.blend_bitmap_italic(isize::MAX, 0, 1, 8, &mask, white);
         canvas.blend_bitmap_italic(isize::MIN, 0, 1, 8, &mask, white);
+    }
+
+    #[test]
+    fn blend_bitmap_handles_truncated_and_overflowing_dimensions_without_panic() {
+        let mut raw = vec![0u8; 8 * 8 * 4];
+        let mut canvas = Canvas::new(&mut raw, 8, 8);
+        let white = Rgb(0xFF, 0xFF, 0xFF);
+        // Truncated bitmap: claims 4x4 (16 bytes) but only supplies 6 bytes (1 full row).
+        let short_mask = [255u8; 6];
+        canvas.blend_bitmap(0, 0, 4, 4, &short_mask, white);
+        canvas.blend_bitmap_italic(0, 2, 4, 4, &short_mask, white);
+        // Overflowing bmp_w * bmp_h must fall back safely without overflow or panic.
+        canvas.blend_bitmap(0, 0, usize::MAX, 2, &short_mask, white);
+        canvas.blend_bitmap_italic(0, 0, usize::MAX, 2, &short_mask, white);
     }
 }

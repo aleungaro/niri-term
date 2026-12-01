@@ -6,7 +6,7 @@ use crate::term::color::{
 };
 
 use super::canvas::Canvas;
-use super::font::FontRenderer;
+use super::font::{FontRenderer, GlyphBatch};
 
 /// Logical pixel height of the minimal flat top bar.
 pub const TOPBAR_HEIGHT_LOGICAL: usize = 28;
@@ -214,6 +214,7 @@ pub fn draw_topbar(
         return bar_height;
     }
 
+    let mut batch = font.begin_frame();
     let content_h = bar_height.saturating_sub(border_px);
     let start_y = content_h.saturating_sub(char_h) / 2;
     let margin = (10 * scale_120 as usize + 60) / 120;
@@ -235,7 +236,7 @@ pub fn draw_topbar(
             let bx = canvas.width - badge_w - margin;
             draw_text_iter(
                 canvas,
-                font,
+                &mut batch,
                 bx,
                 badge.iter().copied(),
                 TextRunStyle {
@@ -274,13 +275,19 @@ pub fn draw_topbar(
         let keep = max_center_chars.saturating_sub(1);
         draw_text_iter(
             canvas,
-            font,
+            &mut batch,
             center_x,
             params.label.chars().take(keep).chain(std::iter::once('…')),
             label_style,
         );
     } else {
-        draw_text_iter(canvas, font, center_x, params.label.chars(), label_style);
+        draw_text_iter(
+            canvas,
+            &mut batch,
+            center_x,
+            params.label.chars(),
+            label_style,
+        );
     }
 
     // 3. Left-aligned working directory (smart-shortened so it never collides with centered title).
@@ -293,13 +300,13 @@ pub fn draw_topbar(
                 ..base_style
             };
             if cwd.chars().count() <= max_cwd_chars {
-                draw_text_iter(canvas, font, margin, cwd.chars(), cwd_style);
+                draw_text_iter(canvas, &mut batch, margin, cwd.chars(), cwd_style);
             } else {
                 let mut cwd_buf = [' '; 256];
                 let len = shorten_cwd_into(cwd, max_cwd_chars, &mut cwd_buf);
                 draw_text_iter(
                     canvas,
-                    font,
+                    &mut batch,
                     margin,
                     cwd_buf[..len].iter().copied(),
                     cwd_style,
@@ -313,14 +320,14 @@ pub fn draw_topbar(
 
 fn draw_text_iter(
     canvas: &mut Canvas<'_>,
-    font: &mut FontRenderer,
+    batch: &mut GlyphBatch<'_>,
     start_x: usize,
     chars: impl IntoIterator<Item = char>,
     style: TextRunStyle,
 ) {
     for (i, ch) in chars.into_iter().enumerate() {
         if ch != ' ' {
-            font.draw_char_with_metrics(
+            batch.draw_char_with_metrics(
                 canvas,
                 start_x + i * style.char_w,
                 style.start_y,

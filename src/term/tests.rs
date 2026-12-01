@@ -1283,3 +1283,219 @@ fn row_bulk_ops_k_x_p_at_consume_grid_budget_and_stop_when_exhausted() {
     parser.advance(&mut wide, b"\x1b[1;2H\x1b[0K\x1b[1K\x1b[2K\x1b[3X\x1b[2P\x1b[2@");
     assert_eq!(row_text(wide.visible_row(0)), "ABCDEF");
 }
+
+#[test]
+fn scoped_selection_dirtying_skips_plain_click_and_dirties_only_affected_rows() {
+    let mut term = Terminal::with_config(16, 6, DEFAULT_FG, DEFAULT_BG, 16);
+    let mut parser = vte::Parser::new();
+    parser.advance(
+        &mut term,
+        b"hist0\r\nhist1\r\nrow0 alpha\r\nrow1 beta\r\nrow2 gamma\r\nrow3 delta\r\nrow4 eps\r\nrow5 zeta",
+    );
+    assert_eq!(term.scrollback_len(), 2);
+    let _ = term.take_dirty_state();
+
+    // 1) Plain click: None -> Some(empty) -> None must not dirty any row.
+    let click_pt = GridPoint {
+        abs_row: term.screen_to_abs_row(2),
+        col: 3,
+    };
+    term.set_selection(Some(Selection::new(click_pt)));
+    assert!(term.take_dirty_state().is_empty());
+
+    term.set_selection(None);
+    assert!(term.take_dirty_state().is_empty());
+
+    // 2) Dragging across 1 row (screen row 2) marks ONLY row 2 dirty (not `all`).
+    let r2_abs = term.screen_to_abs_row(2);
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: r2_abs, col: 0 },
+        GridPoint { abs_row: r2_abs, col: 4 },
+    )));
+    let d1 = term.take_dirty_state();
+    assert!(!d1.all);
+    for r in 0..term.rows {
+        assert_eq!(d1.is_row_dirty(r), r == 2, "unexpected dirty bit for row {r}");
+    }
+
+    // 3) Extending drag on the same row still marks ONLY row 2 dirty.
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: r2_abs, col: 0 },
+        GridPoint { abs_row: r2_abs, col: 9 },
+    )));
+    let d2 = term.take_dirty_state();
+    assert!(!d2.all);
+    for r in 0..term.rows {
+        assert_eq!(d2.is_row_dirty(r), r == 2, "unexpected dirty bit for row {r}");
+    }
+
+    // 4) Extending down to row 3 marks ONLY rows 2 and 3 dirty; shrinking back marks rows 2 and 3.
+    let r3_abs = term.screen_to_abs_row(3);
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: r2_abs, col: 0 },
+        GridPoint { abs_row: r3_abs, col: 3 },
+    )));
+    let d3 = term.take_dirty_state();
+    assert!(!d3.all);
+    for r in 0..term.rows {
+        assert_eq!(
+            d3.is_row_dirty(r),
+            r == 2 || r == 3,
+            "unexpected dirty bit for row {r}"
+        );
+    }
+
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: r2_abs, col: 0 },
+        GridPoint { abs_row: r2_abs, col: 3 },
+    )));
+    let d4 = term.take_dirty_state();
+    assert!(!d4.all);
+    for r in 0..term.rows {
+        assert_eq!(
+            d4.is_row_dirty(r),
+            r == 2 || r == 3,
+            "unexpected dirty bit for row {r}"
+        );
+    }
+
+    // 5) Clearing selection marks ONLY previously selected row 2 dirty.
+    term.set_selection(None);
+    let d5 = term.take_dirty_state();
+    assert!(!d5.all);
+    for r in 0..term.rows {
+        assert_eq!(d5.is_row_dirty(r), r == 2, "unexpected dirty bit for row {r}");
+    }
+
+    // 6) select_word_at marks ONLY the affected row(s), not `all`.
+    term.select_word_at(4, 5);
+    let d6 = term.take_dirty_state();
+    assert!(!d6.all);
+    for r in 0..term.rows {
+        assert_eq!(d6.is_row_dirty(r), r == 4, "unexpected dirty bit for row {r}");
+    }
+
+    // Switching word selection from row 4 to row 1 dirties ONLY rows 1 and 4.
+    term.select_word_at(1, 5);
+    let d7 = term.take_dirty_state();
+    assert!(!d7.all);
+    for r in 0..term.rows {
+        assert_eq!(
+            d7.is_row_dirty(r),
+            r == 1 || r == 4,
+            "unexpected dirty bit for row {r}"
+        );
+    }
+
+    // 7) Setting and clearing a selection that is completely off-screen (in scrollback) dirties
+    //    only the previously visible row when switching off-screen, and zero rows when clearing.
+    term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: 0, col: 0 },
+        GridPoint { abs_row: 0, col: 4 },
+    )));
+    let d8 = term.take_dirty_state();
+    assert!(!d8.all);
+    for r in 0..term.rows {
+        assert_eq!(d8.is_row_dirty(r), r == 1, "unexpected dirty bit for row {r}");
+    }
+    term.set_selection(None);
+    assert!(term.take_dirty_state().is_empty());
+}
+
+#[test]
+fn csi_j_erases_in_place_without_flattening_rotated_ring_and_shrinks_scrollback() {
+    let mut term = Terminal::with_config(10, 5, DEFAULT_FG, DEFAULT_BG, 64);
+    let mut parser = vte::Parser::new();
+
+    // Populate scrollback and rotate ring buffer so grid_top != 0.
+    for i in 0..20 {
+        parser.advance(&mut term, format!("LINE{i:02}\r\n").as_bytes());
+    }
+    assert!(term.scrollback.len() >= 15);
+    assert!(term.scrollback.capacity() >= term.scrollback.len());
+    assert_ne!(term.grid_top, 0);
+
+    // Write distinct content on all 5 visible rows (including wide chars at erase cursor positions).
+    parser.advance(
+        &mut term,
+        "\x1b[1;1H0000000000\x1b[2;1Hab中efg\x1b[3;1H2222222222\x1b[4;1H3333333333\x1b[5;1H4444444444\x1b[2;4H"
+            .as_bytes(),
+    );
+    let grid_top_before = term.grid_top;
+    assert_ne!(grid_top_before, 0);
+    let _ = term.take_dirty_state();
+
+    // CSI 0 J from row 1, col 3 (spacer of `中`) with BCE bg color:
+    // must keep grid_top unchanged, preserve row 0 & cols 0..2 of row 1, clear wide lead at col 2,
+    // fill row 1[3..] and rows 2..5 with BCE bg, and dirty only rows 1..5.
+    let bce_bg = Rgb(0x12, 0x34, 0x56);
+    parser.advance(&mut term, b"\x1b[48;2;18;52;86m\x1b[0J");
+    assert_eq!(term.grid_top, grid_top_before);
+    assert_eq!(row_text(term.visible_row(0)), "0000000000");
+    assert_eq!(row_text(term.visible_row(1)), "ab");
+    assert_eq!(term.visible_row(1)[2].ch, ' ');
+    assert!(!term.visible_row(1)[2].is_wide());
+    assert_eq!(term.visible_row(1)[3].bg, bce_bg);
+    for r in 2..5 {
+        assert_eq!(row_text(term.visible_row(r)), "");
+        assert!(term.visible_row(r).iter().all(|c| c.bg == bce_bg));
+    }
+    let d0 = term.take_dirty_state();
+    assert!(!d0.all);
+    assert!(!d0.is_row_dirty(0));
+    for r in 1..5 {
+        assert!(d0.is_row_dirty(r));
+    }
+
+    // Refill rows while preserving rotated grid_top, position cursor at row 2, col 2 (lead of `漢`),
+    // clear dirty state, then test CSI 1 J.
+    parser.advance(
+        &mut term,
+        "\x1b[0m\x1b[1;1HAAAAAAAAAA\x1b[2;1HBBBBBBBBBB\x1b[3;1Hcd漢xyz\x1b[4;1HDDDDDDDDDD\x1b[5;1HEEEEEEEEEE\x1b[3;3H"
+            .as_bytes(),
+    );
+    assert_eq!(term.grid_top, grid_top_before);
+    let _ = term.take_dirty_state();
+
+    let bce_bg2 = Rgb(0x65, 0x43, 0x21);
+    parser.advance(&mut term, b"\x1b[48;2;101;67;33m\x1b[1J");
+    assert_eq!(term.grid_top, grid_top_before);
+    for r in 0..2 {
+        assert_eq!(row_text(term.visible_row(r)), "");
+        assert!(term.visible_row(r).iter().all(|c| c.bg == bce_bg2));
+    }
+    // Row 2: cols 0..=2 erased with bce_bg2, col 3 (former spacer of `漢`) blanked, cols 4..7 remain "xyz".
+    for col in 0..=2 {
+        assert_eq!(term.visible_row(2)[col].ch, ' ');
+        assert_eq!(term.visible_row(2)[col].bg, bce_bg2);
+    }
+    assert_eq!(term.visible_row(2)[3].ch, ' ');
+    assert!(!term.visible_row(2)[3].is_wide_spacer());
+    assert_eq!(term.visible_row(2)[4].ch, 'x');
+    assert_eq!(term.visible_row(2)[5].ch, 'y');
+    assert_eq!(term.visible_row(2)[6].ch, 'z');
+    assert_eq!(row_text(term.visible_row(3)), "DDDDDDDDDD");
+    assert_eq!(row_text(term.visible_row(4)), "EEEEEEEEEE");
+    let d1 = term.take_dirty_state();
+    assert!(!d1.all);
+    for r in 0..=2 {
+        assert!(d1.is_row_dirty(r));
+    }
+    assert!(!d1.is_row_dirty(3));
+    assert!(!d1.is_row_dirty(4));
+
+    // CSI 3 J clears scrollback AND shrinks deque capacity to 0.
+    assert!(term.scrollback.capacity() > 0);
+    parser.advance(&mut term, b"\x1b[3J");
+    assert_eq!(term.scrollback.len(), 0);
+    assert_eq!(term.scrollback.capacity(), 0);
+
+    // Repopulate scrollback and verify ESC c (reset_in_place) also shrinks deque capacity to 0.
+    for i in 0..20 {
+        parser.advance(&mut term, format!("MORE{i:02}\r\n").as_bytes());
+    }
+    assert!(term.scrollback.capacity() > 0);
+    parser.advance(&mut term, b"\x1bc");
+    assert_eq!(term.scrollback.len(), 0);
+    assert_eq!(term.scrollback.capacity(), 0);
+}

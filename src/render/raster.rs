@@ -6,10 +6,10 @@ const MAX_OUTLINE_OPS: usize = 4096;
 
 /// Rasterized glyph metrics and compact 8-bit coverage mask produced lazily on demand.
 pub struct RasterizedGlyph {
-    pub xmin: i32,
-    pub ymin: i32,
-    pub width: usize,
-    pub height: usize,
+    pub xmin: i16,
+    pub ymin: i16,
+    pub width: u16,
+    pub height: u16,
     pub bitmap: Box<[u8]>,
 }
 
@@ -61,10 +61,10 @@ pub fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, px: f32) -> Rasterize
     }
 
     RasterizedGlyph {
-        xmin: x_min_px as i32,
-        ymin: y_min_px as i32,
-        width,
-        height,
+        xmin: x_min_px.clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+        ymin: y_min_px.clamp(i16::MIN as f32, i16::MAX as f32) as i16,
+        width: width as u16,
+        height: height as u16,
         bitmap: builder.into_bitmap(),
     }
 }
@@ -331,6 +331,11 @@ impl OutlineBuilder for CoverageBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rasterized_glyph_is_compact_24_bytes() {
+        assert_eq!(size_of::<RasterizedGlyph>(), 24);
+    }
 
     #[test]
     fn coverage_builder_caps_outline_ops() {

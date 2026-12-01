@@ -90,7 +90,8 @@ impl MappedFont {
                 backing: FontBacking::Mmap(mmap),
             })
         } else {
-            let mut buf = Vec::new();
+            let cap = (meta.len().min(MAX_FONT_BYTES) as usize).saturating_add(1);
+            let mut buf = Vec::with_capacity(cap);
             file.take(MAX_FONT_BYTES + 1).read_to_end(&mut buf).ok()?;
             if buf.is_empty() || (buf.len() as u64) > MAX_FONT_BYTES {
                 return None;

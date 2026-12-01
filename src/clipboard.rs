@@ -49,6 +49,7 @@ impl Selection {
         }
     }
 
+    #[cfg(test)]
     pub fn contains(self, abs_row: usize, col: usize) -> bool {
         if self.is_empty() {
             return false;

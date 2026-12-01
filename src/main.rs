@@ -36,7 +36,7 @@ use smithay_client_toolkit::{
         WaylandSurface,
         xdg::{XdgShell, window::WindowDecorations},
     },
-    shm::{Shm, slot::SlotPool},
+    shm::Shm,
 };
 
 use config::{AppConfig, CursorStyle};
@@ -84,6 +84,25 @@ fn run(cfg: AppConfig) -> Result<(), String> {
     let primary_selection_manager = PrimarySelectionManagerState::bind(&globals, &qh).ok();
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
 
+    let surface = compositor.create_surface(&qh);
+    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
+    window.set_title(cfg.title.as_deref().unwrap_or(APP_NAME));
+    window.set_app_id(cfg.app_id.as_deref().unwrap_or(APP_NAME));
+    window.set_min_size(Some((160, 100)));
+
+    if let Ok(token) = env::var("XDG_ACTIVATION_TOKEN") {
+        if !token.is_empty() {
+            if let Ok(activation) = ActivationState::bind(&globals, &qh) {
+                activation.activate::<App>(window.wl_surface(), token);
+            }
+        }
+    }
+
+    let fractional_scale =
+        FractionalScaleState::bind_and_attach(&globals, &qh, window.wl_surface());
+    window.commit();
+    let _ = conn.flush();
+
     let font = FontRenderer::with_font(cfg.font_size, cfg.font_path.as_deref())?;
     let (init_cols, init_rows) =
         App::initial_grid_size(&font, cfg.padding_logical, cfg.topbar);
@@ -128,27 +147,6 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         )
         .map_err(|e| format!("failed to register PTY fd in event loop: {e}"))?;
 
-    let surface = compositor.create_surface(&qh);
-    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title(cfg.title.as_deref().unwrap_or(APP_NAME));
-    window.set_app_id(cfg.app_id.as_deref().unwrap_or(APP_NAME));
-    window.set_min_size(Some((160, 100)));
-
-    let fractional_scale =
-        FractionalScaleState::bind_and_attach(&globals, &qh, window.wl_surface());
-    window.commit();
-
-    if let Ok(token) = env::var("XDG_ACTIVATION_TOKEN") {
-        if !token.is_empty() {
-            if let Ok(activation) = ActivationState::bind(&globals, &qh) {
-                activation.activate::<App>(window.wl_surface(), token);
-            }
-        }
-    }
-
-    let pool = SlotPool::new((INITIAL_WIDTH * INITIAL_HEIGHT * 4) as usize, &shm)
-        .map_err(|e| format!("failed to allocate wl_shm SlotPool: {e}"))?;
-
     let initial_cwd = if cfg.topbar {
         pty.working_directory()
     } else {
@@ -185,10 +183,13 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         pointer_state: PointerState::default(),
         last_serial: 0,
         window,
-        pool,
+        pool: None,
         buffer: None,
         buf_dimensions: (0, 0),
         opaque_region_size: None,
+        last_viewport_size: None,
+        last_buffer_scale: None,
+        damage_buf: Vec::new(),
         logical_width: INITIAL_WIDTH,
         logical_height: INITIAL_HEIGHT,
         scale_120: MIN_SCALE_120,
@@ -243,8 +244,9 @@ fn run(cfg: AppConfig) -> Result<(), String> {
             && !app.frame_pending
             && (!app.term.sync_update || app.sync_timed_out)
         {
-            app.draw();
-            let _ = conn.flush();
+            if app.draw() {
+                let _ = conn.flush();
+            }
         }
     }
 
