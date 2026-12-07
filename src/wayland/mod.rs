@@ -25,6 +25,7 @@ use smithay_client_toolkit::{
             Connection, QueueHandle,
             protocol::{wl_keyboard, wl_seat, wl_shm},
         },
+        csd_frame::{WindowManagerCapabilities, WindowState},
         protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     },
     registry::RegistryState,
@@ -331,6 +332,8 @@ pub struct App {
     pub(crate) last_serial: u32,
 
     pub(crate) window: Window,
+    pub(crate) window_state: WindowState,
+    pub(crate) window_capabilities: WindowManagerCapabilities,
     pub(crate) pool: Option<SlotPool>,
     pub(crate) buffer: Option<Buffer>,
     pub(crate) buf_dimensions: (u32, u32),
@@ -735,6 +738,17 @@ impl App {
         action
     }
 
+    pub(crate) fn current_phys_width(&self) -> usize {
+        let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let (phys_w, _) = physical_dimensions_for_surface(
+            self.logical_width,
+            self.logical_height,
+            scale_120,
+            self.fractional_scale.viewport().is_some(),
+        );
+        phys_w as usize
+    }
+
     pub(crate) fn update_grid_geometry(&mut self) {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let (phys_w, phys_h) = physical_dimensions_for_surface(
@@ -763,6 +777,8 @@ impl App {
                 usable_h.min(u16::MAX as usize) as u16,
             );
         }
+        self.pointer_state
+            .update_close_button_hover(phys_w, scale_120, self.show_topbar);
         self.force_full_redraw = true;
         self.dirty_topbar = true;
         self.dirty = true;
@@ -1095,6 +1111,7 @@ impl App {
                 has_active_command: active_cmd.is_some(),
                 show_topbar: self.show_topbar,
                 bell_active: self.bell_active,
+                close_button: self.pointer_state.close_button_state(),
                 focused: self.focused,
                 scale_120,
                 padding_logical: self.padding_logical,

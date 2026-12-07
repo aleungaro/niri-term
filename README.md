@@ -2,7 +2,7 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` — 5 direct crates, zero GPU/GTK/FreeType dependencies).
 
-## Features (v1.9.5)
+## Features (v1.10.0)
 
 - **Fractional Scaling & Opaque Surface Hint:** Native `wp_fractional_scale_v1` + `wp_viewporter` support (with clean integer-scale fallback when absent), cached `viewport.set_destination` / `set_buffer_scale` requests, early cold-start `window.commit()` overlapped with font/PTY startup, and `wl_surface.set_opaque_region` so the compositor skips alpha blending beneath the terminal window.
 - **Native Wayland Clipboard, Primary Selection & Cursor Shape:** Click-and-drag or double-click word selection auto-publishes to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Default` arrow over the top bar or mouse-reporting TUIs) with idle pointer-motion fast paths.
@@ -11,7 +11,7 @@ A clean, minimal, native Wayland terminal emulator written in Rust, tailored for
 - **Full Mouse Reporting & Keyboard Ergonomics:** Complete xterm/SGR mouse reporting (`?1000` normal, `?1002` button-motion, `?1003` any-motion, `?1006` SGR) with `Shift` bypass for local selection/paste inside TUI apps, smooth 1:1 touchpad and wheel scrolling, and `Ctrl+<key>` / `Ctrl+Alt+<key>` + non-Latin keyboard layout fixes.
 - **Terminal Modes, Cursor Shapes & Escape Sequences:** `DECSCUSR` cursor shapes (`block`, `beam`, `underline` with zero blink timer), `OSC 10`/`11`/`4` dynamic colors, toggleable write-only `OSC 52` clipboard copy (`osc52 = write-only|off`, `--no-osc52`; read `?` queries always ignored), `DEC ?2026` synchronized output (with 100 ms safety timer), `?1004` focus reporting, `?7` autowrap, `?6` origin mode, `ESC ( 0` DEC Special Graphics charset, and a debounced visual `BEL` indicator (header tint or 2 px top-edge flash in `--no-topbar` mode).
 - **Dirty-Row Partial Rendering & True `0.0` Idle Wakeups Pipeline:** Per-row dirty tracking with zero-allocation `render_frame_into` damage reuse and hoisted selection bounds (`0.003 ms` / `3 µs` 1-row typing frames on `1920×1080`, `0.45–0.70 ms` full frames), no-op `configure` filtering and 1-row/0-row focus switch repaints (0 rows dirtied for Beam/Underline cursors), conditional Wayland socket flushing, lazy `SlotPool` allocation on first compositor configure with `2.5×` shrink hysteresis, compact `24 B` `RasterizedGlyph` direct-indexed ASCII + 2 MiB 2-generation glyph cache (reclaiming map buckets via `mem::take` on zoom/scale), read-only `mmap` TrueType loading (`memmap2` + `ttf-parser`), analytic area-coverage rasterizer (`src/render/raster.rs`), `wl_surface.frame` vsync pacing, `BoundedVteParser` CSI span coalescing + branchless O(1) circular grid scrolling (`48.2–56.5 MB/s`), lazily allocated trailing-space-trimmed scrollback ring buffer (default `3,000` lines, `scrollback.shrink_to_fit()` on `CSI 3 J` / `ESC c`), and true `0.0` idle wakeups/sec even inside idle `nvim`/`tmux`/`ssh`/`less` via foreground-poll timer backoff (`150 ms → 500 ms → 500 ms → Drop`) and skipped `/proc/<pid>/cwd` reads in `--no-topbar` mode.
-- **Toggleable Light-Harmonized Top Bar:** Minimal 28 px flat header (`topbar = on|off` or `--no-topbar`) that automatically harmonizes with light and dark backgrounds, displaying the live smart-shortened working directory (`/proc/<pgrp>/cwd`), active foreground commands, `[↑ N]` scrollback offset, and `BEL` flash with zero per-frame heap allocations.
+- **Toggleable Light-Harmonized Top Bar & Native Headerbar Controls:** Minimal 28 px flat header (`topbar = on|off` or `--no-topbar`) that automatically harmonizes with light and dark backgrounds, displaying the live smart-shortened working directory (`/proc/<pgrp>/cwd`), active foreground commands, `[↑ N]` scrollback offset, `BEL` flash, and an anti-aliased HiDPI-crisp right-aligned close button (`×`) with hover/press/cancel-on-drag-off states and zero per-frame heap allocations. Supports standard Wayland/niri `xdg_toplevel` headerbar interactions: left-drag to move (`xdg_toplevel.move`), double-click to toggle maximize (when advertised by compositor `wm_capabilities`), and right-click for the compositor window menu (`xdg_toplevel.show_window_menu`).
 - **Pixel-Exact Box, Block & Braille Drawing (`src/render/boxdraw.rs`):** Procedural integer-aligned rendering for Unicode Box Drawing (`U+2500..=U+257F`, light/heavy/double junctions, rounded corners `╭╮╰╯`, dashes, diagonals), Block Elements & Shades (`U+2580..=U+259F`), and Braille Patterns (`U+2800..=U+28FF`) so `nvim`, `tmux`, `btop`, `lazygit`, and `tree` borders connect with zero seams at any zoom level or fractional/HiDPI scale.
 - **Security Hardened:** `#![deny(unsafe_code)]` outside `src/pty.rs` and `src/render/font_mmap.rs`, async-signal-safe `chdir` + `execvpe` + `SYS_close_range` child FD isolation with `RLIMIT_NOFILE`-bounded `close()` fallback, non-blocking (`O_NONBLOCK | O_CLOEXEC | O_NOCTTY`) TOCTOU-free `fstat` + bounded reads for config & font loading (absolute `XDG_CONFIG_HOME` validation; zero-copy `mmap` restricted to non-root processes on `fstatfs`-verified local immutable-safe filesystems for root-owned system fonts, with bounded owned fallback otherwise), finite font metrics & saturating/slice-bounded canvas blitting, finite-coordinate & op-capped TTF outline rasterization, session- and pgrp-verified `/proc/<pid>/stat` process inspection with cached pgrp lookup and rate-limited/capped `/proc` scanning (`500 ms` / `2048` entries), bounded streaming OSC parser (`256 KiB` cap with automatic buffer release), hard terminal grid caps (`1024×512`), toggleable write-only `OSC 52` (`osc52 = write-only|off`, `--no-osc52`, strict RFC 4648 base64), per-read-cycle ANSI query/REP budgets, Bidi/control/NUL sanitization & caps for process/window labels and CLI `--title`/`--app-id`, paste ESC stripping, and non-blocking bounded clipboard pipes (`O_NONBLOCK` + concurrency/timeouts) and glyph/font/paste/surface buffers.
 
@@ -36,11 +36,11 @@ src/
 ├── render/
 │   ├── mod.rs           # Dirty-row frame composition (zero-alloc render_frame_into, hoisted selection, top bar, cursor, BEL)
 │   ├── boxdraw.rs       # Pixel-exact Unicode box drawing, blocks, shades & braille
-│   ├── canvas.rs        # SIMD-friendly ARGB8888 pixel drawing, italic shear & undercurl
+│   ├── canvas.rs        # SIMD-friendly ARGB8888 pixel drawing, italic shear, undercurl & AA close icon
 │   ├── font.rs          # System/config font lookup, 24 B RasterizedGlyph, ASCII & 2 MiB 2-gen cache (mem::take on zoom/scale)
 │   ├── font_mmap.rs     # Read-only OS page-cache mmap wrapper for TTF files
 │   ├── raster.rs        # Analytic signed-area subpixel coverage TTF rasterizer
-│   └── topbar.rs        # Zero-alloc 28px flat header (light/dark harmonized, CWD, app, scroll, BEL)
+│   └── topbar.rs        # Zero-alloc 28px flat header (light/dark harmonized, CWD, app, scroll, BEL, close button)
 └── wayland/
     ├── mod.rs              # App coordinator, lazy SlotPool (2.5× shrink hysteresis), opaque region & panic-free wl_shm commit
     ├── protocols.rs        # Optional wp_fractional_scale_v1 & wp_viewporter protocol bindings
@@ -126,6 +126,8 @@ window-rule {
 ### Shortcuts & Mouse Controls
 
 - `Left Click + Drag` / `Double Click`: Select text / select word and auto-copy to Wayland primary selection (hold `Shift` to bypass mouse reporting inside TUI apps)
+- `Top Bar Close Button (×)`: Click to close the window cleanly (drag off before releasing to cancel)
+- `Top Bar Left Drag` / `Double Click` / `Right Click`: Interactive window move (`xdg_toplevel.move`), toggle maximize (when supported by compositor `wm_capabilities`), or open the compositor window menu (`xdg_toplevel.show_window_menu`)
 - `Middle Click`: Paste from Wayland primary selection (falls back to regular clipboard if primary selection is unavailable; `Shift + Middle Click` inside TUI mouse apps)
 - `Ctrl + Shift + C`: Copy selected text to Wayland clipboard
 - `Ctrl + Shift + V`: Paste from Wayland clipboard
@@ -147,13 +149,13 @@ makepkg -si
 
 ## Memory & CPU Footprint
 
-Measured on Linux `x86_64` (`v1.9.5` `--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
+Measured on Linux `x86_64` (`v1.10.0` `--release` LTO build, `/proc/<pid>/status` & `/proc/<pid>/smaps_rollup`):
 
 ### Binary, CPU & Process Profile
 
 | Metric | Value | Notes |
 | :--- | :--- | :--- |
-| **Release Binary Size** | `1.28 MiB` (`1,344,088 B`) | `lto = "fat"`, dep `opt-level = "s"`, `codegen-units = 1`, `panic = "abort"`, stripped (`.text`: `1.22 MiB`; `extra/PKGBUILD` also uses `-C force-unwind-tables=no`) |
+| **Release Binary Size** | `1.29 MiB` (`1,353,952 B`) | `lto = "fat"`, dep `opt-level = "s"`, `codegen-units = 1`, `panic = "abort"`, stripped (`.text`: `1.23 MiB`; `extra/PKGBUILD` also uses `-C force-unwind-tables=no`) |
 | **Direct Rust Dependencies** | **5 crates** | `libc`, `memmap2`, `smithay-client-toolkit`, `ttf-parser`, `vte` |
 | **Dynamic Shared Libraries** | **3** (`libc`, `libgcc_s`, `libxkbcommon`) | Pure-Rust Wayland wire backend; zero OpenGL/Vulkan/Mesa/GTK/FreeType |
 | **OS Threads** | **1** (`Threads: 1`) | Single-threaded `calloop` `epoll` loop (zero background worker threads) |

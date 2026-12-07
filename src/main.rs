@@ -25,6 +25,7 @@ use smithay_client_toolkit::{
         calloop::{EventLoop, Interest, PostAction},
         calloop_wayland_source::WaylandSource,
         client::{Connection, globals::registry_queue_init},
+        csd_frame::{WindowManagerCapabilities, WindowState},
     },
     registry::RegistryState,
     seat::{
@@ -183,6 +184,8 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         pointer_state: PointerState::default(),
         last_serial: 0,
         window,
+        window_state: WindowState::empty(),
+        window_capabilities: WindowManagerCapabilities::empty(),
         pool: None,
         buffer: None,
         buf_dimensions: (0, 0),

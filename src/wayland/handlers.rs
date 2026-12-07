@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use smithay_client_toolkit::{
     activation::{ActivationHandler, RequestData},
     compositor::CompositorHandler,
@@ -23,6 +25,7 @@ use smithay_client_toolkit::{
                 wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface,
             },
         },
+        csd_frame::{WindowManagerCapabilities, WindowState},
         protocols::wp::primary_selection::zv1::client::{
             zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
             zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
@@ -58,6 +61,14 @@ fn map_wayland_button(button: u32) -> Option<MouseButton> {
         BTN_RIGHT => Some(MouseButton::Right),
         _ => None,
     }
+}
+
+fn clamp_logical_coord(v: f64, max_dim: u32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let upper = i32::try_from(max_dim).unwrap_or(i32::MAX);
+    (v.round() as i64).clamp(0, i64::from(upper)) as i32
 }
 
 impl CompositorHandler for App {
@@ -137,6 +148,9 @@ impl WindowHandler for App {
         configure: WindowConfigure,
         _serial: u32,
     ) {
+        self.window_state = configure.state;
+        self.window_capabilities = configure.capabilities;
+
         let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.logical_width);
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.logical_height);
 
@@ -186,10 +200,16 @@ impl App {
         if let Some(dev) = self.pointer_state.cursor_shape_device.take() {
             dev.destroy();
         }
+        let prev_close = self.pointer_state.close_button_state();
         self.pointer_state.pointer_inside = false;
         self.pointer_state.enter_serial = None;
         self.pointer_state.current_shape = None;
+        self.pointer_state.clear_topbar_click();
         self.pointer_state.cancel_drag();
+        if self.pointer_state.close_button_state() != prev_close {
+            self.dirty_topbar = true;
+            self.dirty = true;
+        }
         if let Some(ptr) = self.pointer_state.pointer.take() {
             ptr.release();
         }
@@ -297,7 +317,11 @@ impl KeyboardHandler for App {
                 self.write_pty(b"\x1b[O");
             }
             self.focused = false;
+            let prev_close = self.pointer_state.close_button_state();
             self.pointer_state.cancel_drag();
+            if self.pointer_state.close_button_state() != prev_close {
+                self.dirty_topbar = true;
+            }
             self.dirty = true;
         }
     }
@@ -363,6 +387,8 @@ impl PointerHandler for App {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let phys_width = self.current_phys_width();
+
         for event in events {
             if &event.surface != self.window.wl_surface() {
                 continue;
@@ -375,6 +401,14 @@ impl PointerHandler for App {
                     self.pointer_state.pointer_inside = true;
                     self.pointer_state.enter_serial = Some(serial);
                     self.pointer_state.current_shape = None;
+                    if self.pointer_state.update_close_button_hover(
+                        phys_width,
+                        self.scale_120,
+                        self.show_topbar,
+                    ) {
+                        self.dirty_topbar = true;
+                        self.dirty = true;
+                    }
                     self.update_cursor_shape(true);
                 }
                 PointerEventKind::Leave { .. } => {
@@ -382,9 +416,85 @@ impl PointerHandler for App {
                     self.pointer_state.enter_serial = None;
                     self.pointer_state.current_shape = None;
                     self.pointer_state.last_reported_cell = None;
+                    if self.pointer_state.clear_close_button_state() {
+                        self.dirty_topbar = true;
+                        self.dirty = true;
+                    }
                 }
                 PointerEventKind::Press { button, serial, .. } => {
                     self.last_serial = serial;
+                    if self.pointer_state.close_button_pressed {
+                        if button != BTN_LEFT {
+                            self.pointer_state.mark_topbar_button_pressed(button);
+                        }
+                        continue;
+                    }
+                    if self.show_topbar
+                        && self.pointer_state.is_over_close_button(
+                            phys_width,
+                            self.scale_120,
+                            self.show_topbar,
+                        )
+                    {
+                        if button == BTN_LEFT {
+                            if self.pointer_state.press_close_button() {
+                                self.dirty_topbar = true;
+                                self.dirty = true;
+                            }
+                        } else {
+                            self.pointer_state.mark_topbar_button_pressed(button);
+                        }
+                        continue;
+                    }
+                    if self.show_topbar
+                        && self
+                            .pointer_state
+                            .is_over_topbar(self.scale_120, self.show_topbar)
+                    {
+                        self.pointer_state.mark_topbar_button_pressed(button);
+                        if button == BTN_LEFT {
+                            if self.pointer_state.register_topbar_click(Instant::now()) {
+                                if self
+                                    .window_capabilities
+                                    .contains(WindowManagerCapabilities::MAXIMIZE)
+                                {
+                                    if self.window_state.contains(WindowState::MAXIMIZED) {
+                                        self.window.unset_maximized();
+                                    } else {
+                                        self.window.set_maximized();
+                                    }
+                                    let _ = self.conn.flush();
+                                }
+                            } else if let Some(seat) = self.pointer_seat.as_ref() {
+                                self.window.move_(seat, serial);
+                                let _ = self.conn.flush();
+                            }
+                        } else if button == BTN_RIGHT {
+                            self.pointer_state.clear_topbar_click();
+                            if self
+                                .window_capabilities
+                                .contains(WindowManagerCapabilities::WINDOW_MENU)
+                            {
+                                if let Some(seat) = self.pointer_seat.as_ref() {
+                                    let x = clamp_logical_coord(
+                                        self.pointer_state.pos.0,
+                                        self.logical_width,
+                                    );
+                                    let y = clamp_logical_coord(
+                                        self.pointer_state.pos.1,
+                                        self.logical_height,
+                                    );
+                                    self.window.show_window_menu(seat, serial, (x, y));
+                                    let _ = self.conn.flush();
+                                }
+                            }
+                        } else {
+                            self.pointer_state.clear_topbar_click();
+                        }
+                        continue;
+                    }
+
+                    self.pointer_state.clear_topbar_click();
                     let mouse_active =
                         self.term.mouse_mode != MouseMode::None && !self.modifiers.shift;
                     if mouse_active {
@@ -419,7 +529,18 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Motion { .. } => {
+                    if self.pointer_state.update_close_button_hover(
+                        phys_width,
+                        self.scale_120,
+                        self.show_topbar,
+                    ) {
+                        self.dirty_topbar = true;
+                        self.dirty = true;
+                    }
                     self.update_cursor_shape(false);
+                    if self.pointer_state.close_button_pressed {
+                        continue;
+                    }
                     if self.pointer_state.is_selecting() {
                         let (col, row) = self.pointer_grid_cell();
                         if self.pointer_state.update_selection(&mut self.term, col, row) {
@@ -427,7 +548,12 @@ impl PointerHandler for App {
                         }
                     } else if self.term.mouse_mode != MouseMode::None && !self.modifiers.shift {
                         let should_report = match self.term.mouse_mode {
-                            MouseMode::AnyMotion => true,
+                            MouseMode::AnyMotion => {
+                                self.pointer_state.pressed_mouse_button.is_some()
+                                    || !self
+                                        .pointer_state
+                                        .is_over_topbar(self.scale_120, self.show_topbar)
+                            }
                             MouseMode::ButtonMotion => {
                                 self.pointer_state.pressed_mouse_button.is_some()
                             }
@@ -453,6 +579,21 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Release { button, serial, .. } => {
                     self.last_serial = serial;
+                    if button == BTN_LEFT && self.pointer_state.close_button_pressed {
+                        let (should_close, visual_changed) = self
+                            .pointer_state
+                            .release_close_button(phys_width, self.scale_120, self.show_topbar);
+                        if should_close {
+                            self.exit = true;
+                        } else if visual_changed {
+                            self.dirty_topbar = true;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if self.pointer_state.consume_topbar_button_release(button) {
+                        continue;
+                    }
                     if button == BTN_LEFT && self.pointer_state.is_selecting() {
                         match self.pointer_state.end_selection(&mut self.term) {
                             SelectionEnd::Cleared => {
@@ -471,8 +612,12 @@ impl PointerHandler for App {
                         if was_pressed {
                             self.pointer_state.pressed_mouse_button = None;
                         }
+                        let over_topbar = self
+                            .pointer_state
+                            .is_over_topbar(self.scale_120, self.show_topbar);
                         if self.term.mouse_mode != MouseMode::None
                             && (!self.modifiers.shift || was_pressed)
+                            && (was_pressed || !over_topbar)
                         {
                             let (col, row) = self.pointer_grid_cell();
                             self.pointer_state.last_reported_cell = None;

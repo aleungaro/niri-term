@@ -7,18 +7,27 @@ use smithay_client_toolkit::{
             Shape, WpCursorShapeDeviceV1,
         },
     },
-    seat::pointer::AxisScroll,
+    seat::pointer::{AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT},
 };
 
 use crate::clipboard::{GridPoint, Selection};
 use crate::input::MouseButton;
-use crate::render::topbar::topbar_height_phys;
+use crate::render::topbar::{CloseButtonState, close_button_rect_phys, topbar_height_phys};
 use crate::term::Terminal;
 
 use super::{MAX_SCALE_120, MIN_SCALE_120, scale_logical_to_phys_usize};
 
 const DOUBLE_CLICK_MS: u64 = 350;
 pub const WHEEL_LINES_PER_NOTCH: isize = 3;
+
+const fn topbar_button_bit(button: u32) -> u8 {
+    match button {
+        BTN_LEFT => 1 << 0,
+        BTN_MIDDLE => 1 << 1,
+        BTN_RIGHT => 1 << 2,
+        _ => 0,
+    }
+}
 
 /// Computed scroll step from a Wayland pointer axis frame.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,8 +59,12 @@ pub struct PointerState {
     pub pos: (f64, f64),
     pub pressed_mouse_button: Option<MouseButton>,
     pub last_reported_cell: Option<(usize, usize)>,
+    pub close_button_hovered: bool,
+    pub close_button_pressed: bool,
+    topbar_pressed_mask: u8,
     selecting: bool,
     last_click: Option<(Instant, usize, usize)>,
+    last_topbar_click: Option<Instant>,
     scroll_px_accum: f64,
     scroll_v120_accum: i32,
 }
@@ -74,6 +87,128 @@ impl PointerState {
         self.selecting = false;
         self.pressed_mouse_button = None;
         self.last_reported_cell = None;
+        self.close_button_hovered = false;
+        self.close_button_pressed = false;
+        self.topbar_pressed_mask = 0;
+    }
+
+    /// Returns the rendered close button state derived from hover/press flags.
+    /// Dragging off the button while pressed reverts to `Normal` so the user sees release cancels.
+    #[inline]
+    pub fn close_button_state(&self) -> CloseButtonState {
+        if self.close_button_pressed && self.close_button_hovered {
+            CloseButtonState::Pressed
+        } else if self.close_button_hovered && !self.close_button_pressed {
+            CloseButtonState::Hovered
+        } else {
+            CloseButtonState::Normal
+        }
+    }
+
+    /// Returns `true` when the pointer is positioned inside the rendered top bar close button.
+    pub fn is_over_close_button(&self, phys_width: usize, scale_120: u32, show_topbar: bool) -> bool {
+        if !show_topbar
+            || !self.pos.0.is_finite()
+            || !self.pos.1.is_finite()
+            || self.pos.0 < 0.0
+            || self.pos.1 < 0.0
+        {
+            return false;
+        }
+        let scale_clamped = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
+        let Some((bx, by, bw, bh)) = close_button_rect_phys(phys_width, scale_clamped) else {
+            return false;
+        };
+        let scale = f64::from(scale_clamped) / 120.0;
+        let px = (self.pos.0 * scale) as usize;
+        let py = (self.pos.1 * scale) as usize;
+        px >= bx && px < bx.saturating_add(bw) && py >= by && py < by.saturating_add(bh)
+    }
+
+    /// Updates close button hover state from the current pointer position; returns `true` only
+    /// when `close_button_state()` actually changed.
+    pub fn update_close_button_hover(
+        &mut self,
+        phys_width: usize,
+        scale_120: u32,
+        show_topbar: bool,
+    ) -> bool {
+        let prev = self.close_button_state();
+        self.close_button_hovered =
+            self.pointer_inside && self.is_over_close_button(phys_width, scale_120, show_topbar);
+        self.close_button_state() != prev
+    }
+
+    /// Records a left-button press on the close button; returns `true` if visual state changed.
+    pub fn press_close_button(&mut self) -> bool {
+        let prev = self.close_button_state();
+        self.close_button_hovered = true;
+        self.close_button_pressed = true;
+        self.last_topbar_click = None;
+        self.close_button_state() != prev
+    }
+
+    /// Completes a left-button release that started on the close button.
+    /// Returns `(should_close, visual_state_changed)`.
+    pub fn release_close_button(
+        &mut self,
+        phys_width: usize,
+        scale_120: u32,
+        show_topbar: bool,
+    ) -> (bool, bool) {
+        let prev = self.close_button_state();
+        self.close_button_pressed = false;
+        let over = self.is_over_close_button(phys_width, scale_120, show_topbar);
+        self.close_button_hovered = self.pointer_inside && over;
+        (over, self.close_button_state() != prev)
+    }
+
+    /// Clears close button hover/press flags and consumed topbar button tracking (e.g. on pointer
+    /// leave); returns `true` only when `close_button_state()` actually changed.
+    pub fn clear_close_button_state(&mut self) -> bool {
+        let prev = self.close_button_state();
+        self.close_button_hovered = false;
+        self.close_button_pressed = false;
+        self.topbar_pressed_mask = 0;
+        self.close_button_state() != prev
+    }
+
+    /// Marks a pointer button as consumed by the top bar (or chorded during a close-button press)
+    /// so its subsequent release is never leaked to TUI mouse reporting even if dragged into the grid.
+    #[inline]
+    pub fn mark_topbar_button_pressed(&mut self, button: u32) {
+        self.topbar_pressed_mask |= topbar_button_bit(button);
+    }
+
+    /// Consumes a matching topbar-originated button release; returns `true` if the press was
+    /// owned by the top bar and the release must not be forwarded to the terminal.
+    #[inline]
+    pub fn consume_topbar_button_release(&mut self, button: u32) -> bool {
+        let bit = topbar_button_bit(button);
+        if bit != 0 && (self.topbar_pressed_mask & bit) != 0 {
+            self.topbar_pressed_mask &= !bit;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a left-click on the top bar outside the close button and returns `true` if it
+    /// completes a double-click within `DOUBLE_CLICK_MS`.
+    pub fn register_topbar_click(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_topbar_click {
+            if now.saturating_duration_since(prev) <= Duration::from_millis(DOUBLE_CLICK_MS) {
+                self.last_topbar_click = None;
+                return true;
+            }
+        }
+        self.last_topbar_click = Some(now);
+        false
+    }
+
+    #[inline]
+    pub fn clear_topbar_click(&mut self) {
+        self.last_topbar_click = None;
     }
 
     /// Returns `true` when the pointer is currently positioned over the rendered top bar.
@@ -461,5 +596,151 @@ mod tests {
             20,
         );
         assert_eq!(valid.smooth_lines, -1);
+    }
+
+    #[test]
+    fn close_button_hit_test_matches_rect_at_fractional_hidpi_scales() {
+        let mut ptr = PointerState::default();
+
+        for (phys_w, scale_120) in [(820usize, 120u32), (1025, 150), (1230, 180), (1640, 240)] {
+            let (bx, by, bw, bh) =
+                close_button_rect_phys(phys_w, scale_120).expect("valid close button rect");
+            let scale = f64::from(scale_120) / 120.0;
+
+            // Inside button center -> hit
+            ptr.pos = ((bx as f64 + bw as f64 * 0.5) / scale, (by as f64 + bh as f64 * 0.5) / scale);
+            assert!(ptr.is_over_close_button(phys_w, scale_120, true));
+            assert!(!ptr.is_over_close_button(phys_w, scale_120, false));
+
+            // 1 physical pixel left of button -> miss
+            ptr.pos = (((bx - 1) as f64 + 0.5) / scale, (bh as f64 * 0.5) / scale);
+            assert!(!ptr.is_over_close_button(phys_w, scale_120, true));
+
+            // Bottom border row (`py == bh`) -> miss
+            ptr.pos = ((bx as f64 + bw as f64 * 0.5) / scale, (bh as f64 + 0.5) / scale);
+            assert!(!ptr.is_over_close_button(phys_w, scale_120, true));
+        }
+
+        // Narrow surface, negative coords, and non-finite coords must never hit or panic.
+        ptr.pos = (40.0, 10.0);
+        assert!(!ptr.is_over_close_button(50, 120, true));
+        for bad in [(-1.0, 10.0), (10.0, -1.0), (f64::NAN, 10.0), (f64::INFINITY, 10.0)] {
+            ptr.pos = bad;
+            assert!(!ptr.is_over_close_button(820, 120, true));
+        }
+    }
+
+    #[test]
+    fn close_button_state_machine_hover_press_drag_off_cancel_and_release() {
+        let mut ptr = PointerState::default();
+        ptr.pointer_inside = true;
+        let phys_w = 820;
+        let scale_120 = 120;
+
+        // Motion outside close button keeps Normal and reports no visual change.
+        ptr.pos = (100.0, 10.0);
+        assert!(!ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Normal);
+
+        // Enter close button -> Hovered (dirty once, then no-op on subsequent motion inside).
+        ptr.pos = (805.0, 12.0);
+        assert!(ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Hovered);
+        assert!(!ptr.update_close_button_hover(phys_w, scale_120, true));
+
+        // Left press -> Pressed.
+        assert!(ptr.press_close_button());
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Pressed);
+
+        // Drag pointer off button while pressed -> reverts visually to Normal (cancel feedback).
+        ptr.pos = (400.0, 12.0);
+        assert!(ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Normal);
+
+        // Release outside button -> cancels close!
+        let (should_close, changed) = ptr.release_close_button(phys_w, scale_120, true);
+        assert!(!should_close);
+        assert!(!changed);
+        assert!(!ptr.close_button_pressed);
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Normal);
+
+        // Hover -> Press -> Drag off -> Drag back on -> Release inside -> triggers close!
+        ptr.pos = (805.0, 12.0);
+        assert!(ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert!(ptr.press_close_button());
+        ptr.pos = (400.0, 12.0);
+        assert!(ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Normal);
+        ptr.pos = (805.0, 12.0);
+        assert!(ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Pressed);
+        let (should_close, _changed) = ptr.release_close_button(phys_w, scale_120, true);
+        assert!(should_close);
+        assert!(!ptr.close_button_pressed);
+
+        // cancel_drag and clear_close_button_state both reset cleanly to Normal.
+        assert!(ptr.press_close_button());
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Pressed);
+        ptr.cancel_drag();
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Normal);
+        assert!(!ptr.close_button_hovered);
+        assert!(!ptr.close_button_pressed);
+
+        assert!(ptr.update_close_button_hover(phys_w, scale_120, true));
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Hovered);
+        assert!(ptr.clear_close_button_state());
+        assert_eq!(ptr.close_button_state(), CloseButtonState::Normal);
+        assert!(!ptr.clear_close_button_state());
+    }
+
+    #[test]
+    fn topbar_double_click_respects_threshold_and_clear() {
+        let mut ptr = PointerState::default();
+        let t0 = Instant::now();
+
+        assert!(!ptr.register_topbar_click(t0));
+        assert!(ptr.register_topbar_click(t0 + Duration::from_millis(200)));
+        // Third immediate click starts a new sequence instead of double-toggling.
+        assert!(!ptr.register_topbar_click(t0 + Duration::from_millis(250)));
+
+        // Exceeding DOUBLE_CLICK_MS does not trigger double-click.
+        assert!(!ptr.register_topbar_click(t0 + Duration::from_millis(700)));
+
+        // Clearing resets pending single click.
+        ptr.clear_topbar_click();
+        assert!(!ptr.register_topbar_click(t0 + Duration::from_millis(750)));
+    }
+
+    #[test]
+    fn topbar_pressed_buttons_consume_matching_releases_and_reset_on_leave_or_cancel() {
+        let mut ptr = PointerState::default();
+
+        // Consumes single topbar press (even if released after dragging into terminal grid).
+        assert!(!ptr.consume_topbar_button_release(BTN_RIGHT));
+        ptr.mark_topbar_button_pressed(BTN_RIGHT);
+        assert!(ptr.consume_topbar_button_release(BTN_RIGHT));
+        assert!(!ptr.consume_topbar_button_release(BTN_RIGHT));
+
+        // Handles chorded presses (e.g. BTN_LEFT + BTN_MIDDLE + BTN_RIGHT) independently.
+        ptr.mark_topbar_button_pressed(BTN_LEFT);
+        ptr.mark_topbar_button_pressed(BTN_MIDDLE);
+        ptr.mark_topbar_button_pressed(BTN_RIGHT);
+        assert!(ptr.consume_topbar_button_release(BTN_MIDDLE));
+        assert!(!ptr.consume_topbar_button_release(BTN_MIDDLE));
+        assert!(ptr.consume_topbar_button_release(BTN_LEFT));
+        assert!(ptr.consume_topbar_button_release(BTN_RIGHT));
+
+        // Unknown extra buttons are safely ignored.
+        ptr.mark_topbar_button_pressed(0x115);
+        assert!(!ptr.consume_topbar_button_release(0x115));
+
+        // cancel_drag() and clear_close_button_state() clear tracked topbar presses cleanly.
+        ptr.mark_topbar_button_pressed(BTN_RIGHT);
+        ptr.cancel_drag();
+        assert!(!ptr.consume_topbar_button_release(BTN_RIGHT));
+
+        ptr.mark_topbar_button_pressed(BTN_LEFT);
+        let _ = ptr.clear_close_button_state();
+        assert!(!ptr.consume_topbar_button_release(BTN_LEFT));
     }
 }

@@ -1,3 +1,5 @@
+use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
+
 use crate::term::color::Rgb;
 
 /// Safe, SIMD-friendly 2D drawing wrapper over a Wayland `Argb8888` (`[B, G, R, A]`) slice.
@@ -111,6 +113,122 @@ impl<'a> Canvas<'a> {
         self.fill_rect(x, y + h - t, w, t, color);
         self.fill_rect(x, y, t, h, color);
         self.fill_rect(x + w - t, y, t, h, color);
+    }
+
+    /// Draws a solid axis-aligned rectangle with anti-aliased rounded corners (zero heap allocations).
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        radius_px: f32,
+        color: Rgb,
+    ) {
+        if w == 0 || h == 0 || self.width == 0 || self.eff_height == 0 {
+            return;
+        }
+        let r = if radius_px.is_finite() && radius_px > 0.0 {
+            radius_px.min(w as f32 * 0.5).min(h as f32 * 0.5)
+        } else {
+            0.0
+        };
+        if r <= 0.5 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.eff_height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let inner_hx = w as f32 * 0.5 - r;
+        let inner_hy = h as f32 * 0.5 - r;
+        let solid_px = color.to_argb8888().to_le_bytes();
+        let width = self.width;
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+
+        for py in y..y_end {
+            let dy = (py as f32 + 0.5 - cy).abs() - inner_hy;
+            let row_start = py * width;
+            for px in x..x_end {
+                let dx = (px as f32 + 0.5 - cx).abs() - inner_hx;
+                let sd = if dx > 0.0 && dy > 0.0 {
+                    dx.hypot(dy) - r
+                } else {
+                    dx.max(dy) - r
+                };
+                if sd <= -0.5 {
+                    pixels[row_start + px] = solid_px;
+                } else if sd < 0.5 {
+                    let cov = (0.5 - sd).clamp(0.0, 1.0);
+                    let alpha = (cov * 255.0 + 0.5) as u8;
+                    blend_pixel(&mut pixels[row_start + px], color, solid_px, alpha);
+                }
+            }
+        }
+    }
+
+    /// Draws a crisp, anti-aliased geometric `×` icon centered inside `(x, y, w, h)` using exact
+    /// point-to-diagonal-segment distance coverage (zero heap allocations, HiDPI-sharp at any scale).
+    pub fn draw_close_icon(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        stroke_px: f32,
+        color: Rgb,
+    ) {
+        if w < 3
+            || h < 3
+            || self.width == 0
+            || self.eff_height == 0
+            || !stroke_px.is_finite()
+            || stroke_px <= 0.0
+        {
+            return;
+        }
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.eff_height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+
+        let cx = x as f32 + w as f32 * 0.5;
+        let cy = y as f32 + h as f32 * 0.5;
+        let half_t = (stroke_px * 0.5).max(0.5);
+        let half_span = (w.min(h) as f32 * 0.5 - half_t - 0.5).max(0.5);
+        let seg_half = half_span * SQRT_2;
+        let solid_px = color.to_argb8888().to_le_bytes();
+        let width = self.width;
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+
+        for py in y..y_end {
+            let dy = (py as f32 + 0.5) - cy;
+            let row_start = py * width;
+            for px in x..x_end {
+                let dx = (px as f32 + 0.5) - cx;
+                let u = (dx + dy) * FRAC_1_SQRT_2;
+                let v = (dx - dy) * FRAC_1_SQRT_2;
+
+                let du1 = (u.abs() - seg_half).max(0.0);
+                let d1 = du1.hypot(v);
+
+                let dv2 = (v.abs() - seg_half).max(0.0);
+                let d2 = dv2.hypot(u);
+
+                let dist = d1.min(d2);
+                let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let alpha = (cov * 255.0 + 0.5) as u8;
+                    blend_pixel(&mut pixels[row_start + px], color, solid_px, alpha);
+                }
+            }
+        }
     }
 
     /// Draws a crisp integer triangle-wave undercurl (`amplitude` px around center, period `4 * amplitude`).
@@ -267,21 +385,26 @@ impl<'a> Canvas<'a> {
 }
 
 #[inline(always)]
+fn blend_pixel(dst: &mut [u8; 4], fg: Rgb, solid_px: [u8; 4], alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    if alpha == 255 {
+        *dst = solid_px;
+    } else {
+        let a = alpha as u32;
+        let inv = 255 - a;
+        dst[0] = fast_div255(fg.2 as u32 * a + dst[0] as u32 * inv);
+        dst[1] = fast_div255(fg.1 as u32 * a + dst[1] as u32 * inv);
+        dst[2] = fast_div255(fg.0 as u32 * a + dst[2] as u32 * inv);
+        dst[3] = 0xFF;
+    }
+}
+
+#[inline(always)]
 fn blend_scanline(dst_slice: &mut [[u8; 4]], src_slice: &[u8], fg: Rgb, solid_px: [u8; 4]) {
     for (dst, &alpha) in dst_slice.iter_mut().zip(src_slice) {
-        if alpha == 0 {
-            continue;
-        }
-        if alpha == 255 {
-            *dst = solid_px;
-        } else {
-            let a = alpha as u32;
-            let inv = 255 - a;
-            dst[0] = fast_div255(fg.2 as u32 * a + dst[0] as u32 * inv);
-            dst[1] = fast_div255(fg.1 as u32 * a + dst[1] as u32 * inv);
-            dst[2] = fast_div255(fg.0 as u32 * a + dst[2] as u32 * inv);
-            dst[3] = 0xFF;
-        }
+        blend_pixel(dst, fg, solid_px, alpha);
     }
 }
 
@@ -406,5 +529,96 @@ mod tests {
         // Overflowing bmp_w * bmp_h must fall back safely without overflow or panic.
         canvas.blend_bitmap(0, 0, usize::MAX, 2, &short_mask, white);
         canvas.blend_bitmap_italic(0, 0, usize::MAX, 2, &short_mask, white);
+    }
+
+    #[test]
+    fn draw_close_icon_is_symmetric_crisp_and_clips_safely() {
+        let mut raw = vec![0u8; 20 * 20 * 4];
+        let mut canvas = Canvas::new(&mut raw, 20, 20);
+        let bg = Rgb(0x11, 0x11, 0x1b);
+        let fg = Rgb(0xf3, 0x8b, 0xa8);
+        canvas.clear(bg);
+
+        canvas.draw_close_icon(5, 5, 10, 10, 1.4, fg);
+
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * 20 + x) * 4;
+            [
+                canvas.bytes[idx],
+                canvas.bytes[idx + 1],
+                canvas.bytes[idx + 2],
+                canvas.bytes[idx + 3],
+            ]
+        };
+
+        // Center of the 10x10 icon box (pixels (9,9) and (10,10)) must be fully covered.
+        let fg_px = fg.to_argb8888().to_le_bytes();
+        assert_eq!(pixel(9, 9), fg_px);
+        assert_eq!(pixel(10, 10), fg_px);
+        assert_eq!(pixel(9, 10), fg_px);
+        assert_eq!(pixel(10, 9), fg_px);
+
+        // Must exhibit 4-way mirror symmetry inside the 10x10 icon box.
+        for dy in 0..10 {
+            for dx in 0..10 {
+                let p = pixel(5 + dx, 5 + dy);
+                assert_eq!(p, pixel(5 + (9 - dx), 5 + dy), "horizontal asymmetry at ({dx},{dy})");
+                assert_eq!(p, pixel(5 + dx, 5 + (9 - dy)), "vertical asymmetry at ({dx},{dy})");
+                assert_eq!(p, pixel(5 + dy, 5 + dx), "diagonal asymmetry at ({dx},{dy})");
+            }
+        }
+
+        // Pixels outside the bounding box must remain untouched background.
+        let bg_px = bg.to_argb8888().to_le_bytes();
+        for y in 0..20 {
+            for x in 0..20 {
+                if !(5..15).contains(&x) || !(5..15).contains(&y) {
+                    assert_eq!(pixel(x, y), bg_px, "leaked outside icon bounds at ({x},{y})");
+                }
+            }
+        }
+
+        // Clipping, tiny sizes, and non-finite strokes must never panic.
+        canvas.draw_close_icon(16, 16, 10, 10, 2.0, fg);
+        canvas.draw_close_icon(0, 0, 2, 2, 1.0, fg);
+        canvas.draw_close_icon(0, 0, 10, 10, f32::NAN, fg);
+        canvas.draw_close_icon(0, 0, 10, 10, -1.0, fg);
+    }
+
+    #[test]
+    fn fill_rounded_rect_paints_solid_interior_antialiased_corners_and_clips_safely() {
+        let mut raw = vec![0u8; 24 * 24 * 4];
+        let mut canvas = Canvas::new(&mut raw, 24, 24);
+        let bg = Rgb(0x11, 0x11, 0x1b);
+        let pill = Rgb(0x45, 0x26, 0x30);
+        canvas.clear(bg);
+
+        canvas.fill_rounded_rect(2, 2, 20, 20, 4.0, pill);
+
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * 24 + x) * 4;
+            [
+                canvas.bytes[idx],
+                canvas.bytes[idx + 1],
+                canvas.bytes[idx + 2],
+                canvas.bytes[idx + 3],
+            ]
+        };
+
+        let bg_px = bg.to_argb8888().to_le_bytes();
+        let pill_px = pill.to_argb8888().to_le_bytes();
+
+        // Interior center is exact solid pill color.
+        assert_eq!(pixel(12, 12), pill_px);
+        // Outer corner of the bounding box is rounded off (remains background).
+        assert_eq!(pixel(2, 2), bg_px);
+        assert_eq!(pixel(21, 2), bg_px);
+        assert_eq!(pixel(2, 21), bg_px);
+        assert_eq!(pixel(21, 21), bg_px);
+
+        // Edge clipping & invalid radius must never panic.
+        canvas.fill_rounded_rect(20, 20, 12, 12, 4.0, pill);
+        canvas.fill_rounded_rect(0, 0, 8, 8, f32::NAN, pill);
+        canvas.fill_rounded_rect(0, 0, 0, 8, 4.0, pill);
     }
 }

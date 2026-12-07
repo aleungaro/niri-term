@@ -1,4 +1,4 @@
-.TH NIRI-TERM 1 "2026-11-30" "niri-term 1.9.5" "User Commands"
+.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.10.0" "User Commands"
 .SH NAME
 niri-term \- minimal native Wayland terminal emulator tailored for niri
 .SH SYNOPSIS
@@ -124,6 +124,13 @@ Jump to oldest scrollback line or live bottom.
 .TP
 .BR "Left Drag" " / " "Double Click"
 Select text or word (hold \fBShift\fR inside mouse-reporting TUI apps).
+.TP
+.B Top Bar Interactions
+Click the right-aligned \fB\[mu]\fR close button to close the window (drag off before
+release to cancel), drag the top bar with the left button to move the window
+(\fBxdg_toplevel.move\fR), double-click the top bar to toggle maximize when supported by
+the compositor, or right-click the top bar to open the compositor window menu
+(\fBxdg_toplevel.show_window_menu\fR).
 .SH ENVIRONMENT
 .TP
 .B NIRI_TERM_FONT

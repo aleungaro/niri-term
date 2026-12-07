@@ -14,7 +14,9 @@ use crate::term::{CursorShape, DirtyState, Terminal};
 
 use canvas::Canvas;
 use font::{FontRenderer, GlyphBatch, GlyphStyle};
-use topbar::{TopbarParams, bell_accent_color, draw_topbar, topbar_height_phys};
+use topbar::{
+    CloseButtonState, TopbarParams, bell_accent_color, draw_topbar, topbar_height_phys,
+};
 
 /// Wayland buffer-space damage rectangle emitted by `render_frame_into`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub struct FrameParams<'a> {
     pub has_active_command: bool,
     pub show_topbar: bool,
     pub bell_active: bool,
+    pub close_button: CloseButtonState,
     pub focused: bool,
     pub scale_120: u32,
     pub padding_logical: usize,
@@ -143,6 +146,7 @@ pub fn render_frame_into(
                     scale_120,
                     default_bg,
                     bell_active: params.bell_active,
+                    close_button: params.close_button,
                 },
             );
         }
@@ -202,6 +206,7 @@ pub fn render_frame_into(
                     scale_120,
                     default_bg,
                     bell_active: params.bell_active,
+                    close_button: params.close_button,
                 },
             );
             let h = topbar_h.min(canvas.height);
@@ -517,6 +522,7 @@ mod tests {
             has_active_command: false,
             show_topbar: true,
             bell_active: false,
+            close_button: CloseButtonState::Normal,
             focused: true,
             scale_120: 120,
             padding_logical: 8,
