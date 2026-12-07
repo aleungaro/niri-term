@@ -231,6 +231,8 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         bell_timer_token: None,
         sync_timed_out: false,
         sync_timer_token: None,
+        last_sync_epoch: 0,
+        last_pty_size: None,
     };
 
     while !app.exit {

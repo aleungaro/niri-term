@@ -80,7 +80,7 @@ const IDLE_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROC_POLL_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const BELL_FLASH_DURATION: Duration = Duration::from_millis(120);
-const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(100);
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Maximum bytes drained from the PTY per calloop dispatch so output floods cannot starve input or vsync.
 const MAX_PTY_READ_BYTES: usize = 256 * 1024;
@@ -128,6 +128,42 @@ fn next_foreground_poll_action(
         return TimeoutAction::ToDuration(delay);
     }
     TimeoutAction::Drop
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncTimerAction {
+    None,
+    Arm,
+    DisarmAndRedraw,
+}
+
+/// Evaluates `DEC ?2026` synchronized output transitions using `sync_update_epoch` so
+/// back-to-back `?2026l` + `?2026h` frames inside a single PTY read batch always reset
+/// `sync_timed_out` and arm a fresh safety timer.
+fn evaluate_sync_transition(
+    was_sync: bool,
+    is_sync: bool,
+    term_epoch: u64,
+    last_epoch: &mut u64,
+    sync_timed_out: &mut bool,
+    has_timer: bool,
+) -> SyncTimerAction {
+    let epoch_changed = term_epoch != *last_epoch;
+    if is_sync {
+        if !was_sync || epoch_changed {
+            *last_epoch = term_epoch;
+            *sync_timed_out = false;
+            return SyncTimerAction::Arm;
+        }
+        SyncTimerAction::None
+    } else {
+        *last_epoch = term_epoch;
+        if was_sync || epoch_changed || has_timer || *sync_timed_out {
+            *sync_timed_out = false;
+            return SyncTimerAction::DisarmAndRedraw;
+        }
+        SyncTimerAction::None
+    }
 }
 
 /// Converts a logical pixel dimension to physical pixels using half-away-from-zero rounding
@@ -381,6 +417,8 @@ pub struct App {
     pub(crate) bell_timer_token: Option<RegistrationToken>,
     pub(crate) sync_timed_out: bool,
     pub(crate) sync_timer_token: Option<RegistrationToken>,
+    pub(crate) last_sync_epoch: u64,
+    pub(crate) last_pty_size: Option<(u16, u16, u16, u16)>,
 }
 
 impl App {
@@ -497,17 +535,24 @@ impl App {
         }
 
         // DEC ?2026 synchronized output safety timer (one-shot, 0 idle wakeups).
-        if self.term.sync_update && !was_sync {
-            self.sync_timed_out = false;
-            self.arm_sync_timeout();
-        } else if !self.term.sync_update
-            && (was_sync || self.sync_timer_token.is_some() || self.sync_timed_out)
-        {
-            self.sync_timed_out = false;
-            if let Some(tok) = self.sync_timer_token.take() {
-                self.loop_handle.remove(tok);
+        match evaluate_sync_transition(
+            was_sync,
+            self.term.sync_update,
+            self.term.sync_update_epoch,
+            &mut self.last_sync_epoch,
+            &mut self.sync_timed_out,
+            self.sync_timer_token.is_some(),
+        ) {
+            SyncTimerAction::Arm => {
+                self.arm_sync_timeout();
             }
-            self.dirty = true;
+            SyncTimerAction::DisarmAndRedraw => {
+                if let Some(tok) = self.sync_timer_token.take() {
+                    self.loop_handle.remove(tok);
+                }
+                self.dirty = true;
+            }
+            SyncTimerAction::None => {}
         }
 
         // Update pointer cursor shape if the child entered or exited mouse reporting mode.
@@ -770,12 +815,15 @@ impl App {
 
         if cols != self.term.cols || rows != self.term.rows {
             self.term.resize(cols, rows);
-            self.pty.resize(
-                self.term.cols.min(u16::MAX as usize) as u16,
-                self.term.rows.min(u16::MAX as usize) as u16,
-                usable_w.min(u16::MAX as usize) as u16,
-                usable_h.min(u16::MAX as usize) as u16,
-            );
+        }
+        let pty_cols = self.term.cols.min(u16::MAX as usize) as u16;
+        let pty_rows = self.term.rows.min(u16::MAX as usize) as u16;
+        let pty_w = usable_w.min(u16::MAX as usize) as u16;
+        let pty_h = usable_h.min(u16::MAX as usize) as u16;
+        let next_pty_size = (pty_cols, pty_rows, pty_w, pty_h);
+        if self.last_pty_size != Some(next_pty_size) {
+            self.pty.resize(pty_cols, pty_rows, pty_w, pty_h);
+            self.last_pty_size = Some(next_pty_size);
         }
         self.pointer_state
             .update_close_button_hover(phys_w, scale_120, self.show_topbar);
@@ -790,6 +838,8 @@ impl App {
             self.modifiers,
             self.term.app_cursor_keys,
             self.term.is_alt_screen(),
+            self.term.kitty_keyboard_flags(),
+            self.term.modify_other_keys(),
         ) {
             KeyAction::SendBytes(bytes) => {
                 if self.term.scroll_to_bottom() {
@@ -1379,5 +1429,56 @@ mod tests {
             next_foreground_poll_action(false, false, &mut idle_ticks),
             TimeoutAction::Drop
         ));
+    }
+
+    #[test]
+    fn sync_output_transition_rearms_timer_on_back_to_back_epoch_change() {
+        let mut last_epoch = 0u64;
+        let mut timed_out = false;
+
+        // Normal non-sync read does nothing.
+        assert_eq!(
+            evaluate_sync_transition(false, false, 0, &mut last_epoch, &mut timed_out, false),
+            SyncTimerAction::None
+        );
+
+        // Opening Frame 1 (?2026h -> epoch 1) arms timer.
+        assert_eq!(
+            evaluate_sync_transition(false, true, 1, &mut last_epoch, &mut timed_out, false),
+            SyncTimerAction::Arm
+        );
+        assert_eq!(last_epoch, 1);
+        assert!(!timed_out);
+
+        // Another PTY chunk inside the same Frame 1 does NOT re-arm the timer.
+        assert_eq!(
+            evaluate_sync_transition(true, true, 1, &mut last_epoch, &mut timed_out, true),
+            SyncTimerAction::None
+        );
+
+        // Simulate Frame 1 timing out, then Frame 1 closing (?2026l) and Frame 2 opening (?2026h,
+        // epoch 2) inside the same 256 KiB PTY read batch: must clear timed_out and arm a fresh timer.
+        timed_out = true;
+        assert_eq!(
+            evaluate_sync_transition(true, true, 2, &mut last_epoch, &mut timed_out, false),
+            SyncTimerAction::Arm
+        );
+        assert_eq!(last_epoch, 2);
+        assert!(!timed_out);
+
+        // Closing Frame 2 (?2026l) disarms timer and schedules redraw.
+        assert_eq!(
+            evaluate_sync_transition(true, false, 2, &mut last_epoch, &mut timed_out, true),
+            SyncTimerAction::DisarmAndRedraw
+        );
+        assert_eq!(last_epoch, 2);
+        assert!(!timed_out);
+
+        // Complete ?2026h ... ?2026l inside a single read batch updates epoch and triggers redraw.
+        assert_eq!(
+            evaluate_sync_transition(false, false, 3, &mut last_epoch, &mut timed_out, false),
+            SyncTimerAction::DisarmAndRedraw
+        );
+        assert_eq!(last_epoch, 3);
     }
 }

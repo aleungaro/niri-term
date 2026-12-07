@@ -17,6 +17,19 @@ pub use parser::BoundedVteParser;
 pub const MAX_COLS: usize = 1024;
 pub const MAX_ROWS: usize = 512;
 
+/// Number of `u64` words needed to store inline tab-stop bits across `MAX_COLS` columns.
+pub(crate) const TAB_STOP_WORDS: usize = MAX_COLS / 64;
+
+/// Maximum inline stack depth for Kitty keyboard protocol flags per screen buffer.
+pub(crate) const KITTY_KBD_STACK_CAP: usize = 8;
+
+/// Default tab-stop bitmask: stops at every multiple of 8 (`8, 16, 24, ...`).
+pub(crate) const fn default_tab_stops() -> [u64; TAB_STOP_WORDS] {
+    let mut stops = [0x0101_0101_0101_0101u64; TAB_STOP_WORDS];
+    stops[0] &= !1u64;
+    stops
+}
+
 /// Per-PTY-read-batch character repetition budget for `CSI b` (REP) DoS protection.
 pub(crate) const DEFAULT_REP_BUDGET: usize = 65_536;
 
@@ -214,6 +227,38 @@ impl Pen {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GraphemeState {
+    pub row: usize,
+    pub col: usize,
+    pub base: char,
+    pub width: u8,
+    pub zwj_pending: bool,
+    pub ri_open: bool,
+    pub valid: bool,
+}
+
+impl GraphemeState {
+    pub const fn invalid() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            base: '\0',
+            width: 0,
+            zwj_pending: false,
+            ri_open: false,
+            valid: false,
+        }
+    }
+
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.zwj_pending = false;
+        self.ri_open = false;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SavedCursor {
     pub x: usize,
@@ -221,6 +266,7 @@ pub(crate) struct SavedCursor {
     pub pen: Pen,
     pub origin_mode: bool,
     pub auto_wrap: bool,
+    pub wrap_next: bool,
     pub charset_g0: Charset,
     pub charset_g1: Charset,
     pub active_charset: u8,
@@ -233,9 +279,15 @@ struct SavedScreen {
     pen: Pen,
     origin_mode: bool,
     auto_wrap: bool,
+    wrap_next: bool,
     charset_g0: Charset,
     charset_g1: Charset,
     active_charset: u8,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    saved_cursor: SavedCursor,
+    kitty_kbd_stack: [u8; KITTY_KBD_STACK_CAP],
+    kitty_kbd_len: u8,
 }
 
 /// Core 2D character grid, compact scrollback ring buffer, selection, and cursor state.
@@ -258,9 +310,12 @@ pub struct Terminal {
     pub mouse_reporting: bool,
     pub sgr_mouse: bool,
     pub sync_update: bool,
+    pub sync_update_epoch: u64,
     pub focus_reporting: bool,
     pub auto_wrap: bool,
     pub origin_mode: bool,
+    pub insert_mode: bool,
+    pub grapheme_clustering: bool,
     pub osc_title: Option<String>,
     pub pending_reply: Vec<u8>,
     pub pending_clipboard: Option<String>,
@@ -287,10 +342,16 @@ pub struct Terminal {
     pub(crate) saved_cursor: SavedCursor,
     pub(crate) scroll_top: usize,
     pub(crate) scroll_bottom: usize,
+    pub(crate) tab_stops: [u64; TAB_STOP_WORDS],
+    pub(crate) kitty_kbd_stack: [u8; KITTY_KBD_STACK_CAP],
+    pub(crate) kitty_kbd_len: u8,
+    pub(crate) modify_other_keys: u8,
+    pub(crate) grapheme: GraphemeState,
     dirty_rows: [u64; 4],
     all_dirty: bool,
     alt_screen: Option<SavedScreen>,
     alt_cells_cache: Option<Vec<Cell>>,
+    alt_cache_preserved: bool,
 }
 
 impl Terminal {
@@ -321,6 +382,7 @@ impl Terminal {
             pen: init_pen,
             origin_mode: false,
             auto_wrap: true,
+            wrap_next: false,
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
             active_charset: 0,
@@ -344,9 +406,12 @@ impl Terminal {
             mouse_reporting: false,
             sgr_mouse: false,
             sync_update: false,
+            sync_update_epoch: 0,
             focus_reporting: false,
             auto_wrap: true,
             origin_mode: false,
+            insert_mode: false,
+            grapheme_clustering: true,
             osc_title: None,
             pending_reply: Vec::new(),
             pending_clipboard: None,
@@ -370,11 +435,89 @@ impl Terminal {
             saved_cursor,
             scroll_top: 0,
             scroll_bottom: rows - 1,
+            tab_stops: default_tab_stops(),
+            kitty_kbd_stack: [0; KITTY_KBD_STACK_CAP],
+            kitty_kbd_len: 0,
+            modify_other_keys: 0,
+            grapheme: GraphemeState::invalid(),
             dirty_rows: [0; 4],
             all_dirty: true,
             alt_screen: None,
             alt_cells_cache: None,
+            alt_cache_preserved: false,
         }
+    }
+
+    /// Top of the active screen's Kitty keyboard protocol flag stack (`0` when empty).
+    #[inline]
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        if self.kitty_kbd_len == 0 {
+            0
+        } else {
+            let idx = ((self.kitty_kbd_len - 1) as usize).min(KITTY_KBD_STACK_CAP - 1);
+            self.kitty_kbd_stack[idx]
+        }
+    }
+
+    /// Current xterm `modifyOtherKeys` level (`0`, `1`, or `2`).
+    #[inline]
+    pub fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys
+    }
+
+    #[inline]
+    pub(crate) fn set_tab_stop(&mut self, col: usize) {
+        if col < MAX_COLS {
+            self.tab_stops[col / 64] |= 1u64 << (col % 64);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_tab_stop(&mut self, col: usize) {
+        if col < MAX_COLS {
+            self.tab_stops[col / 64] &= !(1u64 << (col % 64));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_all_tab_stops(&mut self) {
+        self.tab_stops = [0; TAB_STOP_WORDS];
+    }
+
+    pub(crate) fn next_tab_stop(&self, from: usize) -> usize {
+        let limit = self.cols.min(MAX_COLS);
+        let mut col = from + 1;
+        while col < limit {
+            let word_idx = col / 64;
+            let bit = col % 64;
+            let masked = self.tab_stops[word_idx] & (!0u64 << bit);
+            if masked != 0 {
+                let found = word_idx * 64 + masked.trailing_zeros() as usize;
+                return if found < limit { found } else { self.cols - 1 };
+            }
+            col = (word_idx + 1) * 64;
+        }
+        self.cols - 1
+    }
+
+    pub(crate) fn prev_tab_stop(&self, from: usize) -> usize {
+        let mut col = from.min(MAX_COLS);
+        while col > 0 {
+            let prev = col - 1;
+            let word_idx = prev / 64;
+            let bit = prev % 64;
+            let mask = if bit == 63 {
+                !0u64
+            } else {
+                (1u64 << (bit + 1)) - 1
+            };
+            let masked = self.tab_stops[word_idx] & mask;
+            if masked != 0 {
+                return word_idx * 64 + (63 - masked.leading_zeros() as usize);
+            }
+            col = word_idx * 64;
+        }
+        0
     }
 
     pub fn set_palette(&mut self, palette: [Rgb; 16]) {
@@ -444,6 +587,7 @@ impl Terminal {
         if let Some(saved) = self.alt_screen.take() {
             self.alt_cells_cache = Some(saved.cells);
         }
+        self.alt_cache_preserved = false;
         self.grid_top = 0;
         self.display_offset = 0;
 
@@ -460,6 +604,8 @@ impl Terminal {
         self.focus_reporting = false;
         self.auto_wrap = true;
         self.origin_mode = false;
+        self.insert_mode = false;
+        self.grapheme_clustering = true;
         self.osc_title = None;
         self.osc_title_dirty = true;
         self.pending_reply.clear();
@@ -479,15 +625,60 @@ impl Terminal {
             pen: init_pen,
             origin_mode: false,
             auto_wrap: true,
+            wrap_next: false,
             charset_g0: Charset::Ascii,
             charset_g1: Charset::Ascii,
             active_charset: 0,
         };
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
+        self.tab_stops = default_tab_stops();
+        self.kitty_kbd_stack = [0; KITTY_KBD_STACK_CAP];
+        self.kitty_kbd_len = 0;
+        self.modify_other_keys = 0;
+        self.grapheme.invalidate();
         self.dirty_rows = [0; 4];
         self.clean_reset = true;
         self.mark_all_dirty();
+    }
+
+    /// Soft terminal reset (`DECSTR`, `CSI ! p`): resets modes, pen, margins, cursor
+    /// attributes, tab stops, keyboard stacks, and grapheme state without clearing grid cells.
+    pub(crate) fn soft_reset(&mut self) {
+        self.clean_reset = false;
+        let init_pen = Pen::with_colors(self.default_fg, self.default_bg);
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.origin_mode = false;
+        self.auto_wrap = true;
+        self.insert_mode = false;
+        self.pen = init_pen;
+        self.charset_g0 = Charset::Ascii;
+        self.charset_g1 = Charset::Ascii;
+        self.active_charset = 0;
+        self.cursor_visible = true;
+        self.cursor_shape = self.default_cursor_shape;
+        self.wrap_next = false;
+        self.last_char = None;
+        self.saved_cursor = SavedCursor {
+            x: 0,
+            y: 0,
+            pen: init_pen,
+            origin_mode: false,
+            auto_wrap: true,
+            wrap_next: false,
+            charset_g0: Charset::Ascii,
+            charset_g1: Charset::Ascii,
+            active_charset: 0,
+        };
+        self.tab_stops = default_tab_stops();
+        self.kitty_kbd_stack = [0; KITTY_KBD_STACK_CAP];
+        self.kitty_kbd_len = 0;
+        self.modify_other_keys = 0;
+        self.sync_update = false;
+        self.grapheme_clustering = true;
+        self.grapheme.invalidate();
+        self.mark_live_row_dirty(self.cursor_y);
     }
 
     pub fn take_bell(&mut self) -> bool {
@@ -661,7 +852,7 @@ impl Terminal {
         if row >= self.rows || col >= self.cols {
             return;
         }
-        let blank = Cell::empty(self.default_fg, self.default_bg);
+        let blank = self.blank_cell();
         let row_slice = self.row_cells_mut(row);
         let cell = row_slice[col];
         if cell.is_wide() && col + 1 < row_slice.len() && row_slice[col + 1].is_wide_spacer() {
@@ -717,11 +908,22 @@ impl Terminal {
         self.rows = new_rows;
         self.cursor_x = self.cursor_x.min(new_cols - 1);
         self.cursor_y = self.cursor_y.saturating_sub(row_offset).min(new_rows - 1);
+        self.saved_cursor.x = self.saved_cursor.x.min(new_cols - 1);
+        self.saved_cursor.y = self
+            .saved_cursor
+            .y
+            .saturating_sub(row_offset)
+            .min(new_rows - 1);
+        if self.saved_cursor.x + 1 < new_cols {
+            self.saved_cursor.wrap_next = false;
+        }
         self.display_offset = self.display_offset.min(self.scrollback.len());
         self.selection = None;
         self.wrap_next = false;
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
+        self.grapheme.invalidate();
+        self.alt_cache_preserved = false;
 
         if let Some(ref mut saved) = self.alt_screen {
             let mut resized = vec![empty; cell_count];
@@ -744,6 +946,12 @@ impl Terminal {
             saved.cells = resized;
             saved.cursor_x = saved.cursor_x.min(new_cols - 1);
             saved.cursor_y = saved.cursor_y.min(new_rows - 1);
+            saved.wrap_next = false;
+            saved.scroll_top = 0;
+            saved.scroll_bottom = new_rows - 1;
+            saved.saved_cursor.x = saved.saved_cursor.x.min(new_cols - 1);
+            saved.saved_cursor.y = saved.saved_cursor.y.min(new_rows - 1);
+            saved.saved_cursor.wrap_next = false;
         }
 
         self.clean_reset = false;
@@ -772,6 +980,7 @@ impl Terminal {
             return;
         }
         self.clean_reset = false;
+        self.grapheme.invalidate();
         let blank = self.blank_cell();
 
         // Fast O(1) circular ring rotation for full-screen scrolling (zero full-grid memmove).
@@ -834,6 +1043,7 @@ impl Terminal {
             return;
         }
         self.clean_reset = false;
+        self.grapheme.invalidate();
         let blank = self.blank_cell();
 
         if full_screen {
@@ -866,6 +1076,7 @@ impl Terminal {
 
     #[inline]
     pub(crate) fn linefeed(&mut self) {
+        self.grapheme.invalidate();
         let old_y = self.cursor_y;
         if self.cursor_y == self.scroll_bottom {
             self.scroll_up(self.scroll_top, self.scroll_bottom, 1);
@@ -878,6 +1089,7 @@ impl Terminal {
     }
 
     pub(crate) fn reverse_index(&mut self) {
+        self.grapheme.invalidate();
         let old_y = self.cursor_y;
         if self.cursor_y == self.scroll_top {
             self.scroll_down(self.scroll_top, self.scroll_bottom, 1);
@@ -889,7 +1101,7 @@ impl Terminal {
         }
     }
 
-    pub(crate) fn enter_alt_screen(&mut self) {
+    pub(crate) fn enter_alt_screen(&mut self, clear_alt: bool, save_and_reset_cursor: bool) {
         if self.alt_screen.is_none() {
             if !self.consume_grid_budget(self.cells.len()) {
                 return;
@@ -903,13 +1115,19 @@ impl Terminal {
             let empty = Cell::empty(self.default_fg, self.default_bg);
             let alt_cells = match self.alt_cells_cache.take() {
                 Some(mut cached) => {
-                    cached.clear();
-                    cached.resize(cell_count, empty);
-                    cached
+                    if !clear_alt && self.alt_cache_preserved && cached.len() == cell_count {
+                        cached
+                    } else {
+                        cached.clear();
+                        cached.resize(cell_count, empty);
+                        cached
+                    }
                 }
                 None => vec![empty; cell_count],
             };
+            self.alt_cache_preserved = false;
             let saved = std::mem::replace(&mut self.cells, alt_cells);
+            let primary_saved_cursor = self.saved_cursor;
             self.alt_screen = Some(SavedScreen {
                 cells: saved,
                 cursor_x: self.cursor_x,
@@ -917,43 +1135,84 @@ impl Terminal {
                 pen: self.pen,
                 origin_mode: self.origin_mode,
                 auto_wrap: self.auto_wrap,
+                wrap_next: self.wrap_next,
                 charset_g0: self.charset_g0,
                 charset_g1: self.charset_g1,
                 active_charset: self.active_charset,
+                scroll_top: self.scroll_top,
+                scroll_bottom: self.scroll_bottom,
+                saved_cursor: primary_saved_cursor,
+                kitty_kbd_stack: self.kitty_kbd_stack,
+                kitty_kbd_len: self.kitty_kbd_len,
             });
             self.selection = None;
             self.display_offset = 0;
-            self.cursor_x = 0;
-            self.cursor_y = 0;
-            self.origin_mode = false;
+            if save_and_reset_cursor {
+                self.cursor_x = 0;
+                self.cursor_y = 0;
+                self.origin_mode = false;
+            }
             self.wrap_next = false;
             self.last_char = None;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
+            self.saved_cursor = SavedCursor {
+                x: 0,
+                y: 0,
+                pen: Pen::with_colors(self.default_fg, self.default_bg),
+                origin_mode: false,
+                auto_wrap: true,
+                wrap_next: false,
+                charset_g0: Charset::Ascii,
+                charset_g1: Charset::Ascii,
+                active_charset: 0,
+            };
+            self.kitty_kbd_stack = [0; KITTY_KBD_STACK_CAP];
+            self.kitty_kbd_len = 0;
+            self.grapheme.invalidate();
             self.mark_all_dirty();
         }
     }
 
-    pub(crate) fn leave_alt_screen(&mut self) {
+    pub(crate) fn leave_alt_screen(&mut self, clear_alt_on_leave: bool, restore_cursor: bool) {
         if let Some(saved) = self.alt_screen.take() {
             self.clean_reset = false;
             let old_alt = std::mem::replace(&mut self.cells, saved.cells);
             self.alt_cells_cache = Some(old_alt);
+            self.alt_cache_preserved = !clear_alt_on_leave;
             self.grid_top = 0;
             self.selection = None;
             self.display_offset = 0;
-            self.cursor_x = saved.cursor_x.min(self.cols - 1);
-            self.cursor_y = saved.cursor_y.min(self.rows - 1);
-            self.pen = saved.pen;
-            self.origin_mode = saved.origin_mode;
-            self.auto_wrap = saved.auto_wrap;
-            self.charset_g0 = saved.charset_g0;
-            self.charset_g1 = saved.charset_g1;
-            self.active_charset = saved.active_charset;
-            self.wrap_next = false;
+            if restore_cursor {
+                self.cursor_x = saved.cursor_x.min(self.cols - 1);
+                self.cursor_y = saved.cursor_y.min(self.rows - 1);
+                self.pen = saved.pen;
+                self.origin_mode = saved.origin_mode;
+                self.auto_wrap = saved.auto_wrap;
+                self.charset_g0 = saved.charset_g0;
+                self.charset_g1 = saved.charset_g1;
+                self.active_charset = saved.active_charset;
+                self.wrap_next =
+                    saved.wrap_next && self.cursor_x + 1 >= self.cols && self.auto_wrap;
+            } else {
+                self.cursor_x = self.cursor_x.min(self.cols - 1);
+                self.cursor_y = self.cursor_y.min(self.rows - 1);
+                self.wrap_next = false;
+            }
             self.last_char = None;
-            self.scroll_top = 0;
-            self.scroll_bottom = self.rows - 1;
+            let top = saved.scroll_top.min(self.rows - 1);
+            let bot = saved.scroll_bottom.min(self.rows - 1);
+            if top < bot {
+                self.scroll_top = top;
+                self.scroll_bottom = bot;
+            } else {
+                self.scroll_top = 0;
+                self.scroll_bottom = self.rows - 1;
+            }
+            self.saved_cursor = saved.saved_cursor;
+            self.kitty_kbd_stack = saved.kitty_kbd_stack;
+            self.kitty_kbd_len = saved.kitty_kbd_len;
+            self.grapheme.invalidate();
             self.mark_all_dirty();
         }
     }

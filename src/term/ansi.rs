@@ -4,15 +4,19 @@ use crate::clipboard::decode_base64_bounded;
 use crate::pty::sanitize_label;
 
 use super::color::{Rgb, first_csi_param, parse_extended_color};
-use super::unicode::char_width;
+use super::unicode::{
+    char_width, is_emoji_modifier, is_regional_indicator, is_vs15_narrowing, is_vs16_widening,
+    is_zwj_joinable,
+};
 use super::{
     CELL_BOLD, CELL_DEFAULT_BG, CELL_DEFAULT_FG, CELL_DIM, CELL_HIDDEN, CELL_ITALIC,
     CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE, CELL_WIDE_SPACER, CELL_WRAP,
-    Cell, Charset, CursorShape, MouseMode, Pen, SavedCursor, Terminal,
+    Cell, Charset, CursorShape, GraphemeState, KITTY_KBD_STACK_CAP, MouseMode, Pen, SavedCursor,
+    Terminal,
 };
 
 /// Caps queued terminal status replies per read batch to prevent echo-amplification DoS.
-const MAX_PENDING_REPLY_BYTES: usize = 256;
+const MAX_PENDING_REPLY_BYTES: usize = 2048;
 
 /// Caps decoded `OSC 52` clipboard write payloads at 128 KiB.
 const MAX_OSC52_BYTES: usize = 128 * 1024;
@@ -82,6 +86,13 @@ fn format_osc_rgb(c: Rgb) -> String {
         "rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}",
         c.0, c.0, c.1, c.1, c.2, c.2
     )
+}
+
+/// Returns `true` when a CSI sequence has no explicit parameters (in `vte 0.15`, an
+/// omitted parameter list is delivered as either empty or a single default `[0]`).
+#[inline]
+fn csi_has_no_explicit_params(params: &Params) -> bool {
+    params.len() <= 1 && params.iter().all(|sub| sub.iter().all(|&v| v == 0))
 }
 
 impl Terminal {
@@ -182,6 +193,11 @@ impl Terminal {
                         }
                     }
                 }
+                58 => {
+                    // Consume underline-color sub-parameters so `2` or `0` never leak as SGR codes.
+                    let _ = parse_extended_color(sub, &mut iter, &self.palette);
+                }
+                59 => {}
                 _ => {}
             }
         }
@@ -210,6 +226,7 @@ impl Terminal {
                     self.cursor_x = 0;
                     self.cursor_y = if enable { self.scroll_top } else { 0 };
                     self.wrap_next = false;
+                    self.grapheme.invalidate();
                     self.mark_live_row_dirty(old_y);
                     self.mark_live_row_dirty(self.cursor_y);
                 }
@@ -227,11 +244,33 @@ impl Terminal {
                         self.mark_live_row_dirty(self.cursor_y);
                     }
                 }
-                47 | 1047 | 1049 => {
+                47 => {
                     if enable {
-                        self.enter_alt_screen();
+                        self.enter_alt_screen(false, false);
                     } else {
-                        self.leave_alt_screen();
+                        self.leave_alt_screen(false, false);
+                    }
+                }
+                1047 => {
+                    if enable {
+                        self.enter_alt_screen(true, false);
+                    } else {
+                        self.leave_alt_screen(true, false);
+                    }
+                }
+                1048 => {
+                    self.clean_reset = false;
+                    if enable {
+                        self.save_cursor();
+                    } else {
+                        self.restore_cursor();
+                    }
+                }
+                1049 => {
+                    if enable {
+                        self.enter_alt_screen(true, true);
+                    } else {
+                        self.leave_alt_screen(true, true);
                     }
                 }
                 1000 => {
@@ -275,7 +314,14 @@ impl Terminal {
                 }
                 2026 => {
                     self.clean_reset = false;
+                    if enable {
+                        self.sync_update_epoch = self.sync_update_epoch.wrapping_add(1);
+                    }
                     self.sync_update = enable;
+                }
+                2027 => {
+                    self.clean_reset = false;
+                    self.grapheme_clustering = enable;
                 }
                 _ => {}
             }
@@ -293,18 +339,107 @@ impl Terminal {
             6 => if self.origin_mode { 1 } else { 2 },
             7 => if self.auto_wrap { 1 } else { 2 },
             25 => if self.cursor_visible { 1 } else { 2 },
+            47 | 1047 | 1049 => if self.is_alt_screen() { 1 } else { 2 },
             1000 => if self.mouse_mode == MouseMode::Normal { 1 } else { 2 },
             1002 => if self.mouse_mode == MouseMode::ButtonMotion { 1 } else { 2 },
             1003 => if self.mouse_mode == MouseMode::AnyMotion { 1 } else { 2 },
             1004 => if self.focus_reporting { 1 } else { 2 },
             1006 => if self.sgr_mouse { 1 } else { 2 },
-            1049 => if self.is_alt_screen() { 1 } else { 2 },
+            1048 => 2,
             2004 => if self.bracketed_paste { 1 } else { 2 },
             2026 => if self.sync_update { 1 } else { 2 },
+            2027 => if self.grapheme_clustering { 1 } else { 2 },
             _ => 0,
         };
         let reply = format!("\x1b[?{ps};{status}$y");
         self.queue_reply(reply.as_bytes());
+    }
+
+    fn handle_ansi_decrqm(&mut self, params: &Params) {
+        let ps = params
+            .iter()
+            .next()
+            .and_then(|p| p.first().copied())
+            .unwrap_or(0);
+        let status: u8 = match ps {
+            4 => if self.insert_mode { 1 } else { 2 },
+            _ => 0,
+        };
+        let reply = format!("\x1b[{ps};{status}$y");
+        self.queue_reply(reply.as_bytes());
+    }
+
+    fn handle_private_dsr(&mut self, params: &Params) {
+        if params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) == 6 {
+            let row_report = if self.origin_mode {
+                self.cursor_y.saturating_sub(self.scroll_top) + 1
+            } else {
+                self.cursor_y + 1
+            };
+            let reply = format!("\x1b[?{};{}R", row_report, self.cursor_x + 1);
+            self.queue_reply(reply.as_bytes());
+        }
+    }
+
+    fn push_kitty_keyboard_flags(&mut self, flags: u8) {
+        self.clean_reset = false;
+        let flags = flags & 0x1F;
+        if (self.kitty_kbd_len as usize) >= KITTY_KBD_STACK_CAP {
+            self.kitty_kbd_stack.copy_within(1.., 0);
+            self.kitty_kbd_stack[KITTY_KBD_STACK_CAP - 1] = flags;
+        } else {
+            self.kitty_kbd_stack[self.kitty_kbd_len as usize] = flags;
+            self.kitty_kbd_len += 1;
+        }
+    }
+
+    fn pop_kitty_keyboard_flags(&mut self, count: usize) {
+        self.clean_reset = false;
+        let drop_n = count.max(1).min(self.kitty_kbd_len as usize) as u8;
+        self.kitty_kbd_len -= drop_n;
+    }
+
+    fn set_kitty_keyboard_flags(&mut self, flags: u8, mode: u16) {
+        self.clean_reset = false;
+        let flags = flags & 0x1F;
+        if self.kitty_kbd_len == 0 {
+            self.kitty_kbd_stack[0] = 0;
+            self.kitty_kbd_len = 1;
+        }
+        let idx = ((self.kitty_kbd_len - 1) as usize).min(KITTY_KBD_STACK_CAP - 1);
+        match mode {
+            1 => self.kitty_kbd_stack[idx] = flags,
+            2 => self.kitty_kbd_stack[idx] |= flags,
+            3 => self.kitty_kbd_stack[idx] &= !flags,
+            _ => {}
+        }
+    }
+
+    fn query_kitty_keyboard_flags(&mut self) {
+        let reply = format!("\x1b[?{}u", self.kitty_keyboard_flags());
+        self.queue_reply(reply.as_bytes());
+    }
+
+    fn handle_modify_other_keys(&mut self, params: &Params) {
+        if csi_has_no_explicit_params(params) {
+            self.clean_reset = false;
+            self.modify_other_keys = 0;
+            return;
+        }
+        let mut it = params.iter();
+        let first = it.next().and_then(|p| p.first().copied()).unwrap_or(0);
+        if first == 4 {
+            self.clean_reset = false;
+            let val = it.next().and_then(|p| p.first().copied()).unwrap_or(0);
+            self.modify_other_keys = val.min(2) as u8;
+        }
+    }
+
+    fn handle_modify_other_keys_query(&mut self, params: &Params) {
+        if params.iter().next().and_then(|p| p.first().copied()) == Some(4) {
+            let reply = format!("\x1b[>4;{}m", self.modify_other_keys);
+            self.queue_reply(reply.as_bytes());
+        }
     }
 
     fn save_cursor(&mut self) {
@@ -314,6 +449,7 @@ impl Terminal {
             pen: self.pen,
             origin_mode: self.origin_mode,
             auto_wrap: self.auto_wrap,
+            wrap_next: self.wrap_next,
             charset_g0: self.charset_g0,
             charset_g1: self.charset_g1,
             active_charset: self.active_charset,
@@ -331,58 +467,224 @@ impl Terminal {
         self.charset_g0 = saved.charset_g0;
         self.charset_g1 = saved.charset_g1;
         self.active_charset = saved.active_charset;
-        self.wrap_next = false;
+        self.wrap_next = saved.wrap_next && self.cursor_x + 1 >= self.cols && self.auto_wrap;
+        self.grapheme.invalidate();
         self.mark_live_row_dirty(old_y);
         self.mark_live_row_dirty(self.cursor_y);
     }
 
-    fn handle_osc_52(&mut self, params: &[&[u8]]) {
-        if !self.osc52_enabled || params.len() != 3 || !matches!(params[1], b"" | b"c") {
+    fn insert_blanks_at_cursor(&mut self, n: usize) {
+        let cx = self.cursor_x;
+        let cy = self.cursor_y;
+        if !self.consume_grid_budget(self.cols.saturating_sub(cx)) {
             return;
         }
-        let payload = params[2];
-        // Strictly write-only: never answer `?` clipboard read queries.
-        if payload == b"?" {
-            return;
-        }
-        let Some(decoded) = decode_base64_bounded(payload, MAX_OSC52_BYTES) else {
-            return;
-        };
-        // If truncation at `MAX_OSC52_BYTES` split a multi-byte UTF-8 sequence, accept ONLY an
-        // incomplete tail (`error_len().is_none()`); reject genuinely invalid UTF-8 bytes.
-        let text = match String::from_utf8(decoded) {
-            Ok(s) => s,
-            Err(err) => {
-                let utf8_err = err.utf8_error();
-                let valid_up_to = utf8_err.valid_up_to();
-                let mut bytes = err.into_bytes();
-                if bytes.len() == MAX_OSC52_BYTES && utf8_err.error_len().is_none() {
-                    bytes.truncate(valid_up_to);
-                    match String::from_utf8(bytes) {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    }
-                } else {
-                    return;
-                }
-            }
-        };
         self.clean_reset = false;
-        self.pending_clipboard = Some(sanitize_osc52_text(text));
+        let blank = self.blank_cell();
+        let count = n.min(self.cols - cx);
+        let row = self.row_cells_mut(cy);
+        let len = row.len();
+        if row[cx].is_wide_spacer() {
+            if cx > 0 && row[cx - 1].is_wide() {
+                row[cx - 1] = blank;
+            }
+            row[cx] = blank;
+        }
+        if cx + count < len {
+            row.copy_within(cx..(len - count), cx + count);
+        }
+        row[cx..(cx + count)].fill(blank);
+        if len > 0 && row[len - 1].is_wide() {
+            row[len - 1] = blank;
+        }
+        self.mark_live_row_dirty(cy);
     }
-}
 
-impl Perform for Terminal {
-    fn print(&mut self, ch: char) {
-        let ch = if self.active_charset_is_dec_graphics() {
-            map_dec_special_graphics(ch)
-        } else {
-            ch
-        };
-        let width = char_width(ch);
-        if width == 0 {
+    fn widen_last_grapheme(&mut self) {
+        if !self.grapheme.valid || self.grapheme.width != 1 {
             return;
         }
+        let prev_row = self.grapheme.row;
+        let prev_col = self.grapheme.col;
+        if prev_row >= self.rows || prev_col >= self.cols {
+            self.grapheme.invalidate();
+            return;
+        }
+        let lead_cell = self.row_cells(prev_row)[prev_col];
+        if lead_cell.ch != self.grapheme.base {
+            self.grapheme.invalidate();
+            return;
+        }
+
+        if prev_col + 1 < self.cols {
+            self.clean_reset = false;
+            if self.insert_mode && prev_col + 2 < self.cols {
+                let saved_x = self.cursor_x;
+                self.cursor_x = prev_col + 1;
+                self.insert_blanks_at_cursor(1);
+                self.cursor_x = saved_x;
+            }
+            self.clear_wide_overlap_at(prev_row, prev_col + 1);
+            let spacer_flags = (lead_cell.flags & !(CELL_WIDE | CELL_WRAP)) | CELL_WIDE_SPACER;
+            let row = self.row_cells_mut(prev_row);
+            row[prev_col].flags |= CELL_WIDE;
+            row[prev_col + 1] = Cell {
+                ch: ' ',
+                fg: lead_cell.fg,
+                bg: lead_cell.bg,
+                flags: spacer_flags,
+            };
+            self.mark_live_row_dirty(prev_row);
+            if prev_col + 2 < self.cols {
+                self.cursor_x = prev_col + 2;
+                self.wrap_next = false;
+            } else {
+                self.cursor_x = self.cols - 1;
+                self.wrap_next = self.auto_wrap;
+            }
+            self.grapheme.width = 2;
+        } else if self.auto_wrap {
+            self.clean_reset = false;
+            let mut wrap_blank = self.blank_cell();
+            wrap_blank.flags |= CELL_WIDE_SPACER | CELL_WRAP;
+            self.row_cells_mut(prev_row)[prev_col] = wrap_blank;
+            self.mark_live_row_dirty(prev_row);
+
+            let base = self.grapheme.base;
+            self.cursor_x = 0;
+            self.wrap_next = false;
+            self.linefeed();
+
+            let next_row = self.cursor_y;
+            if self.insert_mode {
+                self.insert_blanks_at_cursor(2);
+            }
+            self.clear_wide_overlap_at(next_row, 0);
+            self.clear_wide_overlap_at(next_row, 1);
+            let lead_flags = (lead_cell.flags & !(CELL_WIDE_SPACER | CELL_WRAP)) | CELL_WIDE;
+            let spacer_flags = (lead_cell.flags & !(CELL_WIDE | CELL_WRAP)) | CELL_WIDE_SPACER;
+            let row = self.row_cells_mut(next_row);
+            row[0] = Cell {
+                ch: lead_cell.ch,
+                fg: lead_cell.fg,
+                bg: lead_cell.bg,
+                flags: lead_flags,
+            };
+            row[1] = Cell {
+                ch: ' ',
+                fg: lead_cell.fg,
+                bg: lead_cell.bg,
+                flags: spacer_flags,
+            };
+            self.mark_live_row_dirty(next_row);
+            if self.cols > 2 {
+                self.cursor_x = 2;
+                self.wrap_next = false;
+            } else {
+                self.cursor_x = self.cols - 1;
+                self.wrap_next = true;
+            }
+            self.grapheme = GraphemeState {
+                row: next_row,
+                col: 0,
+                base,
+                width: 2,
+                zwj_pending: false,
+                ri_open: false,
+                valid: true,
+            };
+        }
+    }
+
+    fn narrow_last_grapheme(&mut self) {
+        if !self.grapheme.valid || self.grapheme.width != 2 {
+            return;
+        }
+        let prev_row = self.grapheme.row;
+        let prev_col = self.grapheme.col;
+        if prev_row >= self.rows || prev_col >= self.cols {
+            self.grapheme.invalidate();
+            return;
+        }
+        if self.row_cells(prev_row)[prev_col].ch != self.grapheme.base {
+            self.grapheme.invalidate();
+            return;
+        }
+        self.clean_reset = false;
+        let blank = self.blank_cell();
+        let row = self.row_cells_mut(prev_row);
+        row[prev_col].flags &= !CELL_WIDE;
+        if prev_col + 1 < row.len() && row[prev_col + 1].is_wide_spacer() {
+            row[prev_col + 1] = blank;
+        }
+        self.cursor_x = (prev_col + 1).min(self.cols - 1);
+        self.wrap_next = false;
+        self.grapheme.width = 1;
+        self.mark_live_row_dirty(prev_row);
+    }
+
+    #[inline]
+    fn print_ascii_fast(&mut self, ch: char) {
+        self.clean_reset = false;
+        self.last_char = Some(ch);
+
+        if self.wrap_next {
+            if self.auto_wrap {
+                let wrap_y = self.cursor_y;
+                let last_col = self.cols - 1;
+                let idx = self.phys_row_offset(wrap_y) + last_col;
+                if let Some(cell) = self.cells.get_mut(idx) {
+                    cell.flags |= CELL_WRAP;
+                }
+                self.mark_live_row_dirty(wrap_y);
+                self.cursor_x = 0;
+                self.linefeed();
+            }
+            self.wrap_next = false;
+        }
+
+        if self.insert_mode {
+            self.insert_blanks_at_cursor(1);
+        }
+
+        let (fg, bg, base_flags) = self.effective_colors();
+        let cx = self.cursor_x;
+        let cy = self.cursor_y;
+
+        self.clear_wide_overlap_at(cy, cx);
+        let idx = self.phys_row_offset(cy) + cx;
+        if let Some(cell) = self.cells.get_mut(idx) {
+            *cell = Cell {
+                ch,
+                fg,
+                bg,
+                flags: base_flags,
+            };
+        }
+        self.mark_live_row_dirty(cy);
+
+        if self.cursor_x + 1 < self.cols {
+            self.cursor_x += 1;
+        } else if self.auto_wrap {
+            self.wrap_next = true;
+        }
+
+        if matches!(ch, '0'..='9' | '#' | '*') {
+            self.grapheme = GraphemeState {
+                row: cy,
+                col: cx,
+                base: ch,
+                width: 1,
+                zwj_pending: false,
+                ri_open: false,
+                valid: true,
+            };
+        } else {
+            self.grapheme.valid = false;
+        }
+    }
+
+    fn print_with_width(&mut self, ch: char, width: usize, ri_open: bool) {
         self.clean_reset = false;
         self.last_char = Some(ch);
 
@@ -426,9 +728,14 @@ impl Perform for Terminal {
             }
         }
 
+        if self.insert_mode {
+            self.insert_blanks_at_cursor(width);
+        }
+
         let (fg, bg, base_flags) = self.effective_colors();
         let cx = self.cursor_x;
         let cy = self.cursor_y;
+        let actual_width: u8;
 
         if width == 2 && cx + 1 < self.cols {
             self.clear_wide_overlap_at(cy, cx);
@@ -451,6 +758,7 @@ impl Perform for Terminal {
                 };
             }
             self.mark_live_row_dirty(cy);
+            actual_width = 2;
 
             if self.cursor_x + 2 < self.cols {
                 self.cursor_x += 2;
@@ -472,6 +780,7 @@ impl Perform for Terminal {
                 };
             }
             self.mark_live_row_dirty(cy);
+            actual_width = 1;
 
             if self.cursor_x + 1 < self.cols {
                 self.cursor_x += 1;
@@ -479,6 +788,151 @@ impl Perform for Terminal {
                 self.wrap_next = true;
             }
         }
+
+        self.grapheme = GraphemeState {
+            row: cy,
+            col: cx,
+            base: ch,
+            width: actual_width,
+            zwj_pending: false,
+            ri_open,
+            valid: true,
+        };
+    }
+
+    fn handle_osc_52(&mut self, params: &[&[u8]]) {
+        if !self.osc52_enabled || params.len() != 3 || !matches!(params[1], b"" | b"c") {
+            return;
+        }
+        let payload = params[2];
+        // Strictly write-only: never answer `?` clipboard read queries.
+        if payload == b"?" {
+            return;
+        }
+        let Some(decoded) = decode_base64_bounded(payload, MAX_OSC52_BYTES) else {
+            return;
+        };
+        // If truncation at `MAX_OSC52_BYTES` split a multi-byte UTF-8 sequence, accept ONLY an
+        // incomplete tail (`error_len().is_none()`); reject genuinely invalid UTF-8 bytes.
+        let text = match String::from_utf8(decoded) {
+            Ok(s) => s,
+            Err(err) => {
+                let utf8_err = err.utf8_error();
+                let valid_up_to = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                if bytes.len() == MAX_OSC52_BYTES && utf8_err.error_len().is_none() {
+                    bytes.truncate(valid_up_to);
+                    match String::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    }
+                } else {
+                    return;
+                }
+            }
+        };
+        self.clean_reset = false;
+        self.pending_clipboard = Some(sanitize_osc52_text(text));
+    }
+}
+
+impl Perform for Terminal {
+    fn print(&mut self, ch: char) {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if (0x20..=0x7E).contains(&b) && !self.active_charset_is_dec_graphics() {
+                self.print_ascii_fast(ch);
+                return;
+            }
+        }
+
+        let ch = if self.active_charset_is_dec_graphics() {
+            map_dec_special_graphics(ch)
+        } else {
+            ch
+        };
+
+        if self.grapheme_clustering {
+            if ch == '\u{200D}' {
+                if self.grapheme.valid
+                    && self.grapheme.width > 0
+                    && !self.grapheme.base.is_ascii()
+                {
+                    self.grapheme.zwj_pending = true;
+                    self.grapheme.ri_open = false;
+                }
+                return;
+            }
+
+            if self.grapheme.valid && self.grapheme.zwj_pending {
+                if ch == '\u{FE0F}'
+                    || ch == '\u{FE0E}'
+                    || is_emoji_modifier(ch)
+                    || is_zwj_joinable(ch)
+                {
+                    self.grapheme.zwj_pending = false;
+                    return;
+                }
+                self.grapheme.zwj_pending = false;
+            }
+
+            if ch == '\u{FE0F}' {
+                if self.grapheme.valid
+                    && self.grapheme.width == 1
+                    && is_vs16_widening(self.grapheme.base)
+                {
+                    self.widen_last_grapheme();
+                }
+                return;
+            }
+
+            if ch == '\u{FE0E}' {
+                if self.grapheme.valid
+                    && self.grapheme.width == 2
+                    && is_vs15_narrowing(self.grapheme.base)
+                {
+                    self.narrow_last_grapheme();
+                }
+                return;
+            }
+
+            if ch == '\u{20E3}' {
+                if self.grapheme.valid
+                    && self.grapheme.width == 1
+                    && matches!(self.grapheme.base, '0'..='9' | '#' | '*')
+                {
+                    self.widen_last_grapheme();
+                }
+                return;
+            }
+
+            if is_emoji_modifier(ch) && self.grapheme.valid {
+                if self.grapheme.width == 2 {
+                    self.grapheme.ri_open = false;
+                    return;
+                }
+                if self.grapheme.width == 1 && is_vs16_widening(self.grapheme.base) {
+                    self.widen_last_grapheme();
+                    return;
+                }
+            }
+
+            if is_regional_indicator(ch) {
+                if self.grapheme.valid && self.grapheme.ri_open {
+                    self.grapheme.ri_open = false;
+                    return;
+                }
+                self.print_with_width(ch, 2, true);
+                return;
+            }
+        }
+
+        let width = char_width(ch);
+        if width == 0 {
+            self.grapheme.ri_open = false;
+            return;
+        }
+        self.print_with_width(ch, width, false);
     }
 
     fn execute(&mut self, byte: u8) {
@@ -489,6 +943,7 @@ impl Perform for Terminal {
             }
             0x08 => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_x = self.cursor_x;
                 self.cursor_x = self.cursor_x.saturating_sub(1);
                 if self.cursor_x != old_x {
@@ -498,9 +953,9 @@ impl Perform for Terminal {
             }
             b'\t' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_x = self.cursor_x;
-                let next_tab = ((self.cursor_x / 8) + 1) * 8;
-                self.cursor_x = next_tab.min(self.cols - 1);
+                self.cursor_x = self.next_tab_stop(self.cursor_x);
                 if self.cursor_x != old_x {
                     self.clean_reset = false;
                     self.mark_live_row_dirty(self.cursor_y);
@@ -508,10 +963,12 @@ impl Perform for Terminal {
             }
             b'\n' | 0x0b | 0x0c => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 self.linefeed();
             }
             b'\r' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 if self.cursor_x != 0 {
                     self.clean_reset = false;
                     self.cursor_x = 0;
@@ -576,15 +1033,22 @@ impl Perform for Terminal {
             }
             b'D' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 self.linefeed();
             }
             b'E' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 self.cursor_x = 0;
                 self.linefeed();
             }
+            b'H' => {
+                self.clean_reset = false;
+                self.set_tab_stop(self.cursor_x);
+            }
             b'M' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 self.reverse_index();
             }
             b'c' => self.reset_in_place(),
@@ -651,25 +1115,76 @@ impl Perform for Terminal {
             return;
         }
         if intermediates == b"?" {
-            self.handle_private_mode(params, action);
+            match action {
+                'h' | 'l' => self.handle_private_mode(params, action),
+                'n' => self.handle_private_dsr(params),
+                'u' if csi_has_no_explicit_params(params) => self.query_kitty_keyboard_flags(),
+                'm' => self.handle_modify_other_keys_query(params),
+                _ => {}
+            }
             return;
         }
         if intermediates == b">" {
-            if action == 'c'
-                && params
-                    .iter()
+            let first = params
+                .iter()
+                .next()
+                .and_then(|p| p.first().copied())
+                .unwrap_or(0);
+            match action {
+                'c' if first == 0 => {
+                    self.queue_reply(b"\x1b[>0;101;0c");
+                }
+                'q' if first == 0 => {
+                    let reply = format!("\x1bP>|niri-term {}\x1b\\", env!("CARGO_PKG_VERSION"));
+                    self.queue_reply(reply.as_bytes());
+                }
+                'u' => {
+                    self.push_kitty_keyboard_flags(first as u8);
+                }
+                'm' => {
+                    self.handle_modify_other_keys(params);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if intermediates == b"<" {
+            if action == 'u' {
+                self.pop_kitty_keyboard_flags(first_csi_param(params, 1));
+            }
+            return;
+        }
+        if intermediates == b"=" {
+            if action == 'u' {
+                let mut it = params.iter();
+                let flags = it
                     .next()
                     .and_then(|p| p.first().copied())
-                    .unwrap_or(0)
-                    == 0
-            {
-                self.queue_reply(b"\x1b[>0;101;0c");
+                    .unwrap_or(0) as u8;
+                let mode = it
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .map(|v| if v == 0 { 1 } else { v })
+                    .unwrap_or(1);
+                self.set_kitty_keyboard_flags(flags, mode);
             }
             return;
         }
         if intermediates == b"?$" {
             if action == 'p' {
                 self.handle_decrqm(params);
+            }
+            return;
+        }
+        if intermediates == b"$" {
+            if action == 'p' {
+                self.handle_ansi_decrqm(params);
+            }
+            return;
+        }
+        if intermediates == b"!" {
+            if action == 'p' {
+                self.soft_reset();
             }
             return;
         }
@@ -703,18 +1218,19 @@ impl Perform for Terminal {
         match action {
             'b' => {
                 if let Some(ch) = self.last_char {
-                    let count = n
-                        .max(1)
-                        .min(self.cols.saturating_mul(2))
-                        .min(self.rep_budget);
-                    self.rep_budget = self.rep_budget.saturating_sub(count);
-                    for _ in 0..count {
-                        self.print(ch);
+                    let max_rep = self.cols.saturating_mul(self.rows).max(4096);
+                    let count = n.max(1).min(max_rep).min(self.rep_budget);
+                    if count > 0 && self.consume_grid_budget(count) {
+                        self.rep_budget = self.rep_budget.saturating_sub(count);
+                        for _ in 0..count {
+                            self.print(ch);
+                        }
                     }
                 }
             }
             'A' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_y = self.cursor_y;
                 let top_bound = if self.origin_mode || self.cursor_y >= self.scroll_top {
                     self.scroll_top
@@ -728,8 +1244,9 @@ impl Perform for Terminal {
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
-            'B' => {
+            'B' | 'e' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_y = self.cursor_y;
                 let bot_bound = if self.origin_mode || self.cursor_y <= self.scroll_bottom {
                     self.scroll_bottom
@@ -743,8 +1260,9 @@ impl Perform for Terminal {
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
-            'C' => {
+            'C' | 'a' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_x = self.cursor_x;
                 self.cursor_x = (self.cursor_x + n).min(self.cols - 1);
                 if self.cursor_x != old_x {
@@ -754,6 +1272,7 @@ impl Perform for Terminal {
             }
             'D' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_x = self.cursor_x;
                 self.cursor_x = self.cursor_x.saturating_sub(n);
                 if self.cursor_x != old_x {
@@ -764,8 +1283,11 @@ impl Perform for Terminal {
             'E' => {
                 self.clean_reset = false;
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_y = self.cursor_y;
-                let bot_bound = if self.origin_mode {
+                let bot_bound = if self.origin_mode
+                    || (self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom)
+                {
                     self.scroll_bottom
                 } else {
                     self.rows - 1
@@ -778,8 +1300,11 @@ impl Perform for Terminal {
             'F' => {
                 self.clean_reset = false;
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_y = self.cursor_y;
-                let top_bound = if self.origin_mode {
+                let top_bound = if self.origin_mode
+                    || (self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom)
+                {
                     self.scroll_top
                 } else {
                     0
@@ -791,6 +1316,7 @@ impl Perform for Terminal {
             }
             'G' | '`' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_x = self.cursor_x;
                 self.cursor_x = n.saturating_sub(1).min(self.cols - 1);
                 if self.cursor_x != old_x {
@@ -798,8 +1324,41 @@ impl Perform for Terminal {
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
+            'I' => {
+                self.wrap_next = false;
+                self.grapheme.invalidate();
+                let old_x = self.cursor_x;
+                let steps = n.min(self.cols);
+                for _ in 0..steps {
+                    self.cursor_x = self.next_tab_stop(self.cursor_x);
+                    if self.cursor_x + 1 >= self.cols {
+                        break;
+                    }
+                }
+                if self.cursor_x != old_x {
+                    self.clean_reset = false;
+                    self.mark_live_row_dirty(self.cursor_y);
+                }
+            }
+            'Z' => {
+                self.wrap_next = false;
+                self.grapheme.invalidate();
+                let old_x = self.cursor_x;
+                let steps = n.min(self.cols);
+                for _ in 0..steps {
+                    self.cursor_x = self.prev_tab_stop(self.cursor_x);
+                    if self.cursor_x == 0 {
+                        break;
+                    }
+                }
+                if self.cursor_x != old_x {
+                    self.clean_reset = false;
+                    self.mark_live_row_dirty(self.cursor_y);
+                }
+            }
             'd' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_y = self.cursor_y;
                 if self.origin_mode {
                     self.cursor_y = (self.scroll_top + n.saturating_sub(1)).min(self.scroll_bottom);
@@ -812,8 +1371,36 @@ impl Perform for Terminal {
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
+            'g' => {
+                let mode = params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0);
+                match mode {
+                    0 => {
+                        self.clean_reset = false;
+                        self.clear_tab_stop(self.cursor_x);
+                    }
+                    3 => {
+                        self.clean_reset = false;
+                        self.clear_all_tab_stops();
+                    }
+                    _ => {}
+                }
+            }
+            'h' | 'l' => {
+                let enable = action == 'h';
+                for sub in params.iter() {
+                    if sub.first().copied().unwrap_or(0) == 4 {
+                        self.clean_reset = false;
+                        self.insert_mode = enable;
+                    }
+                }
+            }
             'H' | 'f' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let old_x = self.cursor_x;
                 let old_y = self.cursor_y;
                 let mut it = params.iter();
@@ -841,6 +1428,7 @@ impl Perform for Terminal {
             }
             'J' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
                 if !matches!(mode, 0..=3) || !self.consume_grid_budget(self.cells.len()) {
                     return;
@@ -883,6 +1471,7 @@ impl Perform for Terminal {
             }
             'K' => {
                 self.wrap_next = false;
+                self.grapheme.invalidate();
                 let mode = params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0);
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
@@ -910,6 +1499,8 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             'X' => {
+                self.wrap_next = false;
+                self.grapheme.invalidate();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
                 let end = cx.saturating_add(n).min(self.cols);
@@ -927,6 +1518,8 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             'P' => {
+                self.wrap_next = false;
+                self.grapheme.invalidate();
                 let cx = self.cursor_x;
                 let cy = self.cursor_y;
                 if !self.consume_grid_budget(self.cols.saturating_sub(cx)) {
@@ -954,39 +1547,32 @@ impl Perform for Terminal {
                 self.mark_live_row_dirty(cy);
             }
             '@' => {
-                let cx = self.cursor_x;
-                let cy = self.cursor_y;
-                if !self.consume_grid_budget(self.cols.saturating_sub(cx)) {
-                    return;
-                }
-                self.clean_reset = false;
-                let blank = self.blank_cell();
-                let count = n.min(self.cols - cx);
-                let row = self.row_cells_mut(cy);
-                let len = row.len();
-                if row[cx].is_wide_spacer() {
-                    if cx > 0 && row[cx - 1].is_wide() {
-                        row[cx - 1] = blank;
-                    }
-                    row[cx] = blank;
-                }
-                if cx + count < len {
-                    row.copy_within(cx..(len - count), cx + count);
-                }
-                row[cx..(cx + count)].fill(blank);
-                if len > 0 && row[len - 1].is_wide() {
-                    row[len - 1] = blank;
-                }
-                self.mark_live_row_dirty(cy);
+                self.wrap_next = false;
+                self.grapheme.invalidate();
+                self.insert_blanks_at_cursor(n);
             }
             'L' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
+                self.cursor_x = 0;
+                self.wrap_next = false;
+                self.grapheme.invalidate();
                 self.scroll_down(self.cursor_y, self.scroll_bottom, n);
             }
             'M' if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom => {
+                self.cursor_x = 0;
+                self.wrap_next = false;
+                self.grapheme.invalidate();
                 self.scroll_up(self.cursor_y, self.scroll_bottom, n);
             }
-            'S' => self.scroll_up(self.scroll_top, self.scroll_bottom, n),
-            'T' => self.scroll_down(self.scroll_top, self.scroll_bottom, n),
+            'S' => {
+                self.wrap_next = false;
+                self.grapheme.invalidate();
+                self.scroll_up(self.scroll_top, self.scroll_bottom, n);
+            }
+            'T' => {
+                self.wrap_next = false;
+                self.grapheme.invalidate();
+                self.scroll_down(self.scroll_top, self.scroll_bottom, n);
+            }
             'r' => {
                 let mut it = params.iter();
                 let top = it
@@ -1009,11 +1595,12 @@ impl Perform for Terminal {
                     self.cursor_x = 0;
                     self.cursor_y = if self.origin_mode { top_idx } else { 0 };
                     self.wrap_next = false;
+                    self.grapheme.invalidate();
                     self.mark_live_row_dirty(old_y);
                     self.mark_live_row_dirty(self.cursor_y);
                 }
             }
-            's' => {
+            's' if csi_has_no_explicit_params(params) => {
                 self.clean_reset = false;
                 self.save_cursor();
             }
@@ -1035,6 +1622,18 @@ impl Perform for Terminal {
                 }
                 _ => {}
             },
+            't' => {
+                if params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0)
+                    == 18
+                {
+                    let reply = format!("\x1b[8;{};{}t", self.rows, self.cols);
+                    self.queue_reply(reply.as_bytes());
+                }
+            }
             'c' if params
                 .iter()
                 .next()

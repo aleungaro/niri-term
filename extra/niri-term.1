@@ -1,4 +1,4 @@
-.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.10.0" "User Commands"
+.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.11.0" "User Commands"
 .SH NAME
 niri-term \- minimal native Wayland terminal emulator tailored for niri
 .SH SYNOPSIS
@@ -117,10 +117,10 @@ Zoom in, zoom out, or reset font size.
 Scroll history up or down by one page.
 .TP
 .BR Shift+Up " / " Shift+Down
-Scroll history up or down by three lines.
+Scroll history up or down by three lines in a plain primary shell (forwarded as CSI-modified keys on the alternate screen or when a TUI enables Kitty keyboard / \fBmodifyOtherKeys\fR).
 .TP
 .BR Shift+Home " / " Shift+End
-Jump to oldest scrollback line or live bottom.
+Jump to oldest scrollback line or live bottom in a plain primary shell (forwarded as CSI-modified keys on the alternate screen or when a TUI enables Kitty keyboard / \fBmodifyOtherKeys\fR).
 .TP
 .BR "Left Drag" " / " "Double Click"
 Select text or word (hold \fBShift\fR inside mouse-reporting TUI apps).

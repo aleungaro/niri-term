@@ -277,9 +277,45 @@ impl<'a> Canvas<'a> {
         bitmap: &[u8],
         fg: Rgb,
     ) {
+        self.blend_bitmap_clipped(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            bitmap,
+            fg,
+            0,
+            0,
+            self.width,
+            self.eff_height,
+        );
+    }
+
+    /// Alpha-blends an 8-bit coverage bitmap (glyph mask) onto the canvas, strictly clipped to
+    /// `[clip_x0..clip_x1)` × `[clip_y0..clip_y1)` outside the inner scanline loop.
+    pub fn blend_bitmap_clipped(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        fg: Rgb,
+        clip_x0: usize,
+        clip_y0: usize,
+        clip_x1: usize,
+        clip_y1: usize,
+    ) {
         let width = self.width;
         let eff_height = self.eff_height;
         if bmp_w == 0 || bmp_h == 0 || width == 0 || eff_height == 0 {
+            return;
+        }
+        let cx0 = clip_x0.min(width);
+        let cy0 = clip_y0.min(eff_height);
+        let cx1 = clip_x1.min(width);
+        let cy1 = clip_y1.min(eff_height);
+        if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
 
@@ -293,14 +329,10 @@ impl<'a> Canvas<'a> {
         let max_rows_i = max_rows.min(isize::MAX as usize) as isize;
         let bmp_w_i = bmp_w.min(isize::MAX as usize) as isize;
 
-        let row_start = y0.saturating_neg().max(0) as usize;
-        let row_end = (eff_height as isize)
-            .saturating_sub(y0)
-            .clamp(0, max_rows_i) as usize;
-        let col_start = x0.saturating_neg().max(0) as usize;
-        let col_end = (width as isize)
-            .saturating_sub(x0)
-            .clamp(0, bmp_w_i) as usize;
+        let row_start = (cy0 as isize).saturating_sub(y0).clamp(0, max_rows_i) as usize;
+        let row_end = (cy1 as isize).saturating_sub(y0).clamp(0, max_rows_i) as usize;
+        let col_start = (cx0 as isize).saturating_sub(x0).clamp(0, bmp_w_i) as usize;
+        let col_end = (cx1 as isize).saturating_sub(x0).clamp(0, bmp_w_i) as usize;
         if row_start >= row_end || col_start >= col_end {
             return;
         }
@@ -332,9 +364,45 @@ impl<'a> Canvas<'a> {
         bitmap: &[u8],
         fg: Rgb,
     ) {
+        self.blend_bitmap_italic_clipped(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            bitmap,
+            fg,
+            0,
+            0,
+            self.width,
+            self.eff_height,
+        );
+    }
+
+    /// Alpha-blends an 8-bit coverage bitmap with a subtle ~14° synthetic italic horizontal shear,
+    /// strictly clipped to `[clip_x0..clip_x1)` × `[clip_y0..clip_y1)` per scanline.
+    pub fn blend_bitmap_italic_clipped(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        fg: Rgb,
+        clip_x0: usize,
+        clip_y0: usize,
+        clip_x1: usize,
+        clip_y1: usize,
+    ) {
         let width = self.width;
         let eff_height = self.eff_height;
         if bmp_w == 0 || bmp_h == 0 || width == 0 || eff_height == 0 {
+            return;
+        }
+        let cx0 = clip_x0.min(width);
+        let cy0 = clip_y0.min(eff_height);
+        let cx1 = clip_x1.min(width);
+        let cy1 = clip_y1.min(eff_height);
+        if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
 
@@ -348,10 +416,8 @@ impl<'a> Canvas<'a> {
         let max_rows_i = max_rows.min(isize::MAX as usize) as isize;
         let bmp_w_i = bmp_w.min(isize::MAX as usize) as isize;
 
-        let row_start = y0.saturating_neg().max(0) as usize;
-        let row_end = (eff_height as isize)
-            .saturating_sub(y0)
-            .clamp(0, max_rows_i) as usize;
+        let row_start = (cy0 as isize).saturating_sub(y0).clamp(0, max_rows_i) as usize;
+        let row_end = (cy1 as isize).saturating_sub(y0).clamp(0, max_rows_i) as usize;
         if row_start >= row_end {
             return;
         }
@@ -359,14 +425,14 @@ impl<'a> Canvas<'a> {
         let (pixels, _) = self.bytes.as_chunks_mut::<4>();
         let solid_px = [fg.2, fg.1, fg.0, 0xFF];
         let half_h = (bmp_h / 2) as isize;
+        let cx0_i = cx0 as isize;
+        let cx1_i = cx1 as isize;
 
         for row in row_start..row_end {
             let shift = (half_h - row as isize) >> 2;
             let row_x0 = x0.saturating_add(shift);
-            let col_start = row_x0.saturating_neg().max(0) as usize;
-            let col_end = (width as isize)
-                .saturating_sub(row_x0)
-                .clamp(0, bmp_w_i) as usize;
+            let col_start = cx0_i.saturating_sub(row_x0).clamp(0, bmp_w_i) as usize;
+            let col_end = cx1_i.saturating_sub(row_x0).clamp(0, bmp_w_i) as usize;
             if col_start >= col_end {
                 continue;
             }
@@ -620,5 +686,68 @@ mod tests {
         canvas.fill_rounded_rect(20, 20, 12, 12, 4.0, pill);
         canvas.fill_rounded_rect(0, 0, 8, 8, f32::NAN, pill);
         canvas.fill_rounded_rect(0, 0, 0, 8, 4.0, pill);
+    }
+
+    #[test]
+    fn blend_bitmap_clipped_never_writes_outside_clip_rect() {
+        let mut raw = vec![0u8; 16 * 16 * 4];
+        let mut canvas = Canvas::new(&mut raw, 16, 16);
+        let bg = Rgb(0x10, 0x10, 0x10);
+        let white = Rgb(0xFF, 0xFF, 0xFF);
+        canvas.clear(bg);
+
+        // Oversized 16x16 bitmap blitted across the whole canvas, clipped to [4..10) x [3..9).
+        let mask = [255u8; 16 * 16];
+        canvas.blend_bitmap_clipped(0, 0, 16, 16, &mask, white, 4, 3, 10, 9);
+        // Also blit with negative origin and partially overlapping clip rect.
+        canvas.blend_bitmap_clipped(-4, -4, 16, 16, &mask, white, 4, 3, 10, 9);
+
+        let bg_px = bg.to_argb8888().to_le_bytes();
+        let white_px = white.to_argb8888().to_le_bytes();
+        for y in 0..16 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 4;
+                let px = &canvas.bytes[idx..idx + 4];
+                if (4..10).contains(&x) && (3..9).contains(&y) {
+                    assert_eq!(px, &white_px, "expected lit pixel inside clip at ({x},{y})");
+                } else {
+                    assert_eq!(px, &bg_px, "leaked pixel outside clip rect at ({x},{y})");
+                }
+            }
+        }
+
+        // Italic shear must also strictly respect the clip rect.
+        canvas.clear(bg);
+        canvas.blend_bitmap_italic_clipped(2, 1, 12, 14, &mask, white, 5, 4, 11, 10);
+        for y in 0..16 {
+            for x in 0..16 {
+                let idx = (y * 16 + x) * 4;
+                let px = &canvas.bytes[idx..idx + 4];
+                if !(5..11).contains(&x) || !(4..10).contains(&y) {
+                    assert_eq!(
+                        px, &bg_px,
+                        "italic clipped blit leaked pixel outside clip rect at ({x},{y})"
+                    );
+                }
+            }
+        }
+
+        // Degenerate/inverted/out-of-bounds clip rects and extreme coordinates never panic.
+        canvas.blend_bitmap_clipped(0, 0, 16, 16, &mask, white, 10, 4, 4, 10);
+        canvas.blend_bitmap_clipped(0, 0, 16, 16, &mask, white, 4, 10, 10, 4);
+        canvas.blend_bitmap_clipped(isize::MIN, isize::MIN, 16, 16, &mask, white, 0, 0, 100, 100);
+        canvas.blend_bitmap_clipped(isize::MAX, isize::MAX, 16, 16, &mask, white, 0, 0, 100, 100);
+        canvas.blend_bitmap_italic_clipped(
+            isize::MIN,
+            isize::MAX,
+            16,
+            16,
+            &mask,
+            white,
+            0,
+            0,
+            100,
+            100,
+        );
     }
 }

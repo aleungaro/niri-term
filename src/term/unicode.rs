@@ -1,258 +1,202 @@
 use std::cmp::Ordering;
 
-/// Sorted, non-overlapping inclusive ranges of zero-width Unicode codepoints
-/// (combining marks, variation selectors, joiners, format controls, Hangul V/T jamo).
+/// Sorted, non-overlapping inclusive ranges of zero-width Unicode 16.0 codepoints
+/// above `U+009F` (`Mn`, `Me`, `Cf`, Hangul V/T jamo `U+1160..=U+11FF` and
+/// `U+D7B0..=U+D7FF`, `U+3164` Hangul Filler, `U+FFA0` Halfwidth Hangul Filler).
+/// C0 (`0x00..=0x1F`) and DEL/C1 (`0x7F..=0x9F`) are handled inline in [`char_width`].
 const ZERO_WIDTH_RANGES: &[(u32, u32)] = &[
-    (0x0000, 0x001F), // C0 controls
-    (0x007F, 0x009F), // DEL + C1 controls
-    (0x0300, 0x036F), // Combining Diacritical Marks
-    (0x0483, 0x0489), // Combining Cyrillic Marks
-    (0x0591, 0x05BD), // Hebrew accents & points
-    (0x05BF, 0x05BF),
-    (0x05C1, 0x05C2),
-    (0x05C4, 0x05C5),
-    (0x05C7, 0x05C7),
-    (0x0610, 0x061A), // Arabic marks
-    (0x061C, 0x061C), // Arabic Letter Mark
-    (0x064B, 0x065F),
-    (0x0670, 0x0670),
-    (0x06D6, 0x06DC),
-    (0x06DF, 0x06E4),
-    (0x06E7, 0x06E8),
-    (0x06EA, 0x06ED),
-    (0x070F, 0x070F), // Syriac Abbreviation Mark
-    (0x0711, 0x0711),
-    (0x0730, 0x074A),
-    (0x07A6, 0x07B0), // Thaana
-    (0x07EB, 0x07F3), // NKo
-    (0x07FD, 0x07FD),
-    (0x0816, 0x0819), // Samaritan
-    (0x081B, 0x0823),
-    (0x0825, 0x0827),
-    (0x0829, 0x082D),
-    (0x0859, 0x085B), // Mandaic
-    (0x0898, 0x089F), // Arabic Extended-B
-    (0x08CA, 0x08E1), // Arabic Extended-A
-    (0x08E3, 0x0902), // Arabic Extended-A + Devanagari
-    (0x093A, 0x093A),
-    (0x093C, 0x093C),
-    (0x0941, 0x0948),
-    (0x094D, 0x094D),
-    (0x0951, 0x0957),
-    (0x0962, 0x0963),
-    (0x0981, 0x0981), // Bengali
-    (0x09BC, 0x09BC),
-    (0x09C1, 0x09C4),
-    (0x09CD, 0x09CD),
-    (0x09E2, 0x09E3),
-    (0x09FE, 0x09FE),
-    (0x0A01, 0x0A02), // Gurmukhi
-    (0x0A3C, 0x0A3C),
-    (0x0A41, 0x0A42),
-    (0x0A47, 0x0A48),
-    (0x0A4B, 0x0A4D),
-    (0x0A51, 0x0A51),
-    (0x0A70, 0x0A71),
-    (0x0A75, 0x0A75),
-    (0x0A81, 0x0A82), // Gujarati
-    (0x0ABC, 0x0ABC),
-    (0x0AC1, 0x0AC5),
-    (0x0AC7, 0x0AC8),
-    (0x0ACD, 0x0ACD),
-    (0x0AE2, 0x0AE3),
-    (0x0AFA, 0x0AFF),
-    (0x0B01, 0x0B01), // Oriya
-    (0x0B3C, 0x0B3C),
-    (0x0B3F, 0x0B3F),
-    (0x0B41, 0x0B44),
-    (0x0B4D, 0x0B4D),
-    (0x0B55, 0x0B56),
-    (0x0B62, 0x0B63),
-    (0x0B82, 0x0B82), // Tamil
-    (0x0BC0, 0x0BC0),
-    (0x0BCD, 0x0BCD),
-    (0x0C00, 0x0C00), // Telugu
-    (0x0C04, 0x0C04),
-    (0x0C3C, 0x0C3C),
-    (0x0C3E, 0x0C40),
-    (0x0C46, 0x0C48),
-    (0x0C4A, 0x0C4D),
-    (0x0C55, 0x0C56),
-    (0x0C62, 0x0C63),
-    (0x0C81, 0x0C81), // Kannada
-    (0x0CBC, 0x0CBC),
-    (0x0CBF, 0x0CBF),
-    (0x0CC6, 0x0CC6),
-    (0x0CCC, 0x0CCD),
-    (0x0CE2, 0x0CE3),
-    (0x0D00, 0x0D01), // Malayalam
-    (0x0D3B, 0x0D3C),
-    (0x0D41, 0x0D44),
-    (0x0D4D, 0x0D4D),
-    (0x0D62, 0x0D63),
-    (0x0D81, 0x0D81), // Sinhala
-    (0x0DCA, 0x0DCA),
-    (0x0DD2, 0x0DD4),
-    (0x0DD6, 0x0DD6),
-    (0x0E31, 0x0E31), // Thai
-    (0x0E34, 0x0E3A),
-    (0x0E47, 0x0E4E),
-    (0x0EB1, 0x0EB1), // Lao
-    (0x0EB4, 0x0EBC),
-    (0x0EC8, 0x0ECE),
-    (0x0F18, 0x0F19), // Tibetan
-    (0x0F35, 0x0F35),
-    (0x0F37, 0x0F37),
-    (0x0F39, 0x0F39),
-    (0x0F71, 0x0F7E),
-    (0x0F80, 0x0F84),
-    (0x0F86, 0x0F87),
-    (0x0F8D, 0x0F97),
-    (0x0F99, 0x0FBC),
-    (0x0FC6, 0x0FC6),
-    (0x102D, 0x1030), // Myanmar
-    (0x1032, 0x1037),
-    (0x1039, 0x103A),
-    (0x103D, 0x103E),
-    (0x1058, 0x1059),
-    (0x105E, 0x1060),
-    (0x1071, 0x1074),
-    (0x1082, 0x1082),
-    (0x1085, 0x1086),
-    (0x108D, 0x108D),
-    (0x109D, 0x109D),
-    (0x1160, 0x11FF), // Hangul Jamo medial vowels & trailing consonants
-    (0x135D, 0x135F), // Ethiopic
-    (0x1712, 0x1714), // Tagalog
-    (0x1732, 0x1733), // Hanunoo
-    (0x1752, 0x1753), // Buhid
-    (0x1772, 0x1773), // Tagbanwa
-    (0x17B4, 0x17B5), // Khmer
-    (0x17B7, 0x17BD),
-    (0x17C6, 0x17C6),
-    (0x17C9, 0x17D3),
-    (0x17DD, 0x17DD),
-    (0x180B, 0x180F), // Mongolian Free Variation Selectors
-    (0x1885, 0x1886),
-    (0x18A9, 0x18A9),
-    (0x1AB0, 0x1AFF), // Combining Diacritical Marks Extended
-    (0x1DC0, 0x1DFF), // Combining Diacritical Marks Supplement
-    (0x200B, 0x200F), // ZWSP, ZWNJ, ZWJ, LRM, RLM
-    (0x202A, 0x202E), // Bidi embedding/override
-    (0x2060, 0x2064), // Word Joiner & invisible math operators
-    (0x2066, 0x206F), // Bidi isolates & deprecated format chars
-    (0x20D0, 0x20FF), // Combining Diacritical Marks for Symbols
-    (0x2CEF, 0x2CF1), // Coptic
-    (0x2D7F, 0x2D7F), // Tifinagh
-    (0x2DE0, 0x2DFF), // Cyrillic Extended-A
-    (0x302A, 0x302D), // Ideographic Tone Marks
-    (0x3099, 0x309A), // Combining Katakana-Hiragana Voiced Sound Marks
-    (0xA66F, 0xA672), // Cyrillic Extended-B
-    (0xA674, 0xA67D),
-    (0xA69E, 0xA69F),
-    (0xA6F0, 0xA6F1), // Bamum
-    (0xA802, 0xA802), // Syloti Nagri
-    (0xA806, 0xA806),
-    (0xA80B, 0xA80B),
-    (0xA825, 0xA826),
-    (0xA82C, 0xA82C),
-    (0xA8C4, 0xA8C5),
-    (0xA8E0, 0xA8F1),
-    (0xA8FF, 0xA8FF),
-    (0xD7B0, 0xD7FF), // Hangul Jamo Extended-B
-    (0xFE00, 0xFE0F), // Variation Selectors
-    (0xFE20, 0xFE2F), // Combining Half Marks
-    (0xFEFF, 0xFEFF), // Zero Width No-Break Space / BOM
-    (0xFFF9, 0xFFFB), // Interlinear Annotation Controls
-    (0x101FD, 0x101FD),
-    (0x102E0, 0x102E0),
-    (0x10376, 0x1037A),
-    (0x10A01, 0x10A03),
-    (0x10A05, 0x10A06),
-    (0x10A0C, 0x10A0F),
-    (0x10A38, 0x10A3A),
-    (0x10A3F, 0x10A3F),
-    (0x11001, 0x11001),
-    (0x11038, 0x11046),
-    (0x1107F, 0x11081),
-    (0x110B3, 0x110B6),
-    (0x110B9, 0x110BA),
-    (0x1D167, 0x1D169), // Musical Symbols combining marks
-    (0x1D173, 0x1D182),
-    (0x1D185, 0x1D18B),
-    (0x1D1AA, 0x1D1AD),
-    (0x1D242, 0x1D244),
-    (0xE0001, 0xE0001), // Language Tag
-    (0xE0020, 0xE007F), // Tag characters
-    (0xE0100, 0xE01EF), // Variation Selectors Supplement
+    (0x00AD, 0x00AD), (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD),
+    (0x05BF, 0x05BF), (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C7),
+    (0x0600, 0x0605), (0x0610, 0x061A), (0x061C, 0x061C), (0x064B, 0x065F),
+    (0x0670, 0x0670), (0x06D6, 0x06DD), (0x06DF, 0x06E4), (0x06E7, 0x06E8),
+    (0x06EA, 0x06ED), (0x070F, 0x070F), (0x0711, 0x0711), (0x0730, 0x074A),
+    (0x07A6, 0x07B0), (0x07EB, 0x07F3), (0x07FD, 0x07FD), (0x0816, 0x0819),
+    (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082D), (0x0859, 0x085B),
+    (0x0890, 0x0891), (0x0897, 0x089F), (0x08CA, 0x0902), (0x093A, 0x093A),
+    (0x093C, 0x093C), (0x0941, 0x0948), (0x094D, 0x094D), (0x0951, 0x0957),
+    (0x0962, 0x0963), (0x0981, 0x0981), (0x09BC, 0x09BC), (0x09C1, 0x09C4),
+    (0x09CD, 0x09CD), (0x09E2, 0x09E3), (0x09FE, 0x09FE), (0x0A01, 0x0A02),
+    (0x0A3C, 0x0A3C), (0x0A41, 0x0A42), (0x0A47, 0x0A48), (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A82),
+    (0x0ABC, 0x0ABC), (0x0AC1, 0x0AC5), (0x0AC7, 0x0AC8), (0x0ACD, 0x0ACD),
+    (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFF), (0x0B01, 0x0B01), (0x0B3C, 0x0B3C),
+    (0x0B3F, 0x0B3F), (0x0B41, 0x0B44), (0x0B4D, 0x0B4D), (0x0B55, 0x0B56),
+    (0x0B62, 0x0B63), (0x0B82, 0x0B82), (0x0BC0, 0x0BC0), (0x0BCD, 0x0BCD),
+    (0x0C00, 0x0C00), (0x0C04, 0x0C04), (0x0C3C, 0x0C3C), (0x0C3E, 0x0C40),
+    (0x0C46, 0x0C48), (0x0C4A, 0x0C4D), (0x0C55, 0x0C56), (0x0C62, 0x0C63),
+    (0x0C81, 0x0C81), (0x0CBC, 0x0CBC), (0x0CBF, 0x0CBF), (0x0CC6, 0x0CC6),
+    (0x0CCC, 0x0CCD), (0x0CE2, 0x0CE3), (0x0D00, 0x0D01), (0x0D3B, 0x0D3C),
+    (0x0D41, 0x0D44), (0x0D4D, 0x0D4D), (0x0D62, 0x0D63), (0x0D81, 0x0D81),
+    (0x0DCA, 0x0DCA), (0x0DD2, 0x0DD4), (0x0DD6, 0x0DD6), (0x0E31, 0x0E31),
+    (0x0E34, 0x0E3A), (0x0E47, 0x0E4E), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EBC),
+    (0x0EC8, 0x0ECE), (0x0F18, 0x0F19), (0x0F35, 0x0F35), (0x0F37, 0x0F37),
+    (0x0F39, 0x0F39), (0x0F71, 0x0F7E), (0x0F80, 0x0F84), (0x0F86, 0x0F87),
+    (0x0F8D, 0x0F97), (0x0F99, 0x0FBC), (0x0FC6, 0x0FC6), (0x102D, 0x1030),
+    (0x1032, 0x1037), (0x1039, 0x103A), (0x103D, 0x103E), (0x1058, 0x1059),
+    (0x105E, 0x1060), (0x1071, 0x1074), (0x1082, 0x1082), (0x1085, 0x1086),
+    (0x108D, 0x108D), (0x109D, 0x109D), (0x1160, 0x11FF), (0x135D, 0x135F),
+    (0x1712, 0x1714), (0x1732, 0x1733), (0x1752, 0x1753), (0x1772, 0x1773),
+    (0x17B4, 0x17B5), (0x17B7, 0x17BD), (0x17C6, 0x17C6), (0x17C9, 0x17D3),
+    (0x17DD, 0x17DD), (0x180B, 0x180F), (0x1885, 0x1886), (0x18A9, 0x18A9),
+    (0x1920, 0x1922), (0x1927, 0x1928), (0x1932, 0x1932), (0x1939, 0x193B),
+    (0x1A17, 0x1A18), (0x1A1B, 0x1A1B), (0x1A56, 0x1A56), (0x1A58, 0x1A5E),
+    (0x1A60, 0x1A60), (0x1A62, 0x1A62), (0x1A65, 0x1A6C), (0x1A73, 0x1A7C),
+    (0x1A7F, 0x1A7F), (0x1AB0, 0x1ACE), (0x1B00, 0x1B03), (0x1B34, 0x1B34),
+    (0x1B36, 0x1B3A), (0x1B3C, 0x1B3C), (0x1B42, 0x1B42), (0x1B6B, 0x1B73),
+    (0x1B80, 0x1B81), (0x1BA2, 0x1BA5), (0x1BA8, 0x1BA9), (0x1BAB, 0x1BAD),
+    (0x1BE6, 0x1BE6), (0x1BE8, 0x1BE9), (0x1BED, 0x1BED), (0x1BEF, 0x1BF1),
+    (0x1C2C, 0x1C33), (0x1C36, 0x1C37), (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE0),
+    (0x1CE2, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4), (0x1CF8, 0x1CF9),
+    (0x1DC0, 0x1DFF), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064),
+    (0x2066, 0x206F), (0x20D0, 0x20F0), (0x2CEF, 0x2CF1), (0x2D7F, 0x2D7F),
+    (0x2DE0, 0x2DFF), (0x302A, 0x302D), (0x3099, 0x309A), (0x3164, 0x3164),
+    (0xA66F, 0xA672), (0xA674, 0xA67D), (0xA69E, 0xA69F), (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B), (0xA825, 0xA826),
+    (0xA82C, 0xA82C), (0xA8C4, 0xA8C5), (0xA8E0, 0xA8F1), (0xA8FF, 0xA8FF),
+    (0xA926, 0xA92D), (0xA947, 0xA951), (0xA980, 0xA982), (0xA9B3, 0xA9B3),
+    (0xA9B6, 0xA9B9), (0xA9BC, 0xA9BD), (0xA9E5, 0xA9E5), (0xAA29, 0xAA2E),
+    (0xAA31, 0xAA32), (0xAA35, 0xAA36), (0xAA43, 0xAA43), (0xAA4C, 0xAA4C),
+    (0xAA7C, 0xAA7C), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4), (0xAAB7, 0xAAB8),
+    (0xAABE, 0xAABF), (0xAAC1, 0xAAC1), (0xAAEC, 0xAAED), (0xAAF6, 0xAAF6),
+    (0xABE5, 0xABE5), (0xABE8, 0xABE8), (0xABED, 0xABED), (0xD7B0, 0xD7FF),
+    (0xFB1E, 0xFB1E), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF9, 0xFFFB), (0x101FD, 0x101FD), (0x102E0, 0x102E0),
+    (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F),
+    (0x10A38, 0x10A3A), (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27),
+    (0x10D69, 0x10D6D), (0x10EAB, 0x10EAC), (0x10EFC, 0x10EFF), (0x10F46, 0x10F50),
+    (0x10F82, 0x10F85), (0x11001, 0x11001), (0x11038, 0x11046), (0x11070, 0x11070),
+    (0x11073, 0x11074), (0x1107F, 0x11081), (0x110B3, 0x110B6), (0x110B9, 0x110BA),
+    (0x110BD, 0x110BD), (0x110C2, 0x110C2), (0x110CD, 0x110CD), (0x11100, 0x11102),
+    (0x11127, 0x1112B), (0x1112D, 0x11134), (0x11173, 0x11173), (0x11180, 0x11181),
+    (0x111B6, 0x111BE), (0x111C9, 0x111CC), (0x111CF, 0x111CF), (0x1122F, 0x11231),
+    (0x11234, 0x11234), (0x11236, 0x11237), (0x1123E, 0x1123E), (0x11241, 0x11241),
+    (0x112DF, 0x112DF), (0x112E3, 0x112EA), (0x11300, 0x11301), (0x1133B, 0x1133C),
+    (0x11340, 0x11340), (0x11366, 0x1136C), (0x11370, 0x11374), (0x113BB, 0x113C0),
+    (0x113CE, 0x113CE), (0x113D0, 0x113D0), (0x113D2, 0x113D2), (0x113E1, 0x113E2),
+    (0x11438, 0x1143F), (0x11442, 0x11444), (0x11446, 0x11446), (0x1145E, 0x1145E),
+    (0x114B3, 0x114B8), (0x114BA, 0x114BA), (0x114BF, 0x114C0), (0x114C2, 0x114C3),
+    (0x115B2, 0x115B5), (0x115BC, 0x115BD), (0x115BF, 0x115C0), (0x115DC, 0x115DD),
+    (0x11633, 0x1163A), (0x1163D, 0x1163D), (0x1163F, 0x11640), (0x116AB, 0x116AB),
+    (0x116AD, 0x116AD), (0x116B0, 0x116B5), (0x116B7, 0x116B7), (0x1171D, 0x1171D),
+    (0x1171F, 0x1171F), (0x11722, 0x11725), (0x11727, 0x1172B), (0x1182F, 0x11837),
+    (0x11839, 0x1183A), (0x1193B, 0x1193C), (0x1193E, 0x1193E), (0x11943, 0x11943),
+    (0x119D4, 0x119D7), (0x119DA, 0x119DB), (0x119E0, 0x119E0), (0x11A01, 0x11A0A),
+    (0x11A33, 0x11A38), (0x11A3B, 0x11A3E), (0x11A47, 0x11A47), (0x11A51, 0x11A56),
+    (0x11A59, 0x11A5B), (0x11A8A, 0x11A96), (0x11A98, 0x11A99), (0x11C30, 0x11C36),
+    (0x11C38, 0x11C3D), (0x11C3F, 0x11C3F), (0x11C92, 0x11CA7), (0x11CAA, 0x11CB0),
+    (0x11CB2, 0x11CB3), (0x11CB5, 0x11CB6), (0x11D31, 0x11D36), (0x11D3A, 0x11D3A),
+    (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45), (0x11D47, 0x11D47), (0x11D90, 0x11D91),
+    (0x11D95, 0x11D95), (0x11D97, 0x11D97), (0x11EF3, 0x11EF4), (0x11F00, 0x11F01),
+    (0x11F36, 0x11F3A), (0x11F40, 0x11F40), (0x11F42, 0x11F42), (0x11F5A, 0x11F5A),
+    (0x13430, 0x13440), (0x13447, 0x13455), (0x1611E, 0x16129), (0x1612D, 0x1612F),
+    (0x16AF0, 0x16AF4), (0x16B30, 0x16B36), (0x16F4F, 0x16F4F), (0x16F8F, 0x16F92),
+    (0x16FE4, 0x16FE4), (0x1BC9D, 0x1BC9E), (0x1BCA0, 0x1BCA3), (0x1CF00, 0x1CF2D),
+    (0x1CF30, 0x1CF46), (0x1D167, 0x1D169), (0x1D173, 0x1D182), (0x1D185, 0x1D18B),
+    (0x1D1AA, 0x1D1AD), (0x1D242, 0x1D244), (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C),
+    (0x1DA75, 0x1DA75), (0x1DA84, 0x1DA84), (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF),
+    (0x1E000, 0x1E006), (0x1E008, 0x1E018), (0x1E01B, 0x1E021), (0x1E023, 0x1E024),
+    (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE),
+    (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF), (0x1E5EE, 0x1E5EF), (0x1E8D0, 0x1E8D6),
+    (0x1E944, 0x1E94A), (0xE0001, 0xE0001), (0xE0020, 0xE007F), (0xE0100, 0xE01EF),
 ];
 
-/// Sorted, non-overlapping inclusive ranges of double-width (2-cell) Unicode codepoints
-/// (East Asian Wide/Fullwidth, CJK, Hangul, and standard Emoji blocks).
+/// Sorted, non-overlapping inclusive ranges of double-width (2-cell) Unicode 16.0
+/// codepoints (`East_Asian_Width=W|F` per UAX #11, strictly disjoint from
+/// [`ZERO_WIDTH_RANGES`]).
 const WIDE_RANGES: &[(u32, u32)] = &[
-    (0x1100, 0x115F),   // Hangul Jamo Leading Consonants
-    (0x231A, 0x231B),   // Watch, Hourglass
-    (0x2329, 0x232A),   // Left/Right-Pointing Angle Bracket
-    (0x23E9, 0x23EC),   // Fast-forward/rewind/up/down emoji
-    (0x23F0, 0x23F0),   // Alarm Clock
-    (0x23F3, 0x23F3),   // Hourglass Not Done
-    (0x25FD, 0x25FE),   // Medium Small Squares
-    (0x2614, 0x2615),   // Umbrella, Hot Beverage
-    (0x2648, 0x2653),   // Zodiac Signs
-    (0x267F, 0x267F),   // Wheelchair Symbol
-    (0x2693, 0x2693),   // Anchor
-    (0x26A1, 0x26A1),   // High Voltage
-    (0x26AA, 0x26AB),   // White/Black Circle
-    (0x26BD, 0x26BE),   // Soccer Ball, Baseball
-    (0x26C4, 0x26C5),   // Snowman, Sun Behind Cloud
-    (0x26CE, 0x26CE),   // Ophiuchus
-    (0x26D4, 0x26D4),   // No Entry
-    (0x26EA, 0x26EA),   // Church
-    (0x26F2, 0x26F3),   // Fountain, Flag in Hole
-    (0x26F5, 0x26F5),   // Sailboat
-    (0x26FA, 0x26FA),   // Tent
-    (0x26FD, 0x26FD),   // Fuel Pump
-    (0x2705, 0x2705),   // Check Mark Button
-    (0x270A, 0x270B),   // Raised Fist/Hand
-    (0x2728, 0x2728),   // Sparkles
-    (0x274C, 0x274C),   // Cross Mark
-    (0x274E, 0x274E),   // Cross Mark Button
-    (0x2753, 0x2755),   // Question/Exclamation Ornaments
-    (0x2757, 0x2757),   // Exclamation Mark
-    (0x2795, 0x2797),   // Plus/Minus/Divide
-    (0x27B0, 0x27B0),   // Curly Loop
-    (0x27BF, 0x27BF),   // Double Curly Loop
-    (0x2B1B, 0x2B1C),   // Black/White Large Square
-    (0x2B50, 0x2B50),   // Star
-    (0x2B55, 0x2B55),   // Hollow Red Circle
-    (0x2E80, 0x303E),   // CJK Radicals, Kangxi, IDC, CJK Symbols & Punctuation
-    (0x3041, 0x33FF),   // Hiragana, Katakana, Bopomofo, Hangul Compat, Enclosed/Compat CJK
-    (0x3400, 0x4DBF),   // CJK Unified Ideographs Extension A
-    (0x4E00, 0xA4CF),   // CJK Unified Ideographs & Yi Syllables/Radicals
-    (0xA960, 0xA97F),   // Hangul Jamo Extended-A
-    (0xAC00, 0xD7A3),   // Hangul Syllables
-    (0xF900, 0xFAFF),   // CJK Compatibility Ideographs
-    (0xFE10, 0xFE19),   // Vertical Forms
-    (0xFE30, 0xFE6F),   // CJK Compatibility Forms & Small Form Variants
-    (0xFF01, 0xFF60),   // Fullwidth ASCII & Punctuation
-    (0xFFE0, 0xFFE6),   // Fullwidth Currency & Symbols
-    (0x16FE0, 0x16FE4), // Ideographic Symbols & Punctuation
-    (0x17000, 0x187F7), // Tangut
-    (0x18800, 0x18CD5), // Tangut Components & Khitan Small Script
-    (0x18D00, 0x18D08), // Tangut Supplement
-    (0x1AFF0, 0x1B2FF), // Kana Extended-B, Kana Supplement, Kana Extended-A, Nushu
-    (0x1F004, 0x1F004), // Mahjong Red Dragon
-    (0x1F0CF, 0x1F0CF), // Playing Card Black Joker
-    (0x1F18E, 0x1F18E), // Negative Squared AB
-    (0x1F191, 0x1F19A), // Squared CL..VS
-    (0x1F200, 0x1F2FF), // Enclosed Ideographic Supplement
-    (0x1F300, 0x1F64F), // Misc Symbols & Pictographs, Emoticons
-    (0x1F680, 0x1F6FF), // Transport & Map Symbols
-    (0x1F7E0, 0x1F7EB), // Geometric Shapes Extended (colored circles/squares)
-    (0x1F900, 0x1F9FF), // Supplemental Symbols & Pictographs
-    (0x1FA70, 0x1FAFF), // Symbols & Pictographs Extended-A
-    (0x20000, 0x2FFFD), // CJK Unified Ideographs Extensions B–F
-    (0x30000, 0x3FFFD), // CJK Unified Ideographs Extensions G–I
+    (0x1100, 0x115F), (0x231A, 0x231B), (0x2329, 0x232A), (0x23E9, 0x23EC),
+    (0x23F0, 0x23F0), (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615),
+    (0x2630, 0x2637), (0x2648, 0x2653), (0x267F, 0x267F), (0x268A, 0x268F),
+    (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3), (0x26F5, 0x26F5), (0x26FA, 0x26FA), (0x26FD, 0x26FD),
+    (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
+    (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797),
+    (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55), (0x2E80, 0x2E99), (0x2E9B, 0x2EF3), (0x2F00, 0x2FD5),
+    (0x2FF0, 0x3029), (0x302E, 0x303E), (0x3041, 0x3096), (0x309B, 0x30FF),
+    (0x3105, 0x312F), (0x3131, 0x3163), (0x3165, 0x318E), (0x3190, 0x31E5),
+    (0x31EF, 0x321E), (0x3220, 0x3247), (0x3250, 0xA48C), (0xA490, 0xA4C6),
+    (0xA960, 0xA97C), (0xAC00, 0xD7A3), (0xF900, 0xFAFF), (0xFE10, 0xFE19),
+    (0xFE30, 0xFE52), (0xFE54, 0xFE66), (0xFE68, 0xFE6B), (0xFF01, 0xFF60),
+    (0xFFE0, 0xFFE6), (0x16FE0, 0x16FE3), (0x16FF0, 0x16FF1), (0x17000, 0x187F7),
+    (0x18800, 0x18CD5), (0x18CFF, 0x18D08), (0x1AFF0, 0x1AFF3), (0x1AFF5, 0x1AFFB),
+    (0x1AFFD, 0x1AFFE), (0x1B000, 0x1B122), (0x1B132, 0x1B132), (0x1B150, 0x1B152),
+    (0x1B155, 0x1B155), (0x1B164, 0x1B167), (0x1B170, 0x1B2FB), (0x1D300, 0x1D356),
+    (0x1D360, 0x1D376), (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A), (0x1F200, 0x1F202), (0x1F210, 0x1F23B), (0x1F240, 0x1F248),
+    (0x1F250, 0x1F251), (0x1F260, 0x1F265), (0x1F300, 0x1F320), (0x1F32D, 0x1F335),
+    (0x1F337, 0x1F37C), (0x1F37E, 0x1F393), (0x1F3A0, 0x1F3CA), (0x1F3CF, 0x1F3D3),
+    (0x1F3E0, 0x1F3F0), (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F43E), (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC), (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E), (0x1F550, 0x1F567),
+    (0x1F57A, 0x1F57A), (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F),
+    (0x1F680, 0x1F6C5), (0x1F6CC, 0x1F6CC), (0x1F6D0, 0x1F6D2), (0x1F6D5, 0x1F6D7),
+    (0x1F6DC, 0x1F6DF), (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC), (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C), (0x1FA80, 0x1FA89), (0x1FA8F, 0x1FAC6), (0x1FACE, 0x1FADC),
+    (0x1FADF, 0x1FAE9), (0x1FAF0, 0x1FAF8), (0x20000, 0x2FFFD), (0x30000, 0x3FFFD),
+];
+
+/// Sorted, non-overlapping inclusive ranges of non-ASCII Unicode 16.0 text-default
+/// Emoji scalars (`Emoji=Yes` & `Emoji_Presentation=No`, `>= U+00A9`) that form
+/// emoji-style sequences with `U+FE0F` (VS16). ASCII keycap bases (`0-9`, `#`, `*`)
+/// are handled inline in [`is_vs16_widening`].
+const VS16_WIDENING_RANGES: &[(u32, u32)] = &[
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049),
+    (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA),
+    (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23ED, 0x23EF), (0x23F1, 0x23F2),
+    (0x23F8, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB), (0x25B6, 0x25B6),
+    (0x25C0, 0x25C0), (0x25FB, 0x25FC), (0x2600, 0x2604), (0x260E, 0x260E),
+    (0x2611, 0x2611), (0x2618, 0x2618), (0x261D, 0x261D), (0x2620, 0x2620),
+    (0x2622, 0x2623), (0x2626, 0x2626), (0x262A, 0x262A), (0x262E, 0x262F),
+    (0x2638, 0x263A), (0x2640, 0x2640), (0x2642, 0x2642), (0x265F, 0x2660),
+    (0x2663, 0x2663), (0x2665, 0x2666), (0x2668, 0x2668), (0x267B, 0x267B),
+    (0x267E, 0x267E), (0x2692, 0x2692), (0x2694, 0x2697), (0x2699, 0x2699),
+    (0x269B, 0x269C), (0x26A0, 0x26A0), (0x26A7, 0x26A7), (0x26B0, 0x26B1),
+    (0x26C8, 0x26C8), (0x26CF, 0x26CF), (0x26D1, 0x26D1), (0x26D3, 0x26D3),
+    (0x26E9, 0x26E9), (0x26F0, 0x26F1), (0x26F4, 0x26F4), (0x26F7, 0x26F9),
+    (0x2702, 0x2702), (0x2708, 0x2709), (0x270C, 0x270D), (0x270F, 0x270F),
+    (0x2712, 0x2712), (0x2714, 0x2714), (0x2716, 0x2716), (0x271D, 0x271D),
+    (0x2721, 0x2721), (0x2733, 0x2734), (0x2744, 0x2744), (0x2747, 0x2747),
+    (0x2763, 0x2764), (0x27A1, 0x27A1), (0x2934, 0x2935), (0x2B05, 0x2B07),
+    (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299),
+    (0x1F170, 0x1F171), (0x1F17E, 0x1F17F), (0x1F202, 0x1F202), (0x1F237, 0x1F237),
+    (0x1F321, 0x1F321), (0x1F324, 0x1F32C), (0x1F336, 0x1F336), (0x1F37D, 0x1F37D),
+    (0x1F396, 0x1F397), (0x1F399, 0x1F39B), (0x1F39E, 0x1F39F), (0x1F3CB, 0x1F3CE),
+    (0x1F3D4, 0x1F3DF), (0x1F3F3, 0x1F3F3), (0x1F3F5, 0x1F3F5), (0x1F3F7, 0x1F3F7),
+    (0x1F43F, 0x1F43F), (0x1F441, 0x1F441), (0x1F4FD, 0x1F4FD), (0x1F549, 0x1F54A),
+    (0x1F56F, 0x1F570), (0x1F573, 0x1F579), (0x1F587, 0x1F587), (0x1F58A, 0x1F58D),
+    (0x1F590, 0x1F590), (0x1F5A5, 0x1F5A5), (0x1F5A8, 0x1F5A8), (0x1F5B1, 0x1F5B2),
+    (0x1F5BC, 0x1F5BC), (0x1F5C2, 0x1F5C4), (0x1F5D1, 0x1F5D3), (0x1F5DC, 0x1F5DE),
+    (0x1F5E1, 0x1F5E1), (0x1F5E3, 0x1F5E3), (0x1F5E8, 0x1F5E8), (0x1F5EF, 0x1F5EF),
+    (0x1F5F3, 0x1F5F3), (0x1F5FA, 0x1F5FA), (0x1F6CB, 0x1F6CB), (0x1F6CD, 0x1F6CF),
+    (0x1F6E0, 0x1F6E5), (0x1F6E9, 0x1F6E9), (0x1F6F0, 0x1F6F0), (0x1F6F3, 0x1F6F3),
+];
+
+/// Sorted, non-overlapping inclusive ranges of Unicode 16.0 `Emoji_Presentation=Yes`
+/// scalars (excluding Regional Indicators and Fitzpatrick skin-tone modifiers) that
+/// narrow from width 2 to width 1 when followed by `U+FE0E` (VS15).
+const VS15_NARROWING_RANGES: &[(u32, u32)] = &[
+    (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE), (0x2614, 0x2615), (0x2648, 0x2653), (0x267F, 0x267F),
+    (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3), (0x26F5, 0x26F5), (0x26FA, 0x26FA), (0x26FD, 0x26FD),
+    (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
+    (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797),
+    (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55), (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A), (0x1F201, 0x1F201), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F),
+    (0x1F232, 0x1F236), (0x1F238, 0x1F23A), (0x1F250, 0x1F251), (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335), (0x1F337, 0x1F37C), (0x1F37E, 0x1F393), (0x1F3A0, 0x1F3CA),
+    (0x1F3CF, 0x1F3D3), (0x1F3E0, 0x1F3F0), (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F3FA),
+    (0x1F400, 0x1F43E), (0x1F440, 0x1F440), (0x1F442, 0x1F4FC), (0x1F4FF, 0x1F53D),
+    (0x1F54B, 0x1F54E), (0x1F550, 0x1F567), (0x1F57A, 0x1F57A), (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5), (0x1F6CC, 0x1F6CC),
+    (0x1F6D0, 0x1F6D2), (0x1F6D5, 0x1F6D7), (0x1F6DC, 0x1F6DF), (0x1F6EB, 0x1F6EC),
+    (0x1F6F4, 0x1F6FC), (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF), (0x1FA70, 0x1FA7C), (0x1FA80, 0x1FA89),
+    (0x1FA8F, 0x1FAC6), (0x1FACE, 0x1FADC), (0x1FADF, 0x1FAE9), (0x1FAF0, 0x1FAF8),
 ];
 
 #[inline]
@@ -270,12 +214,15 @@ fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
         .is_ok()
 }
 
-/// Returns the terminal cell display width (`0`, `1`, or `2`) for a Unicode scalar value.
+/// Returns the terminal cell display width (`0`, `1`, or `2`) for a Unicode 16.0 scalar value.
 #[inline]
 pub fn char_width(ch: char) -> usize {
     let cp = ch as u32;
     if (0x20..0x7F).contains(&cp) {
         return 1;
+    }
+    if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
+        return 0;
     }
     if in_ranges(cp, ZERO_WIDTH_RANGES) {
         return 0;
@@ -286,20 +233,75 @@ pub fn char_width(ch: char) -> usize {
     1
 }
 
+/// Returns `true` if `ch` is a text-default emoji or keycap base scalar that widens
+/// to 2 cells when immediately followed by `U+FE0F` (Variation Selector-16).
+#[inline]
+pub fn is_vs16_widening(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0xA9 {
+        return matches!(ch, '0'..='9' | '#' | '*');
+    }
+    in_ranges(cp, VS16_WIDENING_RANGES)
+}
+
+/// Returns `true` if `ch` is a default-wide emoji-presentation scalar that narrows
+/// to 1 cell when immediately followed by `U+FE0E` (Variation Selector-15).
+#[inline]
+pub fn is_vs15_narrowing(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0x231A {
+        return false;
+    }
+    in_ranges(cp, VS15_NARROWING_RANGES)
+}
+
+/// Returns `true` if `ch` is a Fitzpatrick skin-tone emoji modifier (`U+1F3FB..=U+1F3FF`).
+#[inline]
+pub fn is_emoji_modifier(ch: char) -> bool {
+    matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+/// Returns `true` if `ch` is a Regional Indicator symbol (`U+1F1E6..=U+1F1FF`).
+#[inline]
+pub fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+/// Returns `true` if `ch` is an emoji, pictograph, modifier, or symbol scalar that
+/// joins onto an active ZWJ (`U+200D`) emoji cluster without advancing the cursor.
+#[inline]
+pub fn is_zwj_joinable(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0xA9 {
+        return false;
+    }
+    is_emoji_modifier(ch)
+        || in_ranges(cp, VS15_NARROWING_RANGES)
+        || in_ranges(cp, VS16_WIDENING_RANGES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn range_tables_are_strictly_sorted_and_disjoint() {
-        for table in [ZERO_WIDTH_RANGES, WIDE_RANGES] {
+    fn range_tables_are_strictly_sorted_disjoint_and_coalesced() {
+        for (name, table) in [
+            ("ZERO_WIDTH_RANGES", ZERO_WIDTH_RANGES),
+            ("WIDE_RANGES", WIDE_RANGES),
+            ("VS16_WIDENING_RANGES", VS16_WIDENING_RANGES),
+            ("VS15_NARROWING_RANGES", VS15_NARROWING_RANGES),
+        ] {
             for (i, &(start, end)) in table.iter().enumerate() {
-                assert!(start <= end, "inverted range at index {i}: ({start:#x}, {end:#x})");
+                assert!(
+                    start <= end,
+                    "{name}: inverted range at index {i}: ({start:#x}, {end:#x})"
+                );
                 if i > 0 {
                     let prev_end = table[i - 1].1;
                     assert!(
-                        prev_end < start,
-                        "overlapping/unsorted range at index {i}: prev_end={prev_end:#x} >= start={start:#x}"
+                        prev_end + 1 < start,
+                        "{name}: overlapping/unsorted/uncoalesced range at index {i}: prev_end={prev_end:#x}, start={start:#x}"
                     );
                 }
             }
@@ -307,20 +309,278 @@ mod tests {
     }
 
     #[test]
-    fn classifies_ascii_zero_width_wide_and_box_chars() {
-        assert_eq!(char_width('A'), 1);
-        assert_eq!(char_width(' '), 1);
-        assert_eq!(char_width('─'), 1);
-        assert_eq!(char_width('┌'), 1);
-        assert_eq!(char_width('\u{0301}'), 0); // Combining acute accent
-        assert_eq!(char_width('\u{200D}'), 0); // ZWJ
-        assert_eq!(char_width('\u{200C}'), 0); // ZWNJ
-        assert_eq!(char_width('\u{FE0F}'), 0); // Variation Selector-16
-        assert_eq!(char_width('\u{3099}'), 0); // Combining Katakana voiced mark
-        assert_eq!(char_width('中'), 2);
-        assert_eq!(char_width('한'), 2);
-        assert_eq!(char_width('Ａ'), 2);
-        assert_eq!(char_width('😀'), 2);
-        assert_eq!(char_width('🚀'), 2);
+    fn range_table_cross_invariants_hold() {
+        // ZERO_WIDTH_RANGES and WIDE_RANGES must be strictly disjoint.
+        for &(start, end) in ZERO_WIDTH_RANGES {
+            for cp in start..=end {
+                assert!(
+                    !in_ranges(cp, WIDE_RANGES),
+                    "U+{cp:04X} present in both ZERO_WIDTH_RANGES and WIDE_RANGES"
+                );
+            }
+        }
+        // VS16_WIDENING_RANGES and VS15_NARROWING_RANGES must be strictly disjoint.
+        for &(start, end) in VS16_WIDENING_RANGES {
+            for cp in start..=end {
+                assert!(
+                    !in_ranges(cp, VS15_NARROWING_RANGES),
+                    "U+{cp:04X} present in both VS16_WIDENING_RANGES and VS15_NARROWING_RANGES"
+                );
+            }
+        }
+        // Every VS15-narrowing codepoint must have default char_width == 2.
+        for &(start, end) in VS15_NARROWING_RANGES {
+            for cp in start..=end {
+                let ch = char::from_u32(cp).expect("valid scalar in VS15_NARROWING_RANGES");
+                assert_eq!(
+                    char_width(ch),
+                    2,
+                    "VS15-narrowing U+{cp:04X} should default to width 2"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_and_control_widths() {
+        for cp in 0x00u32..=0x1F {
+            assert_eq!(char_width(char::from_u32(cp).unwrap()), 0, "C0 U+{cp:04X}");
+        }
+        for cp in 0x20u32..=0x7E {
+            assert_eq!(char_width(char::from_u32(cp).unwrap()), 1, "ASCII U+{cp:04X}");
+        }
+        for cp in 0x7Fu32..=0x9F {
+            assert_eq!(char_width(char::from_u32(cp).unwrap()), 0, "DEL/C1 U+{cp:04X}");
+        }
+    }
+
+    #[test]
+    fn zero_width_combining_format_and_hangul_jamo() {
+        for ch in [
+            '\u{00AD}',  // Soft Hyphen
+            '\u{0300}',  // Combining Grave Accent
+            '\u{0301}',  // Combining Acute Accent
+            '\u{034F}',  // Combining Grapheme Joiner
+            '\u{1160}',  // Hangul Jungseong Filler
+            '\u{11A8}',  // Hangul Jongseong Kiyeok
+            '\u{11FF}',  // Hangul Jongseong Ssangnieun
+            '\u{200B}',  // ZWSP
+            '\u{200C}',  // ZWNJ
+            '\u{200D}',  // ZWJ
+            '\u{200E}',  // LRM
+            '\u{200F}',  // RLM
+            '\u{2060}',  // Word Joiner
+            '\u{20E3}',  // Combining Enclosing Keycap
+            '\u{302A}',  // Ideographic Level Tone Mark
+            '\u{3099}',  // Combining Katakana-Hiragana Voiced Sound Mark
+            '\u{3164}',  // Hangul Filler
+            '\u{D7B0}',  // Hangul Jungseong O-Yeo
+            '\u{D7FB}',  // Hangul Jongseong Phieuph-Thieuth
+            '\u{FE00}',  // VS1
+            '\u{FE0E}',  // VS15
+            '\u{FE0F}',  // VS16
+            '\u{FEFF}',  // BOM / ZWNBSP
+            '\u{FFA0}',  // Halfwidth Hangul Filler
+            '\u{16FE4}', // Khitan Small Script Filler
+            '\u{E0001}', // Language Tag
+            '\u{E0020}', // Tag Space
+            '\u{E0100}', // VS17
+            '\u{E01EF}', // VS256
+        ] {
+            assert_eq!(char_width(ch), 0, "expected width 0 for U+{:04X}", ch as u32);
+        }
+    }
+
+    #[test]
+    fn wide_cjk_hangul_fullwidth_and_default_emoji() {
+        for ch in [
+            '中',
+            '한',
+            'Ａ',
+            '\u{1100}',  // Hangul Choseong Kiyeok
+            '\u{115F}',  // Hangul Choseong Filler
+            '\u{231A}',  // ⌚ Watch
+            '\u{23F3}',  // ⏳ Hourglass Not Done
+            '\u{26A1}',  // ⚡ High Voltage
+            '\u{2705}',  // ✅ Check Mark Button
+            '\u{2728}',  // ✨ Sparkles
+            '\u{274C}',  // ❌ Cross Mark
+            '\u{1F600}', // 😀 Grinning Face
+            '\u{1F680}', // 🚀 Rocket
+            '\u{1F7F0}', // 🟰 Heavy Equals Sign (EAW=W)
+            '\u{20000}', // CJK Ext B
+            '\u{2EBF0}', // CJK Ext I
+            '\u{30000}', // CJK Ext G
+            '\u{31350}', // CJK Ext H
+        ] {
+            assert_eq!(char_width(ch), 2, "expected width 2 for U+{:04X}", ch as u32);
+        }
+    }
+
+    #[test]
+    fn narrow_tui_glyphs_and_default_text_pictographs() {
+        // Braille (U+2800..=U+28FF) and Box/Block drawing (U+2500..=U+259F) must stay width 1.
+        for cp in 0x2800u32..=0x28FF {
+            assert_eq!(char_width(char::from_u32(cp).unwrap()), 1, "Braille U+{cp:04X}");
+        }
+        for cp in 0x2500u32..=0x259F {
+            assert_eq!(char_width(char::from_u32(cp).unwrap()), 1, "Box/Block U+{cp:04X}");
+        }
+
+        // Common TUI glyphs, Powerline, default-text symbols, and default-text pictographs.
+        for ch in [
+            '▸',         // U+25B8
+            '❯',         // U+276F
+            '●',         // U+25CF
+            '○',         // U+25CB
+            '↳',         // U+21B3
+            '…',         // U+2026
+            '\u{E0B0}',  // Powerline right triangle
+            '\u{00A9}',  // ©
+            '\u{00AE}',  // ®
+            '\u{2122}',  // ™
+            '\u{2139}',  // ℹ
+            '\u{2600}',  // ☀
+            '\u{2611}',  // ☑
+            '\u{2699}',  // ⚙
+            '\u{26A0}',  // ⚠
+            '\u{2708}',  // ✈
+            '\u{270F}',  // ✏
+            '\u{2714}',  // ✔
+            '\u{2716}',  // ✖
+            '\u{2764}',  // ❤
+            '\u{27A1}',  // ➡
+            '\u{1F1E6}', // 🇦 Regional Indicator (standalone width 1; paired by grapheme cluster)
+            '\u{1F3F3}', // 🏳 Waving White Flag
+            '\u{1F3F7}', // 🏷 Label
+            '\u{1F441}', // 👁 Eye
+            '\u{1F5A5}', // 🖥 Desktop Computer
+            '\u{1F5D1}', // 🗑 Wastebasket
+            '\u{1F5D3}', // 🗓 Spiral Calendar Pad
+            '\u{1F6E0}', // 🛠 Hammer and Wrench
+            '\u{1F6E1}', // 🛡 Shield
+            '\u{1F900}', // Circled Cross Formee With Four Dots (non-emoji)
+            '\u{1F93B}', // Modern Pentathlon (non-emoji)
+            '\u{1F946}', // Rifle (non-emoji)
+        ] {
+            assert_eq!(char_width(ch), 1, "expected width 1 for U+{:04X}", ch as u32);
+        }
+    }
+
+    #[test]
+    fn vs16_widening_matches_text_default_emoji_and_keycap_bases() {
+        for ch in [
+            '0', '1', '5', '9', '#', '*', '\u{00A9}', '\u{00AE}', '\u{203C}', '\u{2049}',
+            '\u{2122}', '\u{2139}', '\u{2194}', '\u{2199}', '\u{21A9}', '\u{21AA}', '\u{2328}',
+            '\u{23CF}', '\u{23ED}', '\u{23EF}', '\u{23F1}', '\u{23F2}', '\u{23F8}', '\u{23FA}',
+            '\u{24C2}', '\u{25AA}', '\u{25AB}', '\u{25B6}', '\u{25C0}', '\u{25FB}', '\u{25FC}',
+            '\u{2600}', '\u{2611}', '\u{2699}', '\u{26A0}', '\u{2708}', '\u{270F}', '\u{2714}',
+            '\u{2716}', '\u{2733}', '\u{2734}', '\u{2747}', '\u{2764}', '\u{27A1}', '\u{2934}',
+            '\u{2935}', '\u{2B05}', '\u{2B07}', '\u{3030}', '\u{303D}', '\u{3297}', '\u{3299}',
+            '\u{1F3F7}', '\u{1F441}', '\u{1F5A5}', '\u{1F5D1}', '\u{1F5D3}', '\u{1F6E0}',
+            '\u{1F6E1}',
+        ] {
+            assert!(
+                is_vs16_widening(ch),
+                "expected is_vs16_widening=true for U+{:04X}",
+                ch as u32
+            );
+        }
+
+        for ch in [
+            'a', 'A', ' ', '!', '+', '─', '▸', '❯', '●', '○', '↳', '…', '\u{2800}', '\u{E0B0}',
+            '中', '😀', '✨', '✅', '\u{1F1E6}', '\u{1F3FB}',
+        ] {
+            assert!(
+                !is_vs16_widening(ch),
+                "expected is_vs16_widening=false for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn vs15_narrowing_matches_emoji_presentation_scalars() {
+        for ch in [
+            '\u{231A}', '\u{231B}', '\u{23E9}', '\u{23EC}', '\u{23F0}', '\u{23F3}', '\u{25FD}',
+            '\u{25FE}', '\u{2614}', '\u{2615}', '\u{26A1}', '\u{2705}', '\u{2728}', '\u{274C}',
+            '\u{2B1B}', '\u{2B1C}', '\u{2B50}', '\u{2B55}', '\u{1F004}', '\u{1F0CF}', '\u{1F18E}',
+            '\u{1F191}', '\u{1F19A}', '\u{1F201}', '\u{1F21A}', '\u{1F22F}', '\u{1F251}',
+            '\u{1F600}', '\u{1F680}', '\u{1F7F0}',
+        ] {
+            assert!(
+                is_vs15_narrowing(ch),
+                "expected is_vs15_narrowing=true for U+{:04X}",
+                ch as u32
+            );
+        }
+
+        for ch in [
+            'A', '0', '中', '한', 'Ａ', '\u{26A0}', '\u{2764}', '\u{1F6E0}', '\u{1F5A5}',
+            '\u{1F1E6}', '\u{1F3FB}', '\u{3030}', '\u{3299}',
+        ] {
+            assert!(
+                !is_vs15_narrowing(ch),
+                "expected is_vs15_narrowing=false for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_modifiers_and_regional_indicators() {
+        assert!(!is_emoji_modifier('\u{1F3FA}'));
+        for cp in 0x1F3FBu32..=0x1F3FF {
+            assert!(is_emoji_modifier(char::from_u32(cp).unwrap()));
+        }
+        assert!(!is_emoji_modifier('\u{1F400}'));
+
+        assert!(!is_regional_indicator('\u{1F1E5}'));
+        for cp in 0x1F1E6u32..=0x1F1FF {
+            assert!(is_regional_indicator(char::from_u32(cp).unwrap()));
+        }
+        assert!(!is_regional_indicator('\u{1F200}'));
+    }
+
+    #[test]
+    fn zwj_joinable_covers_emoji_clusters_and_excludes_plain_text() {
+        // 👨‍💻, 👨‍👩‍👧‍👦, 🏳️‍🌈, ❤️‍🔥, 🏃‍♀️, 👨‍⚕️, 🏴‍☠️, 🙂‍↔️, hair & skin-tone modifiers
+        for ch in [
+            '\u{1F468}', // 👨
+            '\u{1F4BB}', // 💻
+            '\u{1F469}', // 👩
+            '\u{1F467}', // 👧
+            '\u{1F466}', // 👦
+            '\u{1F3F3}', // 🏳
+            '\u{1F308}', // 🌈
+            '\u{2764}',  // ❤
+            '\u{1F525}', // 🔥
+            '\u{1F3C3}', // 🏃
+            '\u{2640}',  // ♀
+            '\u{2642}',  // ♂
+            '\u{2695}',  // ⚕
+            '\u{2620}',  // ☠
+            '\u{2194}',  // ↔
+            '\u{1F9B0}', // 🦰
+            '\u{1F9B3}', // 🦳
+            '\u{1F3FB}', // 🏻
+            '\u{1F3FF}', // 🏿
+        ] {
+            assert!(
+                is_zwj_joinable(ch),
+                "expected is_zwj_joinable=true for U+{:04X}",
+                ch as u32
+            );
+        }
+
+        for ch in [
+            'a', 'Z', '0', '9', '#', '*', ' ', '中', '─', '⠀', '\u{E0B0}', '\u{1F1E6}',
+        ] {
+            assert!(
+                !is_zwj_joinable(ch),
+                "expected is_zwj_joinable=false for U+{:04X}",
+                ch as u32
+            );
+        }
     }
 }

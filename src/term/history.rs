@@ -1,6 +1,8 @@
 use crate::clipboard::{GridPoint, MAX_PASTE_BYTES, Selection, word_bounds_at};
 
-use super::{CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WRAP, Cell, Terminal};
+use super::{
+    CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER, CELL_WRAP, Cell, Terminal,
+};
 
 impl Terminal {
     /// Maps a 0-based visible `screen_row` (`0..rows`) to an absolute virtual buffer row index.
@@ -203,7 +205,8 @@ impl Terminal {
             return;
         }
         let default_bg = self.default_bg;
-        let keep_flags = CELL_WRAP | CELL_UNDERLINE | CELL_UNDERCURL | CELL_STRIKETHROUGH;
+        let keep_flags =
+            CELL_WRAP | CELL_WIDE_SPACER | CELL_UNDERLINE | CELL_UNDERCURL | CELL_STRIKETHROUGH;
         let row_slice = self.row_cells(grid_row);
         let trimmed_len = row_slice
             .iter()

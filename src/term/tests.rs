@@ -107,7 +107,8 @@ fn caps_query_reply_amplification() {
 
     let flood = b"\x1b[6n".repeat(500);
     parser.advance(&mut term, &flood);
-    assert!(term.pending_reply.len() <= 256);
+    assert!(term.pending_reply.len() <= 2048);
+    assert!(term.pending_reply.len() > 256);
 }
 
 #[test]
@@ -172,10 +173,10 @@ fn handles_rep_da2_and_decrqm() {
     let mut cap_term = Terminal::new(6, 2);
     let mut cap_parser = vte::Parser::new();
     cap_parser.advance(&mut cap_term, b"Z\x1b[9999b");
-    // 1 initial 'Z' + capped 6*2=12 repetitions = 13 'Z's -> 1 scrolled line + "ZZZZZZ" + "Z".
-    assert_eq!(cap_term.scrollback_len(), 1);
+    // 1 initial 'Z' + capped max(6*2, 4096) = 4097 'Z's (4097 % 6 == 5) -> "ZZZZZZ" + "ZZZZZ".
     assert_eq!(row_text(cap_term.visible_row(0)), "ZZZZZZ");
-    assert_eq!(row_text(cap_term.visible_row(1)), "Z");
+    assert_eq!(row_text(cap_term.visible_row(1)), "ZZZZZ");
+    assert_eq!(cap_term.rep_budget, super::DEFAULT_REP_BUDGET - 4096);
 
     // DA2 (`CSI > c` and `CSI > 0 c`)
     parser.advance(&mut term, b"\x1b[>c");
@@ -355,7 +356,7 @@ fn deterministic_vte_fuzz_and_resize_never_panics() {
         assert_eq!(term.cells.len(), term.cols * term.rows);
         assert!(term.cursor_x < term.cols);
         assert!(term.cursor_y < term.rows);
-        assert!(term.pending_reply.len() <= 256);
+        assert!(term.pending_reply.len() <= 2048);
     }
 }
 
@@ -808,21 +809,27 @@ fn esc_c_ris_resets_in_place_without_reallocating_cells() {
 
 #[test]
 fn csi_b_rep_enforces_per_sequence_and_per_batch_budget() {
-    // Tall grid: cols = 8, rows = 20 -> per-sequence cap is cols * 2 = 16 (NOT cols * rows = 160).
+    // Small grid: cols = 8, rows = 20 -> per-sequence cap is max(cols * rows, 4096) = 4096.
     let mut term = Terminal::new(8, 20);
     let mut parser = vte::Parser::new();
 
+    let budget_before = term.grid_op_budget;
     parser.advance(&mut term, b"X\x1b[9999b");
-    // 1 initial 'X' + 16 repeated 'X's = 17 'X's -> row 0 (8), row 1 (8), row 2 ("X").
+    // 1 initial 'X' + 4096 repeated 'X's -> rep_budget decremented by 4096, grid_op_budget charged.
+    assert_eq!(term.rep_budget, super::DEFAULT_REP_BUDGET - 4096);
+    assert!(term.grid_op_budget < budget_before);
     assert_eq!(row_text(term.visible_row(0)), "XXXXXXXX");
-    assert_eq!(row_text(term.visible_row(1)), "XXXXXXXX");
-    assert_eq!(row_text(term.visible_row(2)), "X");
-    assert_eq!(row_text(term.visible_row(3)), "");
+    assert_eq!(row_text(term.visible_row(19)), "X");
 
-    // Per-batch rep_budget (65_536): exhaust budget across repeated CSI b sequences.
+    // Large grid: 100 x 60 = 6000 > 4096 -> single REP can fill the entire grid.
+    let mut big = Terminal::new(100, 60);
+    parser.advance(&mut big, b"A\x1b[5999b");
+    assert_eq!(big.rep_budget, super::DEFAULT_REP_BUDGET - 5999);
+    assert_eq!(row_text(big.visible_row(59)).len(), 100);
+
+    // Per-batch rep_budget (65_536): 16 repeats of 4096 = exactly 65_536 characters.
     let mut wide_term = Terminal::new(256, 4);
-    // Per-sequence cap = 256 * 2 = 512; 128 repeats = exactly 65_536 characters.
-    let flood = b"A\x1b[9999b".repeat(128);
+    let flood = b"A\x1b[9999b".repeat(16);
     parser.advance(&mut wide_term, &flood);
     assert_eq!(wide_term.rep_budget, 0);
 
@@ -1498,4 +1505,596 @@ fn csi_j_erases_in_place_without_flattening_rotated_ring_and_shrinks_scrollback(
     parser.advance(&mut term, b"\x1bc");
     assert_eq!(term.scrollback.len(), 0);
     assert_eq!(term.scrollback.capacity(), 0);
+}
+
+#[test]
+fn grapheme_cluster_vs16_vs15_zwj_modifiers_flags_keycaps_and_mode_2027() {
+    let mut parser = vte::Parser::new();
+
+    // 1) VS16 widens text-default emojis (⚠️, ⚙️, 🛠️, ❤️) from 1 -> 2 cols cleanly.
+    let mut term = Terminal::new(20, 4);
+    assert!(term.grapheme_clustering);
+    parser.advance(&mut term, "\u{26A0}\u{FE0F}A\u{1F6E0}\u{FE0F}B\u{2764}\u{FE0F}C".as_bytes());
+    assert_eq!(term.cursor_x, 9);
+    let r0 = term.visible_row(0);
+    assert_wide_invariants(r0);
+    assert_eq!(r0[0].ch, '\u{26A0}');
+    assert!(r0[0].is_wide());
+    assert!(r0[1].is_wide_spacer());
+    assert_eq!(r0[2].ch, 'A');
+    assert_eq!(r0[3].ch, '\u{1F6E0}');
+    assert!(r0[3].is_wide());
+    assert!(r0[4].is_wide_spacer());
+    assert_eq!(r0[5].ch, 'B');
+    assert_eq!(r0[6].ch, '\u{2764}');
+    assert!(r0[6].is_wide());
+    assert!(r0[7].is_wide_spacer());
+    assert_eq!(r0[8].ch, 'C');
+
+    // VS16 widening overlapping an existing wide char clears its partner (no orphan spacer).
+    parser.advance(&mut term, "\x1b[2;1Ha中z\x1b[2;1H\u{26A0}\u{FE0F}".as_bytes());
+    let r1 = term.visible_row(1);
+    assert_wide_invariants(r1);
+    assert_eq!(r1[0].ch, '\u{26A0}');
+    assert!(r1[0].is_wide());
+    assert!(r1[1].is_wide_spacer());
+    assert_eq!(r1[2].ch, ' ');
+    assert!(!r1[2].is_wide_spacer());
+    assert_eq!(r1[3].ch, 'z');
+
+    // 2) VS16 widening at last column (`cols - 1`) wraps cleanly to col 0 of next row.
+    let mut wrap_term = Terminal::new(5, 3);
+    parser.advance(&mut wrap_term, "abcd\u{26A0}\u{FE0F}X".as_bytes());
+    assert_wide_invariants(wrap_term.visible_row(0));
+    assert_wide_invariants(wrap_term.visible_row(1));
+    assert_eq!(wrap_term.visible_row(0)[3].ch, 'd');
+    assert_eq!(wrap_term.visible_row(0)[4].ch, ' ');
+    assert!(wrap_term.visible_row(0)[4].is_wrapped());
+    assert_eq!(wrap_term.visible_row(1)[0].ch, '\u{26A0}');
+    assert!(wrap_term.visible_row(1)[0].is_wide());
+    assert!(wrap_term.visible_row(1)[1].is_wide_spacer());
+    assert_eq!(wrap_term.visible_row(1)[2].ch, 'X');
+    assert_eq!((wrap_term.cursor_x, wrap_term.cursor_y), (3, 1));
+
+    // VS16 widening at cols - 1 on a 2-col terminal sets wrap_next = true.
+    let mut tiny_term = Terminal::new(2, 3);
+    parser.advance(&mut tiny_term, "a\u{26A0}\u{FE0F}b".as_bytes());
+    assert_wide_invariants(tiny_term.visible_row(0));
+    assert_wide_invariants(tiny_term.visible_row(1));
+    assert_wide_invariants(tiny_term.visible_row(2));
+    assert_eq!(tiny_term.visible_row(0)[0].ch, 'a');
+    assert_eq!(tiny_term.visible_row(1)[0].ch, '\u{26A0}');
+    assert!(tiny_term.visible_row(1)[0].is_wide());
+    assert!(tiny_term.visible_row(1)[1].is_wide_spacer());
+    assert!(tiny_term.visible_row(1)[1].is_wrapped());
+    assert_eq!(tiny_term.visible_row(2)[0].ch, 'b');
+
+    // 3) VS15 narrows width-2 emoji back to width 1 and pulls cursor_x left by 1.
+    let mut vs15_term = Terminal::new(10, 2);
+    parser.advance(&mut vs15_term, "\u{231A}\u{FE0E}X".as_bytes());
+    assert_wide_invariants(vs15_term.visible_row(0));
+    assert_eq!(vs15_term.visible_row(0)[0].ch, '\u{231A}');
+    assert!(!vs15_term.visible_row(0)[0].is_wide());
+    assert_eq!(vs15_term.visible_row(0)[1].ch, 'X');
+    assert_eq!(vs15_term.cursor_x, 2);
+
+    // 4) ZWJ emoji clusters stay 2 cols (`👨‍💻`, `👨‍👩‍👧‍👦`, `🏳️‍🌈`, `❤️‍🔥`, `🏃‍♀️`, `👩🏽‍💻`),
+    //    while ZWJ followed by plain ASCII prints ASCII normally.
+    let mut zwj_term = Terminal::new(24, 3);
+    parser.advance(&mut zwj_term, "👨‍💻!".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 3);
+    assert_eq!(zwj_term.visible_row(0)[2].ch, '!');
+
+    parser.advance(&mut zwj_term, "👨‍👩‍👧‍👦?".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 6);
+    assert_eq!(zwj_term.visible_row(0)[5].ch, '?');
+
+    parser.advance(&mut zwj_term, "🏳️‍🌈+".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 9);
+    assert_eq!(zwj_term.visible_row(0)[8].ch, '+');
+
+    parser.advance(&mut zwj_term, "❤️‍🔥-".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 12);
+    assert_eq!(zwj_term.visible_row(0)[11].ch, '-');
+
+    parser.advance(&mut zwj_term, "🏃‍♀️*".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 15);
+    assert_eq!(zwj_term.visible_row(0)[14].ch, '*');
+
+    parser.advance(&mut zwj_term, "👩🏽‍💻=".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 18);
+    assert_eq!(zwj_term.visible_row(0)[17].ch, '=');
+
+    parser.advance(&mut zwj_term, "\x1b[2;1H👨\u{200D}Z".as_bytes());
+    assert_eq!(zwj_term.cursor_x, 3);
+    assert_eq!(zwj_term.visible_row(1)[2].ch, 'Z');
+
+    // 5) Skin-tone modifiers (`👍🏽` = 2 cols, `⛹🏽` = 2 cols).
+    let mut mod_term = Terminal::new(16, 2);
+    parser.advance(&mut mod_term, "👍🏽a⛹🏽b".as_bytes());
+    assert_wide_invariants(mod_term.visible_row(0));
+    assert_eq!(mod_term.cursor_x, 6);
+    assert_eq!(mod_term.visible_row(0)[2].ch, 'a');
+    assert_eq!(mod_term.visible_row(0)[3].ch, '⛹');
+    assert!(mod_term.visible_row(0)[3].is_wide());
+    assert_eq!(mod_term.visible_row(0)[5].ch, 'b');
+
+    // 6) Regional indicators (`🇺🇸` = 2 cols, `🇺🇸🇬🇧` = 4 cols, wraps as 2-col unit at cols - 1).
+    let mut ri_term = Terminal::new(5, 3);
+    parser.advance(&mut ri_term, "🇺🇸!".as_bytes());
+    assert_wide_invariants(ri_term.visible_row(0));
+    assert_eq!(ri_term.cursor_x, 3);
+    assert_eq!(ri_term.visible_row(0)[2].ch, '!');
+
+    // At col 4 (cols - 1), `🇬🇧` wraps as a 2-col unit to row 1 cols 0..=1.
+    parser.advance(&mut ri_term, "x🇬🇧y".as_bytes());
+    assert_wide_invariants(ri_term.visible_row(0));
+    assert_wide_invariants(ri_term.visible_row(1));
+    assert_eq!(ri_term.visible_row(0)[3].ch, 'x');
+    assert!(ri_term.visible_row(0)[4].is_wrapped());
+    assert_eq!(ri_term.visible_row(1)[0].ch, '🇬');
+    assert!(ri_term.visible_row(1)[0].is_wide());
+    assert!(ri_term.visible_row(1)[1].is_wide_spacer());
+    assert_eq!(ri_term.visible_row(1)[2].ch, 'y');
+
+    // 7) Keycaps (`1️⃣` with VS16 and `#⃣` without VS16 both widen to 2 cols).
+    let mut keycap_term = Terminal::new(12, 2);
+    parser.advance(&mut keycap_term, "1\u{FE0F}\u{20E3}a#\u{20E3}b".as_bytes());
+    assert_wide_invariants(keycap_term.visible_row(0));
+    assert_eq!(keycap_term.cursor_x, 6);
+    assert_eq!(keycap_term.visible_row(0)[0].ch, '1');
+    assert!(keycap_term.visible_row(0)[0].is_wide());
+    assert_eq!(keycap_term.visible_row(0)[2].ch, 'a');
+    assert_eq!(keycap_term.visible_row(0)[3].ch, '#');
+    assert!(keycap_term.visible_row(0)[3].is_wide());
+    assert_eq!(keycap_term.visible_row(0)[5].ch, 'b');
+
+    // 8) Cursor move invalidates grapheme state so stray VS16 does not widen unrelated cell.
+    let mut inv_term = Terminal::new(10, 2);
+    parser.advance(&mut inv_term, "\u{26A0}\x1b[1;2H\u{FE0F}Z".as_bytes());
+    assert!(!inv_term.visible_row(0)[0].is_wide());
+    assert_eq!(inv_term.visible_row(0)[1].ch, 'Z');
+
+    // 9) Mode ?2027 toggle & DECRQM ?2027.
+    let mut m_term = Terminal::new(10, 2);
+    parser.advance(&mut m_term, b"\x1b[?2027$p\x1b[?2027l\x1b[?2027$p");
+    assert!(!m_term.grapheme_clustering);
+    assert_eq!(
+        String::from_utf8_lossy(&m_term.pending_reply),
+        "\x1b[?2027;1$y\x1b[?2027;2$y"
+    );
+    // With ?2027l, VS16 does not retroactively widen.
+    parser.advance(&mut m_term, "\u{26A0}\u{FE0F}A".as_bytes());
+    assert_eq!(m_term.cursor_x, 2);
+    assert!(!m_term.visible_row(0)[0].is_wide());
+    assert_eq!(m_term.visible_row(0)[1].ch, 'A');
+    parser.advance(&mut m_term, b"\x1b[?2027h");
+    assert!(m_term.grapheme_clustering);
+}
+
+#[test]
+fn tab_stops_ht_cht_cbt_hts_and_tbc() {
+    let mut term = Terminal::new(30, 3);
+    let mut parser = vte::Parser::new();
+
+    // Default 8-col stops via HT (`\t`), CHT (`CSI I`), CBT (`CSI Z`).
+    parser.advance(&mut term, b"\t");
+    assert_eq!(term.cursor_x, 8);
+    parser.advance(&mut term, b"\x1b[2I");
+    assert_eq!(term.cursor_x, 24);
+    parser.advance(&mut term, b"\t");
+    assert_eq!(term.cursor_x, 29); // clamped to cols - 1
+    parser.advance(&mut term, b"\x1b[2Z");
+    assert_eq!(term.cursor_x, 16);
+    parser.advance(&mut term, b"\x1b[5Z");
+    assert_eq!(term.cursor_x, 0); // clamped to 0
+
+    // TBC 3 (`CSI 3 g`) clears all stops; HTS (`ESC H`) sets custom stops at cols 4 and 11.
+    parser.advance(&mut term, b"\x1b[3g\t");
+    assert_eq!(term.cursor_x, 29);
+    parser.advance(&mut term, b"\x1b[Z");
+    assert_eq!(term.cursor_x, 0);
+
+    parser.advance(&mut term, b"\x1b[1;5H\x1bH\x1b[1;12H\x1bH\x1b[1;1H");
+    parser.advance(&mut term, b"\t");
+    assert_eq!(term.cursor_x, 4);
+    parser.advance(&mut term, b"\t");
+    assert_eq!(term.cursor_x, 11);
+    parser.advance(&mut term, b"\x1b[Z");
+    assert_eq!(term.cursor_x, 4);
+
+    // TBC 0 (`CSI 0 g`) clears stop at current col (4); next HT jumps straight to col 11.
+    parser.advance(&mut term, b"\x1b[0g\x1b[1;1H\t");
+    assert_eq!(term.cursor_x, 11);
+
+    // Tab stops work beyond 512 columns up to MAX_COLS (1024).
+    let mut wide = Terminal::new(600, 2);
+    parser.advance(&mut wide, b"\x1b[1;515H\t");
+    assert_eq!(wide.cursor_x, 520);
+    parser.advance(&mut wide, b"\x1b[Z");
+    assert_eq!(wide.cursor_x, 512);
+}
+
+#[test]
+fn vt_cursor_movement_il_dl_wrap_next_and_saved_cursor_guards() {
+    let mut term = Terminal::new(6, 5);
+    let mut parser = vte::Parser::new();
+
+    // IL (`CSI L`) and DL (`CSI M`) inside scroll region reset cursor_x = 0 and clear wrap_next.
+    parser.advance(&mut term, b"\x1b[2;4r\x1b[2;1Habcdef");
+    assert!(term.wrap_next);
+    assert_eq!((term.cursor_x, term.cursor_y), (5, 1));
+    parser.advance(&mut term, b"\x1b[1L");
+    assert_eq!(term.cursor_x, 0);
+    assert!(!term.wrap_next);
+
+    parser.advance(&mut term, b"\x1b[2;1H123456");
+    assert!(term.wrap_next);
+    parser.advance(&mut term, b"\x1b[1M");
+    assert_eq!(term.cursor_x, 0);
+    assert!(!term.wrap_next);
+
+    // HPR (`CSI a`) and VPR (`CSI e`) move right/down and clear wrap_next.
+    parser.advance(&mut term, b"\x1b[r\x1b[1;1Habcdef");
+    assert!(term.wrap_next);
+    parser.advance(&mut term, b"\x1b[1a");
+    assert!(!term.wrap_next);
+    assert_eq!(term.cursor_x, 5);
+    parser.advance(&mut term, b"\x1b[1;1H\x1b[2a\x1b[3e");
+    assert_eq!((term.cursor_x, term.cursor_y), (2, 3));
+
+    // CNL (`CSI E`) and CPL (`CSI F`) clamp to scroll region when inside region (even with DECOM off).
+    parser.advance(&mut term, b"\x1b[2;4r\x1b[3;4H");
+    assert!(!term.origin_mode);
+    parser.advance(&mut term, b"\x1b[10E");
+    assert_eq!((term.cursor_x, term.cursor_y), (0, 3)); // clamped to scroll_bottom (row 3)
+    parser.advance(&mut term, b"\x1b[10F");
+    assert_eq!((term.cursor_x, term.cursor_y), (0, 1)); // clamped to scroll_top (row 1)
+
+    // Outside scroll region with DECOM off, CNL/CPL move to full-screen bounds.
+    parser.advance(&mut term, b"\x1b[5;3H\x1b[10F");
+    assert_eq!((term.cursor_x, term.cursor_y), (0, 0));
+
+    // wrap_next cleared by ICH (@), DCH (P), ECH (X), SU (S), SD (T), CHT (I), CBT (Z).
+    parser.advance(&mut term, b"\x1b[r");
+    for seq in [
+        b"\x1b[1@" as &[u8],
+        b"\x1b[1P",
+        b"\x1b[1X",
+        b"\x1b[1S",
+        b"\x1b[1T",
+        b"\x1b[1I",
+        b"\x1b[1Z",
+    ] {
+        parser.advance(&mut term, b"\x1b[1;1Habcdef");
+        assert!(term.wrap_next, "setup should set wrap_next before {seq:?}");
+        parser.advance(&mut term, seq);
+        assert!(!term.wrap_next, "sequence {seq:?} must clear wrap_next");
+    }
+
+    // SavedCursor (`ESC 7`/`8`, `CSI s`/`u`) preserves wrap_next; DECSLRM (`CSI 2;5 s`) must NOT clobber it.
+    parser.advance(&mut term, b"\x1b[1;1Habcdef");
+    assert!(term.wrap_next);
+    parser.advance(&mut term, b"\x1b7"); // save with wrap_next = true at (5, 0)
+    parser.advance(&mut term, b"\x1b[3;2H\x1b[2;5s"); // DECSLRM must not overwrite saved_cursor!
+    assert!(!term.wrap_next);
+    parser.advance(&mut term, b"\x1b8");
+    assert_eq!((term.cursor_x, term.cursor_y), (5, 0));
+    assert!(term.wrap_next);
+    // Printing next char wraps to row 1 col 0!
+    parser.advance(&mut term, b"W");
+    assert_eq!(term.visible_row(1)[0].ch, 'W');
+
+    // Empty-param `CSI s` / `CSI u` also saves and restores wrap_next.
+    parser.advance(&mut term, b"\x1b[2;1H123456\x1b[s\x1b[1;1H\x1b[u");
+    assert_eq!((term.cursor_x, term.cursor_y), (5, 1));
+    assert!(term.wrap_next);
+}
+
+#[test]
+fn insert_mode_irm_wide_chars_and_ansi_decrqm() {
+    let mut term = Terminal::new(8, 2);
+    let mut parser = vte::Parser::new();
+
+    // ANSI DECRQM for mode 4 (IRM): reset initially, then set, unknown mode returns 0.
+    parser.advance(&mut term, b"\x1b[4$p\x1b[4h\x1b[4$p\x1b[99$p");
+    assert!(term.insert_mode);
+    assert_eq!(
+        String::from_utf8_lossy(&term.pending_reply),
+        "\x1b[4;2$y\x1b[4;1$y\x1b[99;0$y"
+    );
+
+    // Insert ASCII in the middle of existing text.
+    parser.advance(&mut term, b"\x1b[4lABCD\x1b[1;3H\x1b[4hXY");
+    assert_eq!(row_text(term.visible_row(0)), "ABXYCD");
+
+    // Insert wide char in IRM shifts existing cells right by 2 and maintains wide invariants.
+    parser.advance(&mut term, "\x1b[2;1H\x1b[4labcd漢\x1b[2;2H\x1b[4h中".as_bytes());
+    assert_wide_invariants(term.visible_row(1));
+    assert_eq!(term.visible_row(1)[0].ch, 'a');
+    assert_eq!(term.visible_row(1)[1].ch, '中');
+    assert!(term.visible_row(1)[1].is_wide());
+    assert!(term.visible_row(1)[2].is_wide_spacer());
+    assert_eq!(term.visible_row(1)[3].ch, 'b');
+    assert_eq!(term.visible_row(1)[4].ch, 'c');
+    assert_eq!(term.visible_row(1)[5].ch, 'd');
+    assert_eq!(term.visible_row(1)[6].ch, '漢');
+    assert!(term.visible_row(1)[7].is_wide_spacer());
+
+    // Disable IRM returns to overwrite mode.
+    parser.advance(&mut term, b"\x1b[4l\x1b[1;1HZ");
+    assert!(!term.insert_mode);
+    assert_eq!(row_text(term.visible_row(0)), "ZBXYCD");
+}
+
+#[test]
+fn decstr_soft_reset_preserves_screen_and_resets_state() {
+    let mut term = Terminal::new(20, 6);
+    term.set_default_cursor_shape(CursorShape::Beam);
+    let mut parser = vte::Parser::new();
+
+    // Populate screen and dirty all soft-resettable state.
+    parser.advance(
+        &mut term,
+        b"KEEP_ME\x1b[2;5r\x1b[?6h\x1b[?7l\x1b[4h\x1b[31;1m\x1b[?25l\x1b[4 q\x1b[3g\x1b[>3u\x1b[>4;2m\x1b[?2026h\x1b[?2027l\x1b[2;4H\x1b7",
+    );
+    assert_eq!(term.kitty_keyboard_flags(), 3);
+    assert_eq!(term.modify_other_keys(), 2);
+    assert!(term.sync_update);
+    assert!(term.insert_mode);
+    assert!(!term.auto_wrap);
+    assert!(term.origin_mode);
+    assert!(!term.cursor_visible);
+    assert_eq!(term.cursor_shape, CursorShape::Underline);
+
+    // Send DECSTR (`CSI ! p`).
+    parser.advance(&mut term, b"\x1b[!p");
+
+    // Screen content is preserved!
+    assert_eq!(row_text(term.visible_row(0)), "KEEP_ME");
+    // Cursor position is preserved!
+    assert_eq!((term.cursor_x, term.cursor_y), (3, 2));
+    // All soft-resettable modes, margins, pen, tab stops, keyboard stacks, sync, grapheme reset:
+    assert_eq!((term.scroll_top, term.scroll_bottom), (0, 5));
+    assert!(!term.origin_mode);
+    assert!(term.auto_wrap);
+    assert!(!term.insert_mode);
+    assert!(term.cursor_visible);
+    assert_eq!(term.cursor_shape, CursorShape::Beam);
+    assert!(!term.wrap_next);
+    assert_eq!(term.kitty_keyboard_flags(), 0);
+    assert_eq!(term.modify_other_keys(), 0);
+    assert!(!term.sync_update);
+    assert!(term.grapheme_clustering);
+    // Saved cursor was reset to (0, 0).
+    parser.advance(&mut term, b"\x1b8");
+    assert_eq!((term.cursor_x, term.cursor_y), (0, 0));
+    // Pen was reset to default colors & no bold.
+    parser.advance(&mut term, b"\x1b[2;1HN");
+    assert_eq!(term.visible_row(1)[0].fg, DEFAULT_FG);
+    assert!(!term.visible_row(1)[0].is_bold());
+    // Tab stops restored to default 8-col spacing.
+    parser.advance(&mut term, b"\x1b[1;1H\t");
+    assert_eq!(term.cursor_x, 8);
+}
+
+#[test]
+fn alt_screen_modes_47_1047_1048_1049_isolation() {
+    let mut term = Terminal::new(10, 5);
+    let mut parser = vte::Parser::new();
+
+    // 1) ?1048h/l standalone save/restore cursor (including wrap_next).
+    parser.advance(&mut term, b"\x1b[2;1H0123456789\x1b[?1048h\x1b[4;4H\x1b[?1048l");
+    assert_eq!((term.cursor_x, term.cursor_y), (9, 1));
+    assert!(term.wrap_next);
+
+    // 2) ?47h/l switches buffer without clobbering saved_cursor and preserves alt content.
+    parser.advance(&mut term, b"\x1b[1;1HMAIN\x1b[3;3H\x1b7"); // save primary cursor at (2, 2)
+    parser.advance(&mut term, b"\x1b[?47h\x1b[1;1HALT47\x1b[4;4H\x1b7\x1b[?47l");
+    assert_eq!(row_text(term.visible_row(0)), "MAIN");
+    // Primary saved_cursor (2, 2) was NOT clobbered by alt's ESC 7!
+    parser.advance(&mut term, b"\x1b8");
+    assert_eq!((term.cursor_x, term.cursor_y), (2, 2));
+    // Re-entering ?47h preserves "ALT47".
+    parser.advance(&mut term, b"\x1b[?47h");
+    assert_eq!(row_text(term.visible_row(0)), "ALT47");
+    parser.advance(&mut term, b"\x1b[?47l");
+
+    // 3) ?1048h + ?1047h + alt ESC 7 + ?1047l + ?1048l clears alt on leave and restores primary cursor.
+    parser.advance(&mut term, b"\x1b[2;6H\x1b[?1048h\x1b[?1047h\x1b[1;1HALT1047\x1b[5;5H\x1b7\x1b[?1047l\x1b[?1048l");
+    assert_eq!((term.cursor_x, term.cursor_y), (5, 1));
+    // Next ?47h sees cleared alt buffer because ?1047l cleared it on leave.
+    parser.advance(&mut term, b"\x1b[?47h");
+    assert_eq!(row_text(term.visible_row(0)), "");
+    parser.advance(&mut term, b"\x1b[?47l");
+
+    // 4) ?1049h/l saves/restores wrap_next, scroll_top/bottom, saved_cursor, and per-screen kitty_kbd stack.
+    parser.advance(&mut term, b"\x1b[2;4r\x1b[3;2H\x1b7\x1b[>1u\x1b[2;1H0123456789");
+    assert!(term.wrap_next);
+    assert_eq!(term.kitty_keyboard_flags(), 1);
+    assert_eq!((term.scroll_top, term.scroll_bottom), (1, 3));
+
+    parser.advance(&mut term, b"\x1b[?1049h");
+    assert!(term.is_alt_screen());
+    assert_eq!(term.kitty_keyboard_flags(), 0); // separate stack for alt screen!
+    assert_eq!((term.scroll_top, term.scroll_bottom), (0, 4));
+    // Mutate alt's kitty stack, margins, and saved_cursor.
+    parser.advance(&mut term, b"\x1b[>5u\x1b[1;3r\x1b[4;8H\x1b7");
+    assert_eq!(term.kitty_keyboard_flags(), 5);
+
+    // DECRQM for ?47, ?1047, ?1048, ?1049 while in alt screen.
+    term.pending_reply.clear();
+    parser.advance(&mut term, b"\x1b[?47$p\x1b[?1047$p\x1b[?1048$p\x1b[?1049$p");
+    assert_eq!(
+        String::from_utf8_lossy(&term.pending_reply),
+        "\x1b[?47;1$y\x1b[?1047;1$y\x1b[?1048;2$y\x1b[?1049;1$y"
+    );
+
+    parser.advance(&mut term, b"\x1b[?1049l");
+    assert!(!term.is_alt_screen());
+    assert_eq!((term.cursor_x, term.cursor_y), (9, 1));
+    assert!(term.wrap_next);
+    assert_eq!((term.scroll_top, term.scroll_bottom), (1, 3));
+    assert_eq!(term.kitty_keyboard_flags(), 1);
+    // Primary's ESC 7 slot (1, 2) was never clobbered by alt screen!
+    parser.advance(&mut term, b"\x1b8");
+    assert_eq!((term.cursor_x, term.cursor_y), (1, 2));
+}
+
+#[test]
+fn queries_kitty_keyboard_modify_other_keys_sync_epoch_and_sgr58() {
+    let mut term = Terminal::new(80, 24);
+    let mut parser = vte::Parser::new();
+
+    // 1) CSI 18 t -> `\x1b[8;{rows};{cols}t`
+    parser.advance(&mut term, b"\x1b[18t");
+    assert_eq!(term.pending_reply, b"\x1b[8;24;80t");
+    term.pending_reply.clear();
+
+    // 2) CSI ? 6 n (DECXCPR) normal & with origin_mode
+    parser.advance(&mut term, b"\x1b[5;10H\x1b[?6n");
+    assert_eq!(term.pending_reply, b"\x1b[?5;10R");
+    term.pending_reply.clear();
+    parser.advance(&mut term, b"\x1b[3;10r\x1b[?6h\x1b[2;4H\x1b[?6n\x1b[?6l\x1b[r");
+    assert_eq!(term.pending_reply, b"\x1b[?2;4R");
+    term.pending_reply.clear();
+
+    // 3) CSI > q / CSI > 0 q (XTVERSION)
+    let expected_xtv = format!("\x1bP>|niri-term {}\x1b\\", env!("CARGO_PKG_VERSION"));
+    parser.advance(&mut term, b"\x1b[>q");
+    assert_eq!(String::from_utf8_lossy(&term.pending_reply), expected_xtv);
+    term.pending_reply.clear();
+    parser.advance(&mut term, b"\x1b[>0q");
+    assert_eq!(String::from_utf8_lossy(&term.pending_reply), expected_xtv);
+    term.pending_reply.clear();
+
+    // 4) Kitty keyboard protocol push/pop/set/query + 8-slot overflow eviction.
+    parser.advance(&mut term, b"\x1b[?u");
+    assert_eq!(term.pending_reply, b"\x1b[?0u");
+    term.pending_reply.clear();
+
+    parser.advance(&mut term, b"\x1b[>1u\x1b[>5u\x1b[?u");
+    assert_eq!(term.kitty_keyboard_flags(), 5);
+    assert_eq!(term.pending_reply, b"\x1b[?5u");
+    term.pending_reply.clear();
+
+    // Mode 2 (OR), mode 3 (clear), mode 1 (replace).
+    parser.advance(&mut term, b"\x1b[=2;2u\x1b[?u");
+    assert_eq!(term.kitty_keyboard_flags(), 7);
+    assert_eq!(term.pending_reply, b"\x1b[?7u");
+    term.pending_reply.clear();
+
+    parser.advance(&mut term, b"\x1b[=4;3u\x1b[?u");
+    assert_eq!(term.kitty_keyboard_flags(), 3);
+    assert_eq!(term.pending_reply, b"\x1b[?3u");
+    term.pending_reply.clear();
+
+    parser.advance(&mut term, b"\x1b[=9;1u\x1b[<1u\x1b[?u");
+    assert_eq!(term.kitty_keyboard_flags(), 1);
+    assert_eq!(term.pending_reply, b"\x1b[?1u");
+    term.pending_reply.clear();
+
+    // Push 10 entries onto 8-slot stack -> oldest evicted, top 8 preserved.
+    parser.advance(&mut term, b"\x1b[<99u");
+    assert_eq!(term.kitty_keyboard_flags(), 0);
+    for i in 1..=10u8 {
+        parser.advance(&mut term, format!("\x1b[>{i}u").as_bytes());
+    }
+    assert_eq!(term.kitty_keyboard_flags(), 10);
+    parser.advance(&mut term, b"\x1b[<7u");
+    assert_eq!(term.kitty_keyboard_flags(), 3); // entries 1 & 2 evicted
+    parser.advance(&mut term, b"\x1b[<1u");
+    assert_eq!(term.kitty_keyboard_flags(), 0);
+
+    // 5) modifyOtherKeys (`CSI > 4 ; m`, `CSI > 4 m`, `CSI ? 4 m`).
+    parser.advance(&mut term, b"\x1b[?4m\x1b[>4;1m\x1b[?4m\x1b[>4;2m\x1b[?4m\x1b[>4m\x1b[?4m");
+    assert_eq!(term.modify_other_keys(), 0);
+    assert_eq!(
+        String::from_utf8_lossy(&term.pending_reply),
+        "\x1b[>4;0m\x1b[>4;1m\x1b[>4;2m\x1b[>4;0m"
+    );
+    term.pending_reply.clear();
+
+    // 6) sync_update_epoch increments on every CSI ? 2026 h (including back-to-back ?2026l?2026h).
+    assert_eq!(term.sync_update_epoch, 0);
+    parser.advance(&mut term, b"\x1b[?2026h");
+    assert!(term.sync_update);
+    assert_eq!(term.sync_update_epoch, 1);
+    parser.advance(&mut term, b"\x1b[?2026l\x1b[?2026h");
+    assert!(term.sync_update);
+    assert_eq!(term.sync_update_epoch, 2);
+    parser.advance(&mut term, b"\x1b[?2026l");
+    assert!(!term.sync_update);
+    assert_eq!(term.sync_update_epoch, 2);
+
+    // 7) SGR 58;2;R;G;B / 58;5;N / 58:2::R:G:B / 59 consume sub-params without leaking dim or reset.
+    parser.advance(
+        &mut term,
+        b"\x1b[1;1H\x1b[31;58;2;0;255;0;4mA\x1b[58;5;0;3mB\x1b[58:2::255:0:0;59mC",
+    );
+    let r0 = term.visible_row(0);
+    assert_eq!(r0[0].ch, 'A');
+    assert_eq!(r0[0].fg, ANSI_16[1]);
+    assert!(r0[0].is_underline());
+    assert!(!r0[0].is_dim(), "58;2 must not leak `2` into CELL_DIM");
+
+    assert_eq!(r0[1].ch, 'B');
+    assert_eq!(r0[1].fg, ANSI_16[1], "58;5;0 must not leak `0` into SGR reset");
+    assert!(r0[1].is_italic());
+    assert!(r0[1].is_underline());
+
+    assert_eq!(r0[2].ch, 'C');
+    assert_eq!(r0[2].fg, ANSI_16[1]);
+    assert!(!r0[2].is_dim());
+
+    // 8) Batched startup probes (OSC 4/10/11 + DECRQM + CSI 6 n + DA1 + XTVERSION + CSI 18 t) all fit.
+    term.pending_reply.clear();
+    let mut probes = Vec::new();
+    for i in 0..16 {
+        probes.extend_from_slice(format!("\x1b]4;{i};?\x1b\\").as_bytes());
+    }
+    probes.extend_from_slice(
+        b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?2026$p\x1b[?2027$p\x1b[6n\x1b[c\x1b[>q\x1b[18t",
+    );
+    parser.advance(&mut term, &probes);
+    let reply = String::from_utf8_lossy(&term.pending_reply);
+    assert!(reply.len() > 256 && reply.len() <= 2048);
+    assert!(reply.ends_with("\x1b[8;24;80t"));
+}
+
+#[test]
+fn resize_saved_cursor_bce_wide_overlap_and_scrollback_wide_spacer() {
+    let mut parser = vte::Parser::new();
+
+    // 1) Resize adjusts saved_cursor.y by row_offset when shrinking pushes rows into scrollback.
+    let mut term = Terminal::new(20, 10);
+    parser.advance(&mut term, b"\x1b[7;5H\x1b7\x1b[9;1Hprompt>");
+    // saved_cursor.y = 6, cursor_y = 8. Shrinking to 4 rows pushes row_offset = 8 + 1 - 4 = 5 rows.
+    term.resize(20, 4);
+    assert_eq!(term.cursor_y, 3);
+    parser.advance(&mut term, b"\x1b8");
+    assert_eq!((term.cursor_x, term.cursor_y), (4, 1)); // 6 - 5 = 1!
+
+    // 2) clear_wide_overlap_at uses BCE (blank_cell) instead of default_bg.
+    let mut bce_term = Terminal::new(10, 2);
+    let bce_bg = Rgb(0x22, 0x44, 0x66);
+    parser.advance(
+        &mut bce_term,
+        "中\x1b[1;2H\x1b[48;2;34;68;102mX".as_bytes(),
+    );
+    assert_eq!(bce_term.visible_row(0)[0].ch, ' ');
+    assert_eq!(bce_term.visible_row(0)[0].bg, bce_bg);
+    assert!(!bce_term.visible_row(0)[0].is_wide());
+    assert_eq!(bce_term.visible_row(0)[1].ch, 'X');
+
+    // 3) Scrollback preserves trailing CELL_WIDE_SPACER so trailing wide chars are never orphaned.
+    let mut sb_term = Terminal::with_config(10, 2, DEFAULT_FG, DEFAULT_BG, 10);
+    parser.advance(&mut sb_term, "ab中\r\nL1\r\nL2".as_bytes());
+    assert_eq!(sb_term.scrollback_len(), 1);
+    let hist_row = sb_term.abs_row_cells(0).expect("scrollback row 0");
+    assert_eq!(hist_row.len(), 4);
+    assert_wide_invariants(hist_row);
+    assert_eq!(hist_row[2].ch, '中');
+    assert!(hist_row[2].is_wide());
+    assert!(hist_row[3].is_wide_spacer());
 }

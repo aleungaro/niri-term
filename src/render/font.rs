@@ -61,17 +61,26 @@ pub struct GlyphBatch<'a> {
 }
 
 impl<'a> GlyphBatch<'a> {
-    /// Draws a grid character at `(cell_x, cell_y)` with optional bold/italic styling.
+    /// Draws a grid character at `(cell_x, cell_y)` with optional bold/italic styling,
+    /// strictly clipped to `[cell_x, cell_x + span_w)` × `[cell_y, cell_y + cell_h)`.
     pub fn draw_grid_char_styled(
         &mut self,
         canvas: &mut Canvas<'_>,
         cell_x: usize,
         cell_y: usize,
+        span_w: usize,
+        cell_h: usize,
         ch: char,
         fg: Rgb,
         style: GlyphStyle,
     ) {
         let baseline = self.baseline;
+        let clip = (
+            cell_x,
+            cell_y,
+            cell_x.saturating_add(span_w),
+            cell_y.saturating_add(cell_h),
+        );
         if (' '..='~').contains(&ch) {
             let idx = (ch as usize) - ASCII_FIRST;
             let primary_face = &mut self.primary_face;
@@ -83,17 +92,17 @@ impl<'a> GlyphBatch<'a> {
                 let face = ensure_primary_face(primary_face, primary_bytes);
                 rasterize_with_face(face, fallback, fallback_face, ch, px)
             });
-            blit_glyph(canvas, cell_x, cell_y, baseline, glyph, fg, style);
+            blit_glyph_clipped(canvas, cell_x, cell_y, baseline, glyph, fg, style, clip);
             return;
         }
 
         let key = (ch, px_key(self.px));
         if let Some(glyph) = self.hot_cache.get(&key) {
-            blit_glyph(canvas, cell_x, cell_y, baseline, glyph, fg, style);
+            blit_glyph_clipped(canvas, cell_x, cell_y, baseline, glyph, fg, style, clip);
             return;
         }
         let glyph = self.promote_or_rasterize_hot(key, ch, self.px);
-        blit_glyph(canvas, cell_x, cell_y, baseline, glyph, fg, style);
+        blit_glyph_clipped(canvas, cell_x, cell_y, baseline, glyph, fg, style, clip);
     }
 
     /// Draws a character at an explicit pixel size and baseline (used by UI chrome like the top bar),
@@ -319,8 +328,19 @@ impl FontRenderer {
         ch: char,
         fg: Rgb,
     ) {
+        let cell_w = self.cell_width;
+        let cell_h = self.cell_height;
         let mut batch = self.begin_frame();
-        batch.draw_grid_char_styled(canvas, cell_x, cell_y, ch, fg, GlyphStyle::default());
+        batch.draw_grid_char_styled(
+            canvas,
+            cell_x,
+            cell_y,
+            cell_w,
+            cell_h,
+            ch,
+            fg,
+            GlyphStyle::default(),
+        );
     }
 }
 
@@ -395,6 +415,88 @@ fn blit_glyph(
         if style.bold {
             let dx = style.bold_dx.max(1) as isize;
             canvas.blend_bitmap(x0.saturating_add(dx), y0, bmp_w, bmp_h, &glyph.bitmap, fg);
+        }
+    }
+}
+
+#[inline]
+fn blit_glyph_clipped(
+    canvas: &mut Canvas<'_>,
+    cell_x: usize,
+    cell_y: usize,
+    baseline: isize,
+    glyph: &RasterizedGlyph,
+    fg: Rgb,
+    style: GlyphStyle,
+    clip: (usize, usize, usize, usize),
+) {
+    if glyph.width == 0 || glyph.height == 0 {
+        return;
+    }
+    let bmp_w = glyph.width as usize;
+    let bmp_h = glyph.height as usize;
+    let x0 = (cell_x as isize).saturating_add(glyph.xmin as isize);
+    let y0 = (cell_y as isize)
+        .saturating_add(baseline)
+        .saturating_sub(bmp_h as isize)
+        .saturating_sub(glyph.ymin as isize);
+    let (cx0, cy0, cx1, cy1) = clip;
+
+    if style.italic {
+        canvas.blend_bitmap_italic_clipped(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            &glyph.bitmap,
+            fg,
+            cx0,
+            cy0,
+            cx1,
+            cy1,
+        );
+        if style.bold {
+            let dx = style.bold_dx.max(1) as isize;
+            canvas.blend_bitmap_italic_clipped(
+                x0.saturating_add(dx),
+                y0,
+                bmp_w,
+                bmp_h,
+                &glyph.bitmap,
+                fg,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        }
+    } else {
+        canvas.blend_bitmap_clipped(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            &glyph.bitmap,
+            fg,
+            cx0,
+            cy0,
+            cx1,
+            cy1,
+        );
+        if style.bold {
+            let dx = style.bold_dx.max(1) as isize;
+            canvas.blend_bitmap_clipped(
+                x0.saturating_add(dx),
+                y0,
+                bmp_w,
+                bmp_h,
+                &glyph.bitmap,
+                fg,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
         }
     }
 }

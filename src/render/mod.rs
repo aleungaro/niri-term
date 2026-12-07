@@ -466,7 +466,16 @@ fn render_row(
                     italic: cell.is_italic(),
                     bold_dx: ctx.bold_dx,
                 };
-                batch.draw_grid_char_styled(canvas, cell_x, py, cell.ch, fg, style);
+                batch.draw_grid_char_styled(
+                    canvas,
+                    cell_x,
+                    py,
+                    span_w,
+                    ctx.cell_h,
+                    cell.ch,
+                    fg,
+                    style,
+                );
             }
         }
 
