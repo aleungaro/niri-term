@@ -19,8 +19,7 @@ optdepends=(
 )
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Release tarball SHA-256 is pinned post-tag via `updpkgsums` before AUR/release publication
-sha256sums=('SKIP')
+sha256sums=('7c76976326294f492465fed03818c256003f79060b1f505413c4137bce5d4a50')
 
 prepare() {
   cd "$pkgname-$pkgver"

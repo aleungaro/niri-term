@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            fonts-dejavu-core \
+            groff \
+            desktop-file-utils
+
+      - name: Verify metadata, packaging, and security invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CARGO_VERSION="$(awk -F'"' '/^\[package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
+          PKGBUILD_VERSION="$(awk -F'=' '/^pkgver=/{print $2; exit}' extra/PKGBUILD)"
+          if [[ -z "$CARGO_VERSION" || -z "$PKGBUILD_VERSION" ]]; then
+            echo "Failed to parse version from Cargo.toml ('$CARGO_VERSION') or extra/PKGBUILD ('$PKGBUILD_VERSION')" >&2
+            exit 1
+          fi
+          if [[ "$CARGO_VERSION" != "$PKGBUILD_VERSION" ]]; then
+            echo "Version mismatch: Cargo.toml='$CARGO_VERSION' vs extra/PKGBUILD='$PKGBUILD_VERSION'" >&2
+            exit 1
+          fi
+
+          if ! grep -Eq '^[[:space:]]*unsafe_code[[:space:]]*=[[:space:]]*"deny"' Cargo.toml; then
+            echo "Security invariant violated: Cargo.toml must set unsafe_code = \"deny\"" >&2
+            exit 1
+          fi
+
+          ACTUAL_UNSAFE_ALLOWS="$(grep -rlE 'allow[[:space:]]*\([^)]*unsafe_code' src/ | LC_ALL=C sort)"
+          EXPECTED_UNSAFE_ALLOWS=$'src/main.rs\nsrc/render/mod.rs'
+          if [[ "$ACTUAL_UNSAFE_ALLOWS" != "$EXPECTED_UNSAFE_ALLOWS" ]]; then
+            echo "Security invariant violated: #[allow(unsafe_code)] allowed only in src/main.rs and src/render/mod.rs" >&2
+            echo "Found in:" >&2
+            echo "$ACTUAL_UNSAFE_ALLOWS" >&2
+            exit 1
+          fi
+
+          bash -n extra/PKGBUILD
+
+          GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/niri-term.1 2>&1)"
+          if [[ -n "$GROFF_WARNINGS" ]]; then
+            echo "Manpage groff warnings:" >&2
+            echo "$GROFF_WARNINGS" >&2
+            exit 1
+          fi
+
+          desktop-file-validate extra/niri-term.desktop
+
+          echo "CARGO_VERSION=${CARGO_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Run test suite
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --locked
+
+      - name: Verify release binary version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_VERSION="$(./target/release/niri-term --version)"
+          EXPECTED_VERSION="niri-term ${CARGO_VERSION}"
+          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "Binary version mismatch: got '${ACTUAL_VERSION}', expected '${EXPECTED_VERSION}'" >&2
+            exit 1
+          fi
+          echo "Verified: ${ACTUAL_VERSION}"

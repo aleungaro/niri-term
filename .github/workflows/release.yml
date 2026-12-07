@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag and version metadata
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          CARGO_VERSION="$(awk -F'"' '/^\[package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
+          PKGBUILD_VERSION="$(awk -F'=' '/^pkgver=/{print $2; exit}' extra/PKGBUILD)"
+          if [[ -z "$CARGO_VERSION" || -z "$PKGBUILD_VERSION" ]]; then
+            echo "Failed to parse version from Cargo.toml ('$CARGO_VERSION') or extra/PKGBUILD ('$PKGBUILD_VERSION')" >&2
+            exit 1
+          fi
+          if [[ "$CARGO_VERSION" != "$PKGBUILD_VERSION" ]]; then
+            echo "Version drift: Cargo.toml='$CARGO_VERSION' vs extra/PKGBUILD='$PKGBUILD_VERSION'" >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="v${CARGO_VERSION}"
+          else
+            TAG="$REF_NAME"
+          fi
+
+          if [[ "$TAG" != "v${CARGO_VERSION}" ]]; then
+            echo "Tag mismatch: TAG='${TAG}' does not match Cargo.toml 'v${CARGO_VERSION}'" >&2
+            exit 1
+          fi
+
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "CARGO_VERSION=${CARGO_VERSION}" >> "$GITHUB_ENV"
+          echo "Release tag verified: ${TAG}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            fonts-dejavu-core \
+            groff \
+            desktop-file-utils
+
+      - name: Run verification gate
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+
+          if ! grep -Eq '^[[:space:]]*unsafe_code[[:space:]]*=[[:space:]]*"deny"' Cargo.toml; then
+            echo "Security invariant violated: Cargo.toml must set unsafe_code = \"deny\"" >&2
+            exit 1
+          fi
+
+          ACTUAL_UNSAFE_ALLOWS="$(grep -rlE 'allow[[:space:]]*\([^)]*unsafe_code' src/ | LC_ALL=C sort)"
+          EXPECTED_UNSAFE_ALLOWS=$'src/main.rs\nsrc/render/mod.rs'
+          if [[ "$ACTUAL_UNSAFE_ALLOWS" != "$EXPECTED_UNSAFE_ALLOWS" ]]; then
+            echo "Security invariant violated: #[allow(unsafe_code)] allowed only in src/main.rs and src/render/mod.rs" >&2
+            echo "$ACTUAL_UNSAFE_ALLOWS" >&2
+            exit 1
+          fi
+
+          bash -n extra/PKGBUILD
+
+          GROFF_WARNINGS="$(groff -man -Tutf8 -ww -z extra/niri-term.1 2>&1)"
+          if [[ -n "$GROFF_WARNINGS" ]]; then
+            echo "Manpage groff warnings:" >&2
+            echo "$GROFF_WARNINGS" >&2
+            exit 1
+          fi
+
+          desktop-file-validate extra/niri-term.desktop
+
+          cargo test --locked
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --locked
+
+      - name: Verify release binary version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_VERSION="$(./target/release/niri-term --version)"
+          EXPECTED_VERSION="niri-term ${CARGO_VERSION}"
+          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "Binary version mismatch: got '${ACTUAL_VERSION}', expected '${EXPECTED_VERSION}'" >&2
+            exit 1
+          fi
+          echo "Verified: ${ACTUAL_VERSION}"
+
+      - name: Package release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          BIN_ARTIFACT="niri-term-${TAG}-linux-x86_64"
+          TAR_ARTIFACT="niri-term-${TAG}-linux-x86_64.tar.gz"
+          STAGE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_ROOT"' EXIT
+          STAGE_DIR="${STAGE_ROOT}/niri-term-${TAG}"
+
+          install -Dm755 target/release/niri-term "dist/${BIN_ARTIFACT}"
+          install -Dm755 target/release/niri-term "${STAGE_DIR}/niri-term"
+          install -Dm644 extra/niri-term.desktop "${STAGE_DIR}/extra/niri-term.desktop"
+          install -Dm644 extra/niri-term.svg "${STAGE_DIR}/extra/niri-term.svg"
+          install -Dm644 extra/niri-term.1 "${STAGE_DIR}/extra/niri-term.1"
+          install -Dm644 LICENSE "${STAGE_DIR}/LICENSE"
+          install -Dm644 README.md "${STAGE_DIR}/README.md"
+
+          tar -C "${STAGE_ROOT}" -czf "dist/${TAR_ARTIFACT}" "niri-term-${TAG}"
+
+          (
+            cd dist
+            sha256sum "${BIN_ARTIFACT}" "${TAR_ARTIFACT}" > SHA256SUMS.txt
+          )
+
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" \
+            --verify-tag \
+            --title "niri-term ${TAG}" \
+            --generate-notes \
+            "dist/niri-term-${TAG}-linux-x86_64" \
+            "dist/niri-term-${TAG}-linux-x86_64.tar.gz" \
+            "dist/SHA256SUMS.txt"

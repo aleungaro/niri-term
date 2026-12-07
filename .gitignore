@@ -1,1 +1,5 @@
 /target
+extra/src/
+extra/pkg/
+extra/*.pkg.tar.*
+extra/*.tar.gz
