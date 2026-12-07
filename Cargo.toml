@@ -1,6 +1,6 @@
 [package]
 name = "niri-term"
-version = "1.12.1"
+version = "1.13.0"
 edition = "2024"
 description = "Minimal, lightweight native Wayland terminal emulator tailored for niri"
 license = "MIT"

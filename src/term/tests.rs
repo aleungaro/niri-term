@@ -2413,3 +2413,372 @@ fn csi_0j_home_fast_path_and_alt_cells_cache_cleanup() {
         "RIS must release alt_cells_cache capacity"
     );
 }
+
+#[test]
+fn cell_size_is_12_bytes_and_hyperlinks_do_not_allocate_until_osc8() {
+    assert_eq!(size_of::<Cell>(), 12);
+
+    let mut term = Terminal::new(80, 24);
+    let mut parser = vte::Parser::new();
+    parser.advance(&mut term, b"plain ASCII fast path output 1234567890\r\n");
+
+    assert_eq!(term.hyperlinks.capacity(), 0);
+    assert_eq!(term.hyperlink_spans.capacity(), 0);
+    assert_eq!(term.hyperlink_max_row_plus_one, 0);
+    assert!(term.active_hyperlink.is_none());
+}
+
+#[test]
+fn osc8_hyperlinks_parse_coalesce_wrap_and_reject_unsafe_schemes() {
+    let mut term = Terminal::new(12, 5);
+    let mut parser = vte::Parser::new();
+
+    // Basic OSC 8 with params + ST terminator and URI containing `;`.
+    parser.advance(
+        &mut term,
+        b"go \x1b]8;id=doc1;https://example.com/a;b=1\x1b\\docs\x1b]8;;\x1b\\ ok",
+    );
+    assert_eq!(term.url_at_screen_pos(0, 0), None);
+    assert_eq!(term.url_at_screen_pos(0, 2), None);
+    let hit = term.url_at_screen_pos(0, 4).unwrap();
+    assert_eq!(hit.url, "https://example.com/a;b=1");
+    assert_eq!(hit.start, GridPoint { abs_row: 0, col: 3 });
+    assert_eq!(hit.end, GridPoint { abs_row: 0, col: 6 });
+    assert_eq!(term.url_at_screen_pos(0, 7), None);
+
+    // Unsafe schemes must be rejected and must not leave an active link.
+    parser.advance(
+        &mut term,
+        b"\r\n\x1b]8;;file:///etc/passwd\x07bad\x1b]8;;javascript:alert(1)\x07bad2",
+    );
+    assert!(term.active_hyperlink.is_none());
+    assert_eq!(term.url_at_screen_pos(1, 0), None);
+    assert_eq!(term.url_at_screen_pos(1, 4), None);
+
+    // Soft-wrapped OSC 8 link across two rows coalesces into one start..=end range.
+    parser.advance(
+        &mut term,
+        b"\r\n12345678\x1b]8;;https://rust-lang.org/learn\x07WRAPPEDLINK\x1b]8;;\x07!",
+    );
+    let from_top = term.url_at_screen_pos(2, 9).unwrap();
+    let from_bot = term.url_at_screen_pos(3, 3).unwrap();
+    assert_eq!(from_top, from_bot);
+    assert_eq!(from_top.url, "https://rust-lang.org/learn");
+    assert_eq!(from_top.start, GridPoint { abs_row: 2, col: 8 });
+    assert_eq!(from_top.end, GridPoint { abs_row: 3, col: 6 });
+    assert_eq!(term.url_at_screen_pos(3, 7), None);
+
+    // Wide CJK glyphs inside OSC 8 cover both lead and spacer columns.
+    parser.advance(
+        &mut term,
+        "\r\n\x1b]8;;https://example.jp\x07中文\x1b]8;;\x07".as_bytes(),
+    );
+    for col in 0..4 {
+        let wide_hit = term.url_at_screen_pos(4, col).unwrap();
+        assert_eq!(wide_hit.url, "https://example.jp");
+        assert_eq!(wide_hit.start, GridPoint { abs_row: 4, col: 0 });
+        assert_eq!(wide_hit.end, GridPoint { abs_row: 4, col: 3 });
+    }
+}
+
+#[test]
+fn osc8_hyperlinks_handle_alt_screen_scrollback_eviction_and_resets() {
+    let mut term = Terminal::with_config(20, 3, DEFAULT_FG, DEFAULT_BG, 2);
+    let mut parser = vte::Parser::new();
+
+    parser.advance(&mut term, b"\x1b]8;;https://primary.example\x07PRIM\x1b]8;;\x07");
+    assert_eq!(
+        term.url_at_screen_pos(0, 1).map(|d| d.url),
+        Some("https://primary.example".to_string())
+    );
+
+    // Alt-screen isolation: primary link is hidden, alt link works and doesn't leak back.
+    parser.advance(
+        &mut term,
+        b"\x1b[?1049h\x1b]8;;https://alt.example\x07ALTLINK\x1b]8;;\x07",
+    );
+    assert_eq!(
+        term.url_at_screen_pos(0, 2).map(|d| d.url),
+        Some("https://alt.example".to_string())
+    );
+    parser.advance(&mut term, b"\x1b[?1049l");
+    assert_eq!(
+        term.url_at_screen_pos(0, 2).map(|d| d.url),
+        Some("https://primary.example".to_string())
+    );
+    assert_eq!(term.url_at_screen_pos(0, 5), None);
+
+    // Push primary link into scrollback (rows=3, max_scrollback=2).
+    parser.advance(
+        &mut term,
+        b"\r\nL1\r\nL2\r\n\x1b]8;;https://live.example\x07LIVE\x1b]8;;\x07",
+    );
+    assert_eq!(term.scrollback_len(), 1);
+    assert!(term.scroll_to_top());
+    assert_eq!(
+        term.url_at_screen_pos(0, 0).map(|d| d.url),
+        Some("https://primary.example".to_string())
+    );
+    term.scroll_to_bottom();
+
+    // Scroll 2 more lines so row 0 (`primary.example`) is evicted from scrollback!
+    parser.advance(&mut term, b"\r\nL4\r\nL5");
+    assert_eq!(term.scrollback_len(), 2);
+    assert!(!term.hyperlinks.values().any(|u| u == "https://primary.example"));
+    assert!(term.scroll_to_top());
+    // Scrollback holds [L1, L2], and `live.example` sits at screen_row 2 (live row 0).
+    assert_eq!(row_text(term.visible_row(2)), "LIVE");
+    assert_eq!(
+        term.url_at_screen_pos(2, 0).map(|d| d.url),
+        Some("https://live.example".to_string())
+    );
+    term.scroll_to_bottom();
+
+    // CSI 3 J clears scrollback and shifts remaining live spans cleanly.
+    parser.advance(
+        &mut term,
+        b"\r\n\x1b]8;;https://stay.example\x07STAY\x1b]8;;\x07",
+    );
+    parser.advance(&mut term, b"\x1b[3J");
+    assert_eq!(term.scrollback_len(), 0);
+    assert_eq!(
+        term.url_at_screen_pos(2, 1).map(|d| d.url),
+        Some("https://stay.example".to_string())
+    );
+
+    // DECSTR closes an open active_hyperlink without wiping already-printed spans.
+    parser.advance(&mut term, b"\x1b]8;;https://open.example\x07\x1b[!pPLAIN");
+    assert!(term.active_hyperlink.is_none());
+    assert_eq!(term.url_at_screen_pos(2, 5), None);
+    assert_eq!(
+        term.url_at_screen_pos(2, 1).map(|d| d.url),
+        Some("https://stay.example".to_string())
+    );
+
+    // CSI 2 J clears live spans.
+    parser.advance(&mut term, b"\x1b[2J");
+    assert!(term.hyperlink_spans.is_empty());
+    assert_eq!(term.hyperlink_max_row_plus_one, 0);
+
+    // RIS clears everything and releases capacity.
+    parser.advance(&mut term, b"\x1b[H\x1b]8;;https://ris.example\x07RIS\x1b]8;;\x07\x1bc");
+    assert!(term.hyperlink_spans.is_empty());
+    assert!(term.hyperlinks.is_empty());
+    assert!(term.active_hyperlink.is_none());
+}
+
+#[test]
+fn osc8_spans_split_shift_and_prune_on_overwrite_erase_dch_ich_il_dl_and_caps() {
+    let mut term = Terminal::new(12, 4);
+    let mut parser = vte::Parser::new();
+
+    // Overwriting middle of a span with plain ASCII splits it into two spans.
+    parser.advance(&mut term, b"\x1b]8;;https://split.example\x07ABCDEFGH\x1b]8;;\x07");
+    parser.advance(&mut term, b"\x1b[1;4Hxx");
+    let left = term.url_at_screen_pos(0, 1).unwrap();
+    assert_eq!(left.start, GridPoint { abs_row: 0, col: 0 });
+    assert_eq!(left.end, GridPoint { abs_row: 0, col: 2 });
+    assert_eq!(term.url_at_screen_pos(0, 3), None);
+    assert_eq!(term.url_at_screen_pos(0, 4), None);
+    let right = term.url_at_screen_pos(0, 6).unwrap();
+    assert_eq!(right.start, GridPoint { abs_row: 0, col: 5 });
+    assert_eq!(right.end, GridPoint { abs_row: 0, col: 7 });
+
+    // ICH (`CSI 2 @`) at col 1 shifts spans right and clips at cols.
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[2@");
+    assert_eq!(term.url_at_screen_pos(0, 0).unwrap().end.col, 0);
+    assert_eq!(term.url_at_screen_pos(0, 1), None);
+    assert_eq!(term.url_at_screen_pos(0, 2), None);
+    let shifted_mid = term.url_at_screen_pos(0, 3).unwrap();
+    assert_eq!(shifted_mid.start.col, 3);
+    assert_eq!(shifted_mid.end.col, 4);
+    let shifted_right = term.url_at_screen_pos(0, 8).unwrap();
+    assert_eq!(shifted_right.start.col, 7);
+    assert_eq!(shifted_right.end.col, 9);
+
+    // DCH (`CSI 2 P`) at col 1 removes blanks and rejoins adjacent same-ID spans!
+    parser.advance(&mut term, b"\x1b[1;2H\x1b[2P");
+    let rejoined = term.url_at_screen_pos(0, 1).unwrap();
+    assert_eq!(rejoined.start.col, 0);
+    assert_eq!(rejoined.end.col, 2);
+
+    // ECH (`CSI 2 X`) and EL (`CSI 0 K`).
+    parser.advance(&mut term, b"\x1b[1;1H\x1b[2X");
+    assert_eq!(term.url_at_screen_pos(0, 0), None);
+    assert_eq!(term.url_at_screen_pos(0, 1), None);
+    assert!(term.url_at_screen_pos(0, 2).is_some());
+    parser.advance(&mut term, b"\x1b[1;6H\x1b[0K");
+    assert_eq!(term.url_at_screen_pos(0, 6), None);
+
+    // IL (`CSI 1 L`) shifts row 0 down to row 1; DL (`CSI 1 M`) shifts row 1 back to row 0.
+    parser.advance(&mut term, b"\x1b[1;1H\x1b[1L");
+    assert_eq!(term.url_at_screen_pos(0, 2), None);
+    assert!(term.url_at_screen_pos(1, 2).is_some());
+    parser.advance(&mut term, b"\x1b[1;1H\x1b[1M");
+    assert!(term.url_at_screen_pos(0, 2).is_some());
+
+    // Bounded capacity caps under flood (MAX_HYPERLINKS=512, MAX_HYPERLINK_SPANS=4096).
+    let mut big = Terminal::new(80, 10);
+    for i in 0..600usize {
+        let seq = format!("\x1b]8;;https://example.com/{i}\x07x\x1b]8;;\x07 ");
+        parser.advance(&mut big, seq.as_bytes());
+    }
+    assert!(big.hyperlinks.len() <= super::MAX_HYPERLINKS);
+    assert!(big.hyperlink_spans.len() <= super::MAX_HYPERLINK_SPANS);
+}
+
+#[test]
+fn detects_plain_text_urls_across_soft_wrapped_scrollback_and_live_rows() {
+    let mut term = Terminal::with_config(16, 3, DEFAULT_FG, DEFAULT_BG, 10);
+    let mut parser = vte::Parser::new();
+
+    // Soft-wrapped URL spans 3 rows, then scrolls top row into scrollback.
+    parser.advance(
+        &mut term,
+        b"See (https://en.wikipedia.org/wiki/Rust_(programming_language)).\r\nnext",
+    );
+    assert!(term.scrollback_len() >= 1);
+
+    // Hovering on live row 0 (part of the wrapped URL) resolves the full URL across scrollback!
+    let hit = term.url_at_screen_pos(0, 4).unwrap();
+    assert_eq!(
+        hit.url,
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    );
+    assert_eq!(hit.start, GridPoint { abs_row: 0, col: 5 });
+    assert_eq!(hit.end.abs_row, 3);
+
+    // Hovering on non-URL text returns None.
+    assert_eq!(term.url_at_screen_pos(2, 1), None);
+}
+
+#[test]
+fn triple_click_select_line_at_selects_full_logical_wrapped_line_and_trims_blanks() {
+    let mut term = Terminal::with_config(10, 4, DEFAULT_FG, DEFAULT_BG, 10);
+    let mut parser = vte::Parser::new();
+
+    // Row 0..=1: soft-wrapped logical line "0123456789abcdef" (16 chars across 2 rows of width 10).
+    // Row 2: single line "hi 你好" (with wide chars + trailing blanks).
+    // Row 3: all blank.
+    parser.advance(&mut term, "0123456789abcdef\r\nhi 你好\r\n".as_bytes());
+    let _ = term.take_dirty_state();
+
+    // Triple-clicking either row 0 or row 1 selects the full wrapped logical line without `\n`.
+    assert!(term.select_line_at(1));
+    assert_eq!(term.selected_text().as_deref(), Some("0123456789abcdef"));
+    let dirty = term.take_dirty_state();
+    assert!(!dirty.all);
+    assert!(dirty.is_row_dirty(0));
+    assert!(dirty.is_row_dirty(1));
+    assert!(!dirty.is_row_dirty(2));
+
+    // Triple-clicking row 2 selects through the trailing wide char's spacer and trims trailing blanks.
+    assert!(term.select_line_at(2));
+    assert_eq!(term.selected_text().as_deref(), Some("hi 你好"));
+    let sel = term.selection.unwrap();
+    assert_eq!(sel.anchor, GridPoint { abs_row: 2, col: 0 });
+    assert_eq!(sel.end, GridPoint { abs_row: 2, col: 6 });
+
+    // Triple-clicking a blank row selects full row width and selected_text() yields None.
+    assert!(term.select_line_at(3));
+    assert_eq!(term.selected_text(), None);
+    let blank_sel = term.selection.unwrap();
+    assert_eq!(blank_sel.anchor, GridPoint { abs_row: 3, col: 0 });
+    assert_eq!(blank_sel.end, GridPoint { abs_row: 3, col: 9 });
+
+    // Out-of-bounds row returns false.
+    assert!(!term.select_line_at(4));
+}
+
+#[test]
+fn osc8_and_url_edge_cases_widen_ich_wide_spacer_wrap_pad_and_resize_orphan() {
+    let mut parser = vte::Parser::new();
+
+    // 1a) widen_last_grapheme same-row after OSC 8 closed (even when earlier spans follow):
+    // must re-intern URL rather than dangling an evicted ID.
+    let mut term = Terminal::new(10, 3);
+    parser.advance(
+        &mut term,
+        "\x1b[2;1H\x1b]8;;https://later.example\x07L\x1b]8;;\x07\x1b[1;1H\x1b]8;;https://heart.example\x07\u{2764}\x1b]8;;\x07\u{FE0F}".as_bytes(),
+    );
+    let hit0 = term.url_at_screen_pos(0, 0).unwrap();
+    let hit1 = term.url_at_screen_pos(0, 1).unwrap();
+    assert_eq!(hit0.url, "https://heart.example");
+    assert_eq!(hit0, hit1);
+    assert_eq!(hit0.start, GridPoint { abs_row: 0, col: 0 });
+    assert_eq!(hit0.end, GridPoint { abs_row: 0, col: 1 });
+
+    // 1b) widen_last_grapheme auto-wrap at last column after OSC 8 closed:
+    // clears old last_col and re-interns URL on wrapped next_row cols 0..=1.
+    let mut wrap_term = Terminal::new(4, 3);
+    parser.advance(
+        &mut wrap_term,
+        "abc\x1b]8;;https://wrapheart.example\x07\u{2764}\x1b]8;;\x07\u{FE0F}".as_bytes(),
+    );
+    assert_eq!(wrap_term.url_at_screen_pos(0, 3), None);
+    let wrapped_hit = wrap_term.url_at_screen_pos(1, 0).unwrap();
+    assert_eq!(wrapped_hit.url, "https://wrapheart.example");
+    assert_eq!(wrapped_hit.start, GridPoint { abs_row: 1, col: 0 });
+    assert_eq!(wrapped_hit.end, GridPoint { abs_row: 1, col: 1 });
+    assert_eq!(wrap_term.url_at_screen_pos(1, 1), Some(wrapped_hit));
+
+    // 2) ICH (`CSI 2 @`) at a wide spacer cell inside an OSC 8 span clears BOTH the blanked
+    // lead (col 0) and the blanked spacer shifted to col 1+2=3, while shifting col 2 ('A') to 4.
+    let mut ich_term = Terminal::new(8, 2);
+    parser.advance(
+        &mut ich_term,
+        "\x1b]8;;https://ich.example\x07中A\x1b]8;;\x07".as_bytes(),
+    );
+    parser.advance(&mut ich_term, b"\x1b[1;2H\x1b[2@");
+    assert_eq!(ich_term.url_at_screen_pos(0, 0), None);
+    assert_eq!(ich_term.url_at_screen_pos(0, 1), None);
+    assert_eq!(ich_term.url_at_screen_pos(0, 2), None);
+    assert_eq!(ich_term.url_at_screen_pos(0, 3), None);
+    let shifted_a = ich_term.url_at_screen_pos(0, 4).unwrap();
+    assert_eq!(shifted_a.url, "https://ich.example");
+    assert_eq!(shifted_a.start, GridPoint { abs_row: 0, col: 4 });
+    assert_eq!(shifted_a.end, GridPoint { abs_row: 0, col: 4 });
+
+    // 3) Hovering a wrap-padding `CELL_WIDE_SPACER | CELL_WRAP` cell at the right margin
+    // right after a plain-text URL must return None (never spuriously map to col - 1).
+    let mut pad_term = Terminal::new(12, 3);
+    // "http://a.bc" is 11 cols (0..=10); next wide char '中' forces wrap-padding spacer at col 11.
+    parser.advance(&mut pad_term, "http://a.bc中".as_bytes());
+    assert!(pad_term.visible_row(0)[11].is_wide_spacer());
+    assert!(pad_term.visible_row(0)[11].is_wrapped());
+    assert!(!pad_term.visible_row(0)[10].is_wide());
+    assert_eq!(
+        pad_term.url_at_screen_pos(0, 10).map(|d| d.url),
+        Some("http://a.bc中".to_string())
+    );
+    assert_eq!(pad_term.url_at_screen_pos(0, 11), None);
+
+    // 4) Narrowing resize that orphans a wide lead cell inside an OSC 8 span clears that
+    // blanked cell's hyperlink on both live screen and saved primary screen (while on alt screen).
+    let mut resize_term = Terminal::new(6, 2);
+    parser.advance(
+        &mut resize_term,
+        "\x1b]8;;https://resize.example\x07ab中\x1b]8;;\x07".as_bytes(),
+    );
+    // Enter alt screen and write another wide char at cols 2..=3 on alt screen too.
+    parser.advance(
+        &mut resize_term,
+        "\x1b[?1049h\x1b]8;;https://altresize.example\x07xy漢\x1b]8;;\x07".as_bytes(),
+    );
+    // Resize cols 6 -> 3: col 2 held wide lead ('漢' on alt, '中' on saved primary) -> blanked!
+    resize_term.resize(3, 2);
+    assert_eq!(resize_term.visible_row(0)[2].ch, ' ');
+    assert_eq!(resize_term.url_at_screen_pos(0, 2), None);
+    assert_eq!(
+        resize_term.url_at_screen_pos(0, 1).map(|d| d.url),
+        Some("https://altresize.example".to_string())
+    );
+    // Leave alt screen and check saved primary screen too.
+    parser.advance(&mut resize_term, b"\x1b[?1049l");
+    assert_eq!(resize_term.visible_row(0)[2].ch, ' ');
+    assert_eq!(resize_term.url_at_screen_pos(0, 2), None);
+    assert_eq!(
+        resize_term.url_at_screen_pos(0, 1).map(|d| d.url),
+        Some("https://resize.example".to_string())
+    );
+}

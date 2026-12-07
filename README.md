@@ -2,10 +2,10 @@
 
 A clean, minimal, native Wayland terminal emulator written in Rust, tailored for **niri** (`wl_shm` CPU rendering + `smithay-client-toolkit` + `calloop` + `vte` + `ttf-parser` + `memchr` — 6 direct crates, zero new transitive crates, zero GPU/GTK/FreeType dependencies).
 
-## Features (v1.12.1)
+## Features (v1.13.0)
 
 - **Fractional Scaling, Startup `TIOCSWINSZ` Pixel Sync & Opaque Surface Hint:** Native `wp_fractional_scale_v1` + `wp_viewporter` support (with clean integer-scale fallback when absent), cached `viewport.set_destination` / `set_buffer_scale` requests, early cold-start `window.commit()` overlapped with font/PTY startup, skipped pre-configure `update_grid_geometry()` on HiDPI scale events (avoiding redundant startup `SIGWINCH`), guaranteed first-configure `TIOCSWINSZ` pixel-size sync (`ws_xpixel`/`ws_ypixel`), and `wl_surface.set_opaque_region` so the compositor skips alpha blending beneath the terminal window.
-- **Native Wayland Clipboard, Primary Selection & Cursor Shape:** Click-and-drag or double-click word selection auto-publishes to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Default` arrow over the top bar or mouse-reporting TUIs) with idle pointer-motion fast paths.
+- **Native Wayland Clipboard, Primary Selection, Triple-Click & Clickable URLs:** Click-and-drag, double-click word selection, and triple-click full logical-line selection (across soft-wrapped rows) auto-publish to primary selection (`zwp_primary_selection_v1`) for middle-click paste (with clipboard fallback when unavailable), `Ctrl + Shift + C` / `Ctrl + Shift + V` over `wl_data_device`, unwrapped soft-wrap copy across live and scrollback lines, bracketed-paste (`?2004h`) escape-injection sanitization, sparse `OSC 8` hyperlinks & plain-text `http(s)://` URL detection (`Ctrl + Hover` underline + `Shape::Pointer` cursor, `Ctrl + Click` safe launch via `xdg-open` with strict scheme/character validation, rate limiting, concurrency cap, and `0.0`-idle-wakeup child reaping), and compositor-side `CursorShapeManager` (`Text` I-beam over the grid, `Pointer` over hovered URLs, `Default` arrow over the top bar or mouse-reporting TUIs) with idle pointer-motion fast paths.
 - **CLI Exec & Window Identity Flags:** Run commands directly with `-e <CMD> [ARGS...]` or `-- <CMD> [ARGS...]`, set initial working directory (`-D` / `--working-directory`, with `~/` expansion), window title (`-t` / `--title`), Wayland `app_id` (`--app-id` / `--class`), `--no-topbar`, and `--no-osc52` for `niri` window rules and keybind spawning.
 - **12-Byte Packed `Cell` SGR Attributes, Custom Palette & Pure-Rust Unicode 16.0 Grapheme Widths:** Full SGR styling (bold, dim, italic, underline, undercurl, strikethrough, hidden, inverse, plus clean SGR `58`/`59` underline-color parsing) packed into a 12-byte `Cell`, configurable 16-color ANSI palette (`color0`–`color15`) + `cursor_color`, and pure-Rust Unicode 16.0 display widths with zero-allocation grapheme-cluster width tracking (`VS16` widening, `VS15` narrowing, `ZWJ` emoji sequences, Fitzpatrick skin-tone modifiers, regional-indicator flags, keycaps, and `?2027` mode in `src/term/unicode.rs`).
 - **Full Mouse Reporting, Kitty Keyboard Protocol & `modifyOtherKeys`:** Complete xterm/SGR mouse reporting (`?1000` normal, `?1002` button-motion, `?1003` any-motion, `?1006` SGR) with `Shift` bypass for local selection/paste inside TUI apps, smooth 1:1 touchpad and wheel scrolling, Kitty keyboard protocol (`CSI > flags u` / `CSI < u` / `CSI = u` / `CSI ? u` with `CSI u` encoding for `Shift+Enter`, `Ctrl+Enter`, modified `Tab`/`Escape`/`BackSpace` & `Ctrl`/`Alt` keys), xterm `modifyOtherKeys` (`CSI > 4 ; m`), `Shift+Tab` (`\x1b[Z`), primary-screen `Shift+Up`/`Down`/`Home`/`End` forwarding for TUI editors while keeping `Shift+PageUp`/`PageDown` for scrollback, and `Ctrl+<key>` / `Ctrl+Alt+<key>` + non-Latin keyboard layout fixes.
@@ -41,6 +41,7 @@ src/
 │   ├── font_mmap.rs     # Read-only OS page-cache mmap wrapper for immutable-safe local TTF files
 │   ├── raster.rs        # Analytic signed-area subpixel coverage TTF rasterizer
 │   └── topbar.rs        # Zero-alloc 28px flat header (light/dark harmonized, CWD, app, scroll, BEL, close button)
+├── url.rs               # Safe http(s):// URL validation, logical-line link detection & xdg-open launcher
 └── wayland/
     ├── mod.rs              # App coordinator, 2-slot SlotPool ring (256 MiB cap, age dirty union), opaque region & commit
     ├── protocols.rs        # Optional wp_fractional_scale_v1 & wp_viewporter protocol bindings
@@ -125,7 +126,8 @@ window-rule {
 
 ### Shortcuts & Mouse Controls
 
-- `Left Click + Drag` / `Double Click`: Select text / select word and auto-copy to Wayland primary selection (hold `Shift` to bypass mouse reporting inside TUI apps)
+- `Left Click + Drag` / `Double Click` / `Triple Click`: Select text / select word / select full logical (soft-wrapped) line and auto-copy to Wayland primary selection (hold `Shift` to bypass mouse reporting inside TUI apps)
+- `Ctrl + Hover` / `Ctrl + Click`: Underline clickable `OSC 8` hyperlinks and plain-text `http(s)://` URLs with a pointer cursor and open safely via `xdg-open` on release (drag off before release to cancel)
 - `Top Bar Close Button (×)`: Click to close the window cleanly (drag off before releasing to cancel)
 - `Top Bar Left Drag` / `Double Click` / `Right Click`: Interactive window move (`xdg_toplevel.move`), toggle maximize (when supported by compositor `wm_capabilities`), or open the compositor window menu (`xdg_toplevel.show_window_menu`)
 - `Middle Click`: Paste from Wayland primary selection (falls back to regular clipboard if primary selection is unavailable; `Shift + Middle Click` inside TUI mouse apps)
@@ -155,7 +157,7 @@ Measured on Linux `x86_64` (`Intel Core i7-9750H`, `rustc 1.100.1`, standalone `
 
 | Metric | Value | Notes |
 | :--- | :--- | :--- |
-| **Release Binary Size** | `1.33 MiB` (`1,395,200 B`) | `lto = "fat"`, dep `opt-level = "s"`, `codegen-units = 1`, `panic = "abort"`, stripped (`size` `.text`: `1.27 MiB`, ELF `.text`: `1.02 MiB`, `.bss`: `2.8 KiB`; `+21.4 KiB` vs `v1.11.0`) |
+| **Release Binary Size (`v1.13.0`)** | `1.38 MiB` (`1,446,280 B`) | `lto = "fat"`, dep `opt-level = "s"`, `codegen-units = 1`, `panic = "abort"`, stripped (`size` `.text`: `1.32 MiB`, ELF `.text`: `1.07 MiB`, `.bss`: `0.9 KiB`; `+49.9 KiB` vs `v1.12.1`) |
 | **Direct Rust Dependencies** | **6 crates** | `libc`, `memchr`, `memmap2`, `smithay-client-toolkit`, `ttf-parser`, `vte` (`0` new transitive crates) |
 | **Dynamic Shared Libraries** | **3** (`libxkbcommon`, `libgcc_s`, `libc`) | Pure-Rust Wayland wire backend; `libm.so.6` eliminated in `v1.12.1` (inline `sqrtss`); zero OpenGL/Vulkan/Mesa/GTK/FreeType |
 | **OS Threads** | **1** (`Threads: 1`) | Single-threaded `calloop` `epoll` loop (zero background worker threads) |

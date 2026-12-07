@@ -6,6 +6,7 @@ mod input;
 mod pty;
 mod render;
 mod term;
+mod url;
 mod wayland;
 
 use std::cell::Cell;
@@ -238,6 +239,10 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         sync_timer_token: None,
         last_sync_epoch: 0,
         last_pty_size: None,
+        hovered_url: None,
+        url_open_children: Vec::new(),
+        last_url_open: None,
+        url_reap_timer_armed: false,
     };
 
     while !app.exit {

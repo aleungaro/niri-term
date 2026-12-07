@@ -41,12 +41,14 @@ pub struct FrameParams<'a> {
     pub padding_logical: usize,
     pub dirty: DirtyState,
     pub dirty_topbar: bool,
+    pub hovered_url: Option<(GridPoint, GridPoint)>,
 }
 
 struct RowRenderContext<'a> {
     term: &'a Terminal,
     default_bg: Rgb,
     selection_bounds: Option<(GridPoint, GridPoint)>,
+    hovered_url_bounds: Option<(GridPoint, GridPoint)>,
     focused: bool,
     grid_origin_x: usize,
     grid_right_x: usize,
@@ -117,6 +119,7 @@ pub fn render_frame_into(
         term,
         default_bg,
         selection_bounds,
+        hovered_url_bounds: params.hovered_url,
         focused: params.focused,
         grid_origin_x,
         grid_right_x,
@@ -321,6 +324,32 @@ const fn dim_color(fg: Rgb, bg: Rgb) -> Rgb {
     Rgb(r, g, b)
 }
 
+/// Resolves an inclusive ordered `(start, end)` grid span into the column range covering `row`,
+/// returning `None` immediately when `bounds` is `None` or `row` falls outside the span.
+#[inline]
+fn row_span_cols(
+    bounds: Option<(GridPoint, GridPoint)>,
+    term: &Terminal,
+    row: usize,
+) -> Option<(usize, usize)> {
+    let (start, end) = bounds?;
+    let abs_row = term.screen_to_abs_row(row);
+    if abs_row < start.abs_row || abs_row > end.abs_row {
+        return None;
+    }
+    let c0 = if abs_row == start.abs_row {
+        start.col
+    } else {
+        0
+    };
+    let c1 = if abs_row == end.abs_row {
+        end.col
+    } else {
+        usize::MAX
+    };
+    (c0 <= c1).then_some((c0, c1))
+}
+
 fn render_row(
     canvas: &mut Canvas<'_>,
     batch: &mut GlyphBatch<'_>,
@@ -331,23 +360,8 @@ fn render_row(
     let term = ctx.term;
     let row_cells = term.visible_row(row);
     let col_limit = ctx.max_visible_cols.min(row_cells.len());
-    let selected_cols: Option<(usize, usize)> = ctx.selection_bounds.and_then(|(start, end)| {
-        let abs_row = term.screen_to_abs_row(row);
-        if abs_row < start.abs_row || abs_row > end.abs_row {
-            return None;
-        }
-        let c0 = if abs_row == start.abs_row {
-            start.col
-        } else {
-            0
-        };
-        let c1 = if abs_row == end.abs_row {
-            end.col
-        } else {
-            usize::MAX
-        };
-        (c0 <= c1).then_some((c0, c1))
-    });
+    let selected_cols = row_span_cols(ctx.selection_bounds, term, row);
+    let hovered_url_cols = row_span_cols(ctx.hovered_url_bounds, term, row);
     let is_col_selected =
         |col: usize| -> bool { selected_cols.is_some_and(|(c0, c1)| col >= c0 && col <= c1) };
     let row_end_col = if selected_cols.is_some() {
@@ -419,7 +433,9 @@ fn render_row(
         if cell.is_wide_spacer() {
             continue;
         }
-        let has_decor = cell.is_underline() || cell.is_undercurl() || cell.is_strikethrough();
+        let is_hovered_url = hovered_url_cols.is_some_and(|(s, e)| col >= s && col <= e);
+        let has_decor =
+            cell.is_underline() || cell.is_undercurl() || cell.is_strikethrough() || is_hovered_url;
         let has_glyph = !cell.is_hidden() && cell.ch != ' ' && cell.ch != '\0';
         if !has_glyph && !has_decor {
             continue;
@@ -507,7 +523,7 @@ fn render_row(
             let wave_h = ctx.stroke_px.saturating_mul(3);
             let base_y = py + ctx.cell_h.saturating_sub(wave_h);
             canvas.draw_undercurl(cell_x, base_y, span_w, ctx.stroke_px, ctx.stroke_px, fg);
-        } else if cell.is_underline() {
+        } else if cell.is_underline() || is_hovered_url {
             let ul_y = py + ctx.cell_h.saturating_sub(ctx.stroke_px + 1);
             canvas.fill_rect(cell_x, ul_y, span_w, ctx.stroke_px, fg);
         }
@@ -561,6 +577,7 @@ mod tests {
             padding_logical: 8,
             dirty,
             dirty_topbar: false,
+            hovered_url: None,
         }
     }
 
@@ -1020,6 +1037,150 @@ mod tests {
         assert!(
             top_cursor_px >= cell_w / 2 && bottom_cursor_px >= cell_w / 2,
             "unfocused hollow block cursor border must be preserved (top={top_cursor_px}, bottom={bottom_cursor_px})"
+        );
+    }
+
+    #[test]
+    fn hovered_url_paints_underline_strictly_on_target_columns_and_rows() {
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let cols = 12;
+        let rows = 4;
+        let width = cell_w * cols;
+        let height = cell_h * rows;
+
+        let fg = Rgb(0xE0, 0xE8, 0xFF);
+        let bg = Rgb(0x10, 0x12, 0x18);
+        let mut term = Terminal::with_config(cols, rows, fg, bg, 100);
+        term.cursor_visible = false;
+        // Row 0: plain text, Row 1: target single-row URL span at cols 2..=7, Row 2: plain text
+        feed(&mut term, b"ROW0TEXT\r\n  A.IO/X  \r\nROW2TEXT");
+
+        // Baseline render with hovered_url = None
+        let mut baseline = vec![0u8; width * height * 4];
+        {
+            let mut canvas = Canvas::new(&mut baseline, width, height);
+            let mut params = make_params(&term, DirtyState::all());
+            params.show_topbar = false;
+            params.padding_logical = 0;
+            render_frame(&mut canvas, &mut font, params);
+        }
+
+        // Render with hovered_url spanning row 1, cols 2..=7 (inclusive)
+        let mut hovered = vec![0u8; width * height * 4];
+        {
+            let mut canvas = Canvas::new(&mut hovered, width, height);
+            let mut params = make_params(&term, DirtyState::all());
+            params.show_topbar = false;
+            params.padding_logical = 0;
+            params.hovered_url = Some((
+                GridPoint { abs_row: 1, col: 2 },
+                GridPoint { abs_row: 1, col: 7 },
+            ));
+            render_frame(&mut canvas, &mut font, params);
+
+            let ul_y = cell_h + cell_h - 2;
+            // Target columns 2..=7 (6 cells) must have a continuous 1px underline in fg
+            assert_eq!(
+                count_color_in_rect(&canvas, cell_w * 2, ul_y, cell_w * 6, 1, fg),
+                cell_w * 6,
+                "hovered URL span must paint continuous underline across cols 2..=7"
+            );
+            // Adjacent columns on the same row (cols 0..2 and 8..12) must NOT be underlined
+            assert_eq!(
+                count_color_in_rect(&canvas, 0, ul_y, cell_w * 2, 1, fg),
+                0,
+                "columns left of hovered URL must remain untouched"
+            );
+            assert_eq!(
+                count_color_in_rect(&canvas, cell_w * 8, ul_y, cell_w * 4, 1, fg),
+                0,
+                "columns right of hovered URL must remain untouched"
+            );
+        }
+
+        // Verify exact pixel-level isolation: ONLY the underline strip on row 1 cols 2..=7 changed
+        let ul_y = cell_h + cell_h - 2;
+        let x_start = cell_w * 2;
+        let x_end = cell_w * 8;
+        for py in 0..height {
+            for px in 0..width {
+                let idx = (py * width + px) * 4;
+                let in_target_underline = py == ul_y && px >= x_start && px < x_end;
+                if !in_target_underline {
+                    assert_eq!(
+                        hovered[idx..idx + 4],
+                        baseline[idx..idx + 4],
+                        "unexpected pixel diff outside hovered URL underline at ({px}, {py})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hovered_url_multi_row_and_existing_undercurl_behavior() {
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let cols = 8;
+        let rows = 4;
+        let width = cell_w * cols;
+        let height = cell_h * rows;
+
+        let fg = Rgb(0xE0, 0xE8, 0xFF);
+        let bg = Rgb(0x10, 0x12, 0x18);
+        let mut term = Terminal::with_config(cols, rows, fg, bg, 100);
+        term.cursor_visible = false;
+        // Row 1 col 5 has SGR undercurl; row 1 cols 4..8 and row 2 cols 0..=2 are hovered
+        feed(&mut term, b"\r\n    A\x1b[4:3m \x1b[0mBC\r\nDEF");
+
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        params.hovered_url = Some((
+            GridPoint { abs_row: 1, col: 4 },
+            GridPoint { abs_row: 2, col: 2 },
+        ));
+        render_frame(&mut canvas, &mut font, params);
+
+        let row1_ul = cell_h + cell_h - 2;
+        let row2_ul = cell_h * 2 + cell_h - 2;
+        // Row 0 & Row 3 untouched
+        assert_eq!(count_non_bg_in_rect(&canvas, 0, 0, width, cell_h, bg), 0);
+        assert_eq!(
+            count_non_bg_in_rect(&canvas, 0, cell_h * 3, width, cell_h, bg),
+            0
+        );
+        // Row 1 cols 0..4 untouched, col 4 underlined, col 5 keeps undercurl (1px per col, not solid bar)
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, row1_ul, cell_w * 4, 1, fg),
+            0
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 4, row1_ul, cell_w, 1, fg),
+            cell_w
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 5, cell_h + cell_h - 3, cell_w, 3, fg),
+            cell_w,
+            "existing undercurl cell must not be overwritten with a straight underline"
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 6, row1_ul, cell_w * 2, 1, fg),
+            cell_w * 2
+        );
+        // Row 2 cols 0..=2 underlined, cols 3..8 untouched
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, row2_ul, cell_w * 3, 1, fg),
+            cell_w * 3
+        );
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 3, row2_ul, cell_w * 5, 1, fg),
+            0
         );
     }
 }

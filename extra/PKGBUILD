@@ -1,6 +1,6 @@
 # Maintainer: ungaro <aleungaro@gmail.com>
 pkgname=niri-term
-pkgver=1.12.1
+pkgver=1.13.0
 pkgrel=1
 pkgdesc='Minimal, lightweight native Wayland terminal emulator tailored for niri'
 arch=('x86_64' 'aarch64')
@@ -19,7 +19,8 @@ optdepends=(
 )
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('7c76976326294f492465fed03818c256003f79060b1f505413c4137bce5d4a50')
+# Temporarily SKIP until v1.13.0 tag is pushed; pin exact v1.13.0.tar.gz SHA-256 post-tag.
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"

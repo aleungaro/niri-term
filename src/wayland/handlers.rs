@@ -51,7 +51,7 @@ use crate::input::{MouseButton, MouseEventKind, encode_mouse_event};
 use crate::term::MouseMode;
 
 use super::clipboard_state::CLIPBOARD_MIMES;
-use super::pointer_state::SelectionEnd;
+use super::pointer_state::{SelectionBegin, SelectionEnd};
 use super::{App, MAX_LOGICAL_DIM, MAX_SCALE_FACTOR};
 
 fn map_wayland_button(button: u32) -> Option<MouseButton> {
@@ -189,6 +189,7 @@ impl App {
         self.focused = false;
         self.last_serial = 0;
         self.modifiers = Modifiers::default();
+        self.refresh_hovered_url();
         self.dirty = true;
     }
 
@@ -206,6 +207,7 @@ impl App {
         self.pointer_state.current_shape = None;
         self.pointer_state.clear_topbar_click();
         self.pointer_state.cancel_drag();
+        self.refresh_hovered_url();
         if self.pointer_state.close_button_state() != prev_close {
             self.dirty_topbar = true;
             self.dirty = true;
@@ -317,8 +319,11 @@ impl KeyboardHandler for App {
                 self.write_pty(b"\x1b[O");
             }
             self.focused = false;
+            self.modifiers = Modifiers::default();
             let prev_close = self.pointer_state.close_button_state();
             self.pointer_state.cancel_drag();
+            self.refresh_hovered_url();
+            self.update_cursor_shape(false);
             if self.pointer_state.close_button_state() != prev_close {
                 self.dirty_topbar = true;
             }
@@ -372,7 +377,11 @@ impl KeyboardHandler for App {
         _layout: u32,
     ) {
         let shift_changed = self.modifiers.shift != modifiers.shift;
+        let ctrl_changed = self.modifiers.ctrl != modifiers.ctrl;
         self.modifiers = modifiers;
+        if ctrl_changed || shift_changed {
+            self.refresh_hovered_url();
+        }
         if shift_changed {
             self.update_cursor_shape(false);
         }
@@ -409,6 +418,9 @@ impl PointerHandler for App {
                         self.dirty_topbar = true;
                         self.dirty = true;
                     }
+                    if self.modifiers.ctrl || self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                     self.update_cursor_shape(true);
                 }
                 PointerEventKind::Leave { .. } => {
@@ -416,6 +428,8 @@ impl PointerHandler for App {
                     self.pointer_state.enter_serial = None;
                     self.pointer_state.current_shape = None;
                     self.pointer_state.last_reported_cell = None;
+                    self.pointer_state.url_click_target = None;
+                    self.refresh_hovered_url();
                     if self.pointer_state.clear_close_button_state() {
                         self.dirty_topbar = true;
                         self.dirty = true;
@@ -495,6 +509,13 @@ impl PointerHandler for App {
                     }
 
                     self.pointer_state.clear_topbar_click();
+                    if button == BTN_LEFT && self.modifiers.ctrl {
+                        self.refresh_hovered_url();
+                        if let Some(ref detected) = self.hovered_url {
+                            self.pointer_state.url_click_target = Some(detected.url.clone());
+                            continue;
+                        }
+                    }
                     let mouse_active =
                         self.term.mouse_mode != MouseMode::None && !self.modifiers.shift;
                     if mouse_active {
@@ -515,10 +536,9 @@ impl PointerHandler for App {
                         }
                     } else if button == BTN_LEFT {
                         let (col, row) = self.pointer_grid_cell();
-                        let word_selected =
-                            self.pointer_state.begin_selection(&mut self.term, col, row);
+                        let begin = self.pointer_state.begin_selection(&mut self.term, col, row);
                         self.dirty = true;
-                        if word_selected {
+                        if matches!(begin, SelectionBegin::Word | SelectionBegin::Line) {
                             if let Some(text) = self.term.selected_text() {
                                 self.clipboard
                                     .copy_primary(text, &self.qh, &self.conn, serial);
@@ -537,8 +557,13 @@ impl PointerHandler for App {
                         self.dirty_topbar = true;
                         self.dirty = true;
                     }
+                    if self.modifiers.ctrl || self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                     self.update_cursor_shape(false);
-                    if self.pointer_state.close_button_pressed {
+                    if self.pointer_state.close_button_pressed
+                        || self.pointer_state.url_click_target.is_some()
+                    {
                         continue;
                     }
                     if self.pointer_state.is_selecting() {
@@ -593,6 +618,15 @@ impl PointerHandler for App {
                     }
                     if self.pointer_state.consume_topbar_button_release(button) {
                         continue;
+                    }
+                    if button == BTN_LEFT {
+                        if let Some(target) = self.pointer_state.url_click_target.take() {
+                            self.refresh_hovered_url();
+                            if self.hovered_url.as_ref().is_some_and(|h| h.url == target) {
+                                self.open_url_safely(&target);
+                            }
+                            continue;
+                        }
                     }
                     if button == BTN_LEFT && self.pointer_state.is_selecting() {
                         match self.pointer_state.end_selection(&mut self.term) {

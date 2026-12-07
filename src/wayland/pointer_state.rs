@@ -36,6 +36,17 @@ pub struct ScrollDelta {
     pub smooth_lines: isize,
 }
 
+/// Result of starting a local mouse selection on left-button press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionBegin {
+    /// Single click starting a drag selection.
+    Drag,
+    /// Double click selecting a contiguous word.
+    Word,
+    /// Triple click selecting the full logical (soft-wrapped) line.
+    Line,
+}
+
 /// Result of ending a local mouse drag selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionEnd {
@@ -61,8 +72,10 @@ pub struct PointerState {
     pub last_reported_cell: Option<(usize, usize)>,
     pub close_button_hovered: bool,
     pub close_button_pressed: bool,
+    pub url_click_target: Option<String>,
     topbar_pressed_mask: u8,
     selecting: bool,
+    click_count: u8,
     last_click: Option<(Instant, usize, usize)>,
     last_topbar_click: Option<Instant>,
     scroll_px_accum: f64,
@@ -90,6 +103,7 @@ impl PointerState {
         self.close_button_hovered = false;
         self.close_button_pressed = false;
         self.topbar_pressed_mask = 0;
+        self.url_click_target = None;
     }
 
     /// Returns the rendered close button state derived from hover/press flags.
@@ -251,27 +265,49 @@ impl PointerState {
         (col, row)
     }
 
-    /// Starts a drag selection or selects the word on double-click.
-    /// Returns `true` if a double-click word selection completed immediately.
-    pub fn begin_selection(&mut self, term: &mut Terminal, col: usize, screen_row: usize) -> bool {
-        let now = Instant::now();
+    /// Starts a drag selection, selects the word on double-click, or selects the full logical
+    /// line on triple-click.
+    pub fn begin_selection(
+        &mut self,
+        term: &mut Terminal,
+        col: usize,
+        screen_row: usize,
+    ) -> SelectionBegin {
+        self.begin_selection_at(term, col, screen_row, Instant::now())
+    }
+
+    pub(crate) fn begin_selection_at(
+        &mut self,
+        term: &mut Terminal,
+        col: usize,
+        screen_row: usize,
+        now: Instant,
+    ) -> SelectionBegin {
         let abs_row = term.screen_to_abs_row(screen_row);
         if let Some((prev_time, prev_col, prev_abs_row)) = self.last_click {
-            if prev_col == col
-                && prev_abs_row == abs_row
-                && now.saturating_duration_since(prev_time) <= Duration::from_millis(DOUBLE_CLICK_MS)
-            {
-                term.select_word_at(screen_row, col);
-                self.selecting = false;
-                self.last_click = None;
-                return true;
+            if now.saturating_duration_since(prev_time) <= Duration::from_millis(DOUBLE_CLICK_MS) {
+                if self.click_count == 1 && prev_col == col && prev_abs_row == abs_row {
+                    self.click_count = 2;
+                    term.select_word_at(screen_row, col);
+                    self.selecting = false;
+                    self.last_click = Some((now, col, abs_row));
+                    return SelectionBegin::Word;
+                }
+                if self.click_count == 2 && prev_abs_row == abs_row {
+                    self.click_count = 3;
+                    let _ = term.select_line_at(screen_row);
+                    self.selecting = false;
+                    self.last_click = None;
+                    return SelectionBegin::Line;
+                }
             }
         }
 
+        self.click_count = 1;
         self.last_click = Some((now, col, abs_row));
         term.set_selection(Some(Selection::new(GridPoint { abs_row, col })));
         self.selecting = true;
-        false
+        SelectionBegin::Drag
     }
 
     pub fn update_selection(&self, term: &mut Terminal, col: usize, screen_row: usize) -> bool {
@@ -489,26 +525,98 @@ mod tests {
 
         let mut ptr = PointerState::default();
         // Click on 'c' at (col=6, screen_row=1) when display_offset=0 (abs_row=2).
-        assert!(!ptr.begin_selection(&mut term, 6, 1));
+        assert_eq!(ptr.begin_selection(&mut term, 6, 1), SelectionBegin::Drag);
         assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
         assert!(term.selection.is_none());
 
         // Scroll up 1 line: screen_row=1 is now abs_row=1 ("second b line"), NOT abs_row=2!
         assert!(term.scroll_display(1));
-        assert!(!ptr.begin_selection(&mut term, 6, 1));
+        assert_eq!(ptr.begin_selection(&mut term, 6, 1), SelectionBegin::Drag);
         // Must NOT trigger false double-click word selection.
         assert!(term.selection.is_some_and(|s| s.is_empty()));
         assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
         assert!(term.selection.is_none());
 
         // Now double-click the 1-char token 'b' at (col=7, screen_row=1) without scrolling between clicks.
-        assert!(!ptr.begin_selection(&mut term, 7, 1));
+        assert_eq!(ptr.begin_selection(&mut term, 7, 1), SelectionBegin::Drag);
         assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
-        assert!(ptr.begin_selection(&mut term, 7, 1));
+        assert_eq!(ptr.begin_selection(&mut term, 7, 1), SelectionBegin::Word);
         assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
         assert_eq!(term.selected_text().as_deref(), Some("b"));
         assert!(term.is_screen_cell_selected(1, 7));
         assert!(!term.is_screen_cell_selected(1, 6));
+    }
+
+    #[test]
+    fn triple_click_selects_logical_line_tolerates_jitter_and_resets_on_fourth_click() {
+        let mut term = Terminal::new(10, 4);
+        let mut parser = vte::Parser::new();
+        // Soft-wrapped logical line across rows 0 and 1 ("abcdefghij" + "klmno"), then a separate row 2.
+        parser.advance(&mut term, b"abcdefghijklmno\r\nsecond line");
+
+        let mut ptr = PointerState::default();
+        let t0 = Instant::now();
+
+        // Click 1 -> Drag
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 2, 0, t0),
+            SelectionBegin::Drag
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
+
+        // Click 2 at same cell within threshold -> Word
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 2, 0, t0 + Duration::from_millis(120)),
+            SelectionBegin::Word
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
+
+        // Click 3 on same row with horizontal jitter (col 6 instead of col 2) -> full logical Line
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 6, 0, t0 + Duration::from_millis(240)),
+            SelectionBegin::Line
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
+        assert_eq!(term.selected_text().as_deref(), Some("abcdefghijklmno"));
+
+        // Click 4 immediately after triple-click resets cleanly back to Drag.
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 6, 0, t0 + Duration::from_millis(300)),
+            SelectionBegin::Drag
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
+
+        // Exceeding DOUBLE_CLICK_MS between click 2 and click 3 resets to Drag instead of Line.
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 1, 2, t0 + Duration::from_millis(900)),
+            SelectionBegin::Drag
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 1, 2, t0 + Duration::from_millis(1000)),
+            SelectionBegin::Word
+        );
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 3, 2, t0 + Duration::from_millis(1500)),
+            SelectionBegin::Drag
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
+
+        // Clicking a different row on click 3 does not triple-click.
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 1, 2, t0 + Duration::from_millis(2000)),
+            SelectionBegin::Drag
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 1, 2, t0 + Duration::from_millis(2100)),
+            SelectionBegin::Word
+        );
+        assert_eq!(
+            ptr.begin_selection_at(&mut term, 1, 0, t0 + Duration::from_millis(2200)),
+            SelectionBegin::Drag
+        );
+        assert_eq!(ptr.end_selection(&mut term), SelectionEnd::Cleared);
     }
 
     #[test]
@@ -518,11 +626,13 @@ mod tests {
         parser.advance(&mut term, b"hello world");
 
         let mut ptr = PointerState::default();
-        assert!(!ptr.begin_selection(&mut term, 0, 0));
+        ptr.url_click_target = Some("https://example.com".to_string());
+        assert_eq!(ptr.begin_selection(&mut term, 0, 0), SelectionBegin::Drag);
         assert!(ptr.update_selection(&mut term, 4, 0));
         assert_eq!(term.selected_text().as_deref(), Some("hello"));
 
         ptr.cancel_drag();
+        assert!(ptr.url_click_target.is_none());
         assert!(!ptr.update_selection(&mut term, 10, 0));
         assert_eq!(ptr.end_selection(&mut term), SelectionEnd::None);
         assert_eq!(term.selected_text().as_deref(), Some("hello"));

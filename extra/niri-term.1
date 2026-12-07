@@ -1,4 +1,4 @@
-.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.12.1" "User Commands"
+.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.13.0" "User Commands"
 .SH NAME
 niri-term \- minimal native Wayland terminal emulator tailored for niri
 .SH SYNOPSIS
@@ -122,8 +122,11 @@ Scroll history up or down by three lines in a plain primary shell (forwarded as 
 .BR Shift+Home " / " Shift+End
 Jump to oldest scrollback line or live bottom in a plain primary shell (forwarded as CSI-modified keys on the alternate screen or when a TUI enables Kitty keyboard / \fBmodifyOtherKeys\fR).
 .TP
-.BR "Left Drag" " / " "Double Click"
-Select text or word (hold \fBShift\fR inside mouse-reporting TUI apps).
+.BR "Left Drag" " / " "Double Click" " / " "Triple Click"
+Select text, select a contiguous word, or select the full logical (soft-wrapped) line and auto-copy to Wayland primary selection (hold \fBShift\fR inside mouse-reporting TUI apps).
+.TP
+.BR Ctrl+Hover " / " Ctrl+Click
+Highlight clickable \fBOSC 8\fR hyperlinks and plain-text \fBhttp://\fR / \fBhttps://\fR URLs with an underline and pointer cursor, and open the link safely on release via \fBxdg-open\fR (drag off before release to cancel).
 .TP
 .B Top Bar Interactions
 Click the right-aligned \fB\[mu]\fR close button to close the window (drag off before

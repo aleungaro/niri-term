@@ -486,20 +486,40 @@ impl Terminal {
         self.clean_reset = false;
         let blank = self.blank_cell();
         let count = n.min(self.cols - cx);
-        let row = self.row_cells_mut(cy);
-        let len = row.len();
-        if row[cx].is_wide_spacer() {
-            if cx > 0 && row[cx - 1].is_wide() {
-                row[cx - 1] = blank;
+        let (cleared_prev_wide, cleared_cx_spacer, cleared_last_wide) = {
+            let row = self.row_cells_mut(cy);
+            let len = row.len();
+            let mut cleared_prev = false;
+            let mut cleared_cx = false;
+            if row[cx].is_wide_spacer() {
+                cleared_cx = true;
+                if cx > 0 && row[cx - 1].is_wide() {
+                    row[cx - 1] = blank;
+                    cleared_prev = true;
+                }
+                row[cx] = blank;
             }
-            row[cx] = blank;
-        }
-        if cx + count < len {
-            row.copy_within(cx..(len - count), cx + count);
-        }
-        row[cx..(cx + count)].fill(blank);
-        if len > 0 && row[len - 1].is_wide() {
-            row[len - 1] = blank;
+            if cx + count < len {
+                row.copy_within(cx..(len - count), cx + count);
+            }
+            row[cx..(cx + count)].fill(blank);
+            let mut cleared_last = false;
+            if len > 0 && row[len - 1].is_wide() {
+                row[len - 1] = blank;
+                cleared_last = true;
+            }
+            (cleared_prev, cleared_cx, cleared_last)
+        };
+        let abs_row = self.scrollback.len() + cy;
+        if self.hyperlink_max_row_plus_one > abs_row {
+            self.shift_hyperlinks_right_in_row(
+                abs_row,
+                cx,
+                count,
+                cleared_prev_wide,
+                cleared_cx_spacer,
+                cleared_last_wide,
+            );
         }
         self.mark_live_row_dirty(cy);
     }
@@ -520,6 +540,14 @@ impl Terminal {
             return;
         }
 
+        let prev_abs = self.scrollback.len() + prev_row;
+        let existing_url = if self.hyperlink_max_row_plus_one > prev_abs {
+            self.hyperlink_id_at(prev_abs, prev_col)
+                .and_then(|id| self.hyperlinks.get(&id).cloned())
+        } else {
+            None
+        };
+
         if prev_col + 1 < self.cols {
             self.clean_reset = false;
             if self.insert_mode && prev_col + 2 < self.cols {
@@ -538,6 +566,16 @@ impl Terminal {
                 bg: lead_cell.bg,
                 flags: spacer_flags,
             };
+            if let Some(url) = existing_url {
+                if self.hyperlink_max_row_plus_one > prev_abs {
+                    self.clear_hyperlink_range(prev_abs, prev_col, prev_col + 1);
+                }
+                if let Some(id) = self.intern_hyperlink(&url) {
+                    self.record_hyperlink_span(prev_abs, prev_col, prev_col + 1, id);
+                }
+            } else if self.hyperlink_max_row_plus_one > prev_abs {
+                self.clear_hyperlink_range(prev_abs, prev_col + 1, prev_col + 1);
+            }
             self.mark_live_row_dirty(prev_row);
             if prev_col + 2 < self.cols {
                 self.cursor_x = prev_col + 2;
@@ -552,6 +590,9 @@ impl Terminal {
             let mut wrap_blank = self.blank_cell();
             wrap_blank.flags |= CELL_WIDE_SPACER | CELL_WRAP;
             self.row_cells_mut(prev_row)[prev_col] = wrap_blank;
+            if self.hyperlink_max_row_plus_one > prev_abs {
+                self.clear_hyperlink_range(prev_abs, prev_col, prev_col);
+            }
             self.mark_live_row_dirty(prev_row);
 
             let base = self.grapheme.base;
@@ -580,6 +621,17 @@ impl Terminal {
                 bg: lead_cell.bg,
                 flags: spacer_flags,
             };
+            let next_abs = self.scrollback.len() + next_row;
+            if let Some(url) = existing_url {
+                if self.hyperlink_max_row_plus_one > next_abs {
+                    self.clear_hyperlink_range(next_abs, 0, 1);
+                }
+                if let Some(id) = self.intern_hyperlink(&url) {
+                    self.record_hyperlink_span(next_abs, 0, 1, id);
+                }
+            } else if self.hyperlink_max_row_plus_one > next_abs {
+                self.clear_hyperlink_range(next_abs, 0, 1);
+            }
             self.mark_live_row_dirty(next_row);
             if self.cols > 2 {
                 self.cursor_x = 2;
@@ -616,10 +668,21 @@ impl Terminal {
         }
         self.clean_reset = false;
         let blank = self.blank_cell();
-        let row = self.row_cells_mut(prev_row);
-        row[prev_col].flags &= !CELL_WIDE;
-        if prev_col + 1 < row.len() && row[prev_col + 1].is_wide_spacer() {
-            row[prev_col + 1] = blank;
+        let cleared_spacer = {
+            let row = self.row_cells_mut(prev_row);
+            row[prev_col].flags &= !CELL_WIDE;
+            if prev_col + 1 < row.len() && row[prev_col + 1].is_wide_spacer() {
+                row[prev_col + 1] = blank;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared_spacer {
+            let prev_abs = self.scrollback.len() + prev_row;
+            if self.hyperlink_max_row_plus_one > prev_abs {
+                self.clear_hyperlink_range(prev_abs, prev_col + 1, prev_col + 1);
+            }
         }
         self.cursor_x = (prev_col + 1).min(self.cols - 1);
         self.wrap_next = false;
@@ -668,8 +731,12 @@ impl Terminal {
                 flags: base_flags,
             };
             if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
-                self.clear_wide_overlap_at_cold(row_off, cx, old_flags);
+                self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
             }
+        }
+        let abs_row = self.scrollback.len() + cy;
+        if self.hyperlink_max_row_plus_one > abs_row {
+            self.clear_hyperlink_cell_cold(abs_row, cx);
         }
         self.mark_live_row_dirty(cy);
 
@@ -811,6 +878,10 @@ impl Terminal {
                             | CELL_WRAP,
                     };
                 }
+                let wrap_abs = self.scrollback.len() + wrap_y;
+                if self.hyperlink_max_row_plus_one > wrap_abs {
+                    self.clear_hyperlink_range(wrap_abs, last_col, last_col);
+                }
                 self.mark_live_row_dirty(wrap_y);
                 self.cursor_x = 0;
                 self.linefeed();
@@ -880,6 +951,14 @@ impl Terminal {
             }
         }
 
+        let abs_row = self.scrollback.len() + cy;
+        let span_end = cx + (actual_width as usize) - 1;
+        if let Some(id) = self.active_hyperlink {
+            self.record_hyperlink_span(abs_row, cx, span_end, id);
+        } else if self.hyperlink_max_row_plus_one > abs_row {
+            self.clear_hyperlink_range(abs_row, cx, span_end);
+        }
+
         self.grapheme = GraphemeState {
             base: ch,
             row: cy as u16,
@@ -889,6 +968,62 @@ impl Terminal {
             ri_open,
             valid: true,
         };
+    }
+
+    fn handle_osc_8(&mut self, params: &[&[u8]]) {
+        self.clean_reset = false;
+        if params.len() < 3 {
+            if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
+                self.hyperlinks.clear();
+            }
+            return;
+        }
+
+        if params.len() == 3 {
+            let uri_bytes = params[2];
+            if uri_bytes.is_empty() {
+                if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
+                    self.hyperlinks.clear();
+                }
+                return;
+            }
+            self.active_hyperlink = std::str::from_utf8(uri_bytes)
+                .ok()
+                .and_then(|uri| self.intern_hyperlink(uri));
+            if self.active_hyperlink.is_none() && self.hyperlink_spans.is_empty() {
+                self.hyperlinks.clear();
+            }
+            return;
+        }
+
+        // Rejoin URI parts when the URI itself contains `;` delimiters.
+        let mut total_len = params.len() - 3;
+        for part in &params[2..] {
+            total_len = total_len.saturating_add(part.len());
+            if total_len > crate::url::MAX_URL_BYTES {
+                if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
+                    self.hyperlinks.clear();
+                }
+                return;
+            }
+        }
+        let mut joined = String::with_capacity(total_len);
+        for (idx, part) in params[2..].iter().enumerate() {
+            if idx > 0 {
+                joined.push(';');
+            }
+            let Ok(seg) = std::str::from_utf8(part) else {
+                if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
+                    self.hyperlinks.clear();
+                }
+                return;
+            };
+            joined.push_str(seg);
+        }
+        self.active_hyperlink = self.intern_hyperlink(&joined);
+        if self.active_hyperlink.is_none() && self.hyperlink_spans.is_empty() {
+            self.hyperlinks.clear();
+        }
     }
 
     fn handle_osc_52(&mut self, params: &[&[u8]]) {
@@ -935,6 +1070,7 @@ impl Perform for Terminal {
             && !self.insert_mode
             && !self.active_charset_is_dec_graphics()
             && !self.grapheme.zwj_pending
+            && self.active_hyperlink.is_none()
         {
             self.print_ascii_fast(ch);
             return;
@@ -1106,6 +1242,7 @@ impl Perform for Terminal {
                     }
                 }
             }
+            b"8" => self.handle_osc_8(params),
             b"52" => self.handle_osc_52(params),
             _ => {}
         }
@@ -1436,6 +1573,7 @@ impl Perform for Terminal {
                 }
                 self.clean_reset = false;
                 let blank = self.blank_cell();
+                let hist_len = self.scrollback.len();
                 match mode {
                     0 => {
                         let cy = self.cursor_y;
@@ -1443,12 +1581,22 @@ impl Perform for Terminal {
                         if cy == 0 && cx == 0 {
                             self.grid_top = 0;
                             self.cells.fill(blank);
+                            self.clear_hyperlink_rows(hist_len, hist_len + self.rows - 1);
                             self.mark_all_dirty();
                         } else {
                             self.clear_wide_overlap_at(cy, cx);
                             self.row_cells_mut(cy)[cx..].fill(blank);
                             for r in (cy + 1)..self.rows {
                                 self.row_cells_mut(r).fill(blank);
+                            }
+                            if self.hyperlink_max_row_plus_one > hist_len + cy {
+                                self.clear_hyperlink_range(hist_len + cy, cx, self.cols - 1);
+                                if cy + 1 < self.rows {
+                                    self.clear_hyperlink_rows(
+                                        hist_len + cy + 1,
+                                        hist_len + self.rows - 1,
+                                    );
+                                }
                             }
                             for r in cy..self.rows {
                                 self.mark_live_row_dirty(r);
@@ -1463,6 +1611,12 @@ impl Perform for Terminal {
                             self.row_cells_mut(r).fill(blank);
                         }
                         self.row_cells_mut(cy)[..=cx].fill(blank);
+                        if self.hyperlink_max_row_plus_one > hist_len {
+                            if cy > 0 {
+                                self.clear_hyperlink_rows(hist_len, hist_len + cy - 1);
+                            }
+                            self.clear_hyperlink_range(hist_len + cy, 0, cx);
+                        }
                         for r in 0..=cy {
                             self.mark_live_row_dirty(r);
                         }
@@ -1470,6 +1624,7 @@ impl Perform for Terminal {
                     2 => {
                         self.grid_top = 0;
                         self.cells.fill(blank);
+                        self.clear_hyperlink_rows(hist_len, hist_len + self.rows - 1);
                         self.mark_all_dirty();
                     }
                     3 => self.clear_scrollback(),
@@ -1503,6 +1658,15 @@ impl Perform for Terminal {
                     2 => row.fill(blank),
                     _ => {}
                 }
+                let abs_row = self.scrollback.len() + cy;
+                if self.hyperlink_max_row_plus_one > abs_row {
+                    match mode {
+                        0 => self.clear_hyperlink_range(abs_row, cx, self.cols - 1),
+                        1 => self.clear_hyperlink_range(abs_row, 0, cx),
+                        2 => self.clear_hyperlink_rows(abs_row, abs_row),
+                        _ => {}
+                    }
+                }
                 self.mark_live_row_dirty(cy);
             }
             'X' => {
@@ -1522,6 +1686,12 @@ impl Perform for Terminal {
                 }
                 let row = self.row_cells_mut(cy);
                 row[cx..end].fill(blank);
+                if end > cx {
+                    let abs_row = self.scrollback.len() + cy;
+                    if self.hyperlink_max_row_plus_one > abs_row {
+                        self.clear_hyperlink_range(abs_row, cx, end - 1);
+                    }
+                }
                 self.mark_live_row_dirty(cy);
             }
             'P' => {
@@ -1535,22 +1705,39 @@ impl Perform for Terminal {
                 self.clean_reset = false;
                 let blank = self.blank_cell();
                 let count = n.min(self.cols - cx);
-                let row = self.row_cells_mut(cy);
-                let len = row.len();
-                if cx > 0 && row[cx].is_wide_spacer() && row[cx - 1].is_wide() {
-                    row[cx - 1] = blank;
-                }
-                if cx + count < len && row[cx + count].is_wide_spacer() {
-                    row[cx + count] = blank;
-                }
-                if cx + count < len {
-                    if len >= 2 && row[len - 1].is_wide_spacer() && !row[len - 2].is_wide() {
-                        row[len - 1] = blank;
+                let (cleared_prev_wide, cleared_next_wide) = {
+                    let row = self.row_cells_mut(cy);
+                    let len = row.len();
+                    let mut cleared_prev = false;
+                    if cx > 0 && row[cx].is_wide_spacer() && row[cx - 1].is_wide() {
+                        row[cx - 1] = blank;
+                        cleared_prev = true;
                     }
-                    row[len - 1].flags &= !CELL_WRAP;
-                    row.copy_within((cx + count)..len, cx);
+                    let mut cleared_next = false;
+                    if cx + count < len && row[cx + count].is_wide_spacer() {
+                        row[cx + count] = blank;
+                        cleared_next = true;
+                    }
+                    if cx + count < len {
+                        if len >= 2 && row[len - 1].is_wide_spacer() && !row[len - 2].is_wide() {
+                            row[len - 1] = blank;
+                        }
+                        row[len - 1].flags &= !CELL_WRAP;
+                        row.copy_within((cx + count)..len, cx);
+                    }
+                    row[(len - count)..len].fill(blank);
+                    (cleared_prev, cleared_next)
+                };
+                let abs_row = self.scrollback.len() + cy;
+                if self.hyperlink_max_row_plus_one > abs_row {
+                    self.shift_hyperlinks_left_in_row(
+                        abs_row,
+                        cx,
+                        count,
+                        cleared_prev_wide,
+                        cleared_next_wide,
+                    );
                 }
-                row[(len - count)..len].fill(blank);
                 self.mark_live_row_dirty(cy);
             }
             '@' => {

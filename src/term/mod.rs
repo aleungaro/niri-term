@@ -6,7 +6,7 @@ mod parser;
 mod tests;
 pub mod unicode;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::clipboard::Selection;
 use color::{ANSI_16, DEFAULT_BG, DEFAULT_FG, Rgb};
@@ -22,6 +22,21 @@ pub const MAX_SCROLLBACK_LINES: usize = 100_000;
 
 /// Hard upper bound on total cells retained in scrollback (~96 MiB at 12 B/Cell).
 pub const MAX_SCROLLBACK_CELLS: usize = 8 * 1024 * 1024;
+
+/// Maximum distinct `OSC 8` hyperlink URLs retained per screen buffer.
+pub(crate) const MAX_HYPERLINKS: usize = 512;
+
+/// Maximum `OSC 8` hyperlink cell spans retained per screen buffer.
+pub(crate) const MAX_HYPERLINK_SPANS: usize = 4096;
+
+/// Sparse cell span carrying an `OSC 8` hyperlink ID (keeps `size_of::<Cell>() == 12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HyperlinkSpan {
+    pub abs_row: usize,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub id: u32,
+}
 
 /// Number of `u64` words needed to store inline tab-stop bits across `MAX_COLS` columns.
 pub(crate) const TAB_STOP_WORDS: usize = MAX_COLS / 64;
@@ -341,6 +356,9 @@ struct SavedScreen {
     saved_cursor: SavedCursor,
     kitty_kbd_stack: [u8; KITTY_KBD_STACK_CAP],
     kitty_kbd_len: u8,
+    active_hyperlink: Option<u32>,
+    hyperlinks: HashMap<u32, String>,
+    hyperlink_spans: Vec<HyperlinkSpan>,
 }
 
 /// Core 2D character grid, compact scrollback ring buffer, selection, and cursor state.
@@ -401,6 +419,11 @@ pub struct Terminal {
     pub(crate) kitty_kbd_len: u8,
     pub(crate) modify_other_keys: u8,
     pub(crate) grapheme: GraphemeState,
+    pub(crate) active_hyperlink: Option<u32>,
+    pub(crate) next_hyperlink_id: u32,
+    pub(crate) hyperlinks: HashMap<u32, String>,
+    pub(crate) hyperlink_spans: Vec<HyperlinkSpan>,
+    pub(crate) hyperlink_max_row_plus_one: usize,
     dirty_rows: [u64; 4],
     all_dirty: bool,
     alt_screen: Option<SavedScreen>,
@@ -497,6 +520,11 @@ impl Terminal {
             kitty_kbd_len: 0,
             modify_other_keys: 0,
             grapheme: GraphemeState::invalid(),
+            active_hyperlink: None,
+            next_hyperlink_id: 1,
+            hyperlinks: HashMap::new(),
+            hyperlink_spans: Vec::new(),
+            hyperlink_max_row_plus_one: 0,
             dirty_rows: [0; 4],
             all_dirty: true,
             alt_screen: None,
@@ -753,6 +781,12 @@ impl Terminal {
         self.kitty_kbd_len = 0;
         self.modify_other_keys = 0;
         self.grapheme.invalidate();
+        self.active_hyperlink = None;
+        self.hyperlinks.clear();
+        self.hyperlinks.shrink_to_fit();
+        self.hyperlink_spans.clear();
+        self.hyperlink_spans.shrink_to_fit();
+        self.hyperlink_max_row_plus_one = 0;
         self.dirty_rows = [0; 4];
         self.clean_reset = true;
         self.mark_all_dirty();
@@ -795,6 +829,9 @@ impl Terminal {
         self.sync_update = false;
         self.grapheme_clustering = true;
         self.grapheme.invalidate();
+        if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
+            self.hyperlinks.clear();
+        }
         self.mark_live_row_dirty(self.cursor_y);
     }
 
@@ -950,24 +987,37 @@ impl Terminal {
     #[inline(never)]
     pub(crate) fn clear_wide_overlap_at_cold(
         &mut self,
+        live_row: usize,
         row_off: usize,
         col: usize,
         old_flags: u16,
     ) {
         let blank = self.blank_cell();
-        let Some(row_slice) = self.cells.get_mut(row_off..row_off + self.cols) else {
-            return;
+        let cleared_col = {
+            let Some(row_slice) = self.cells.get_mut(row_off..row_off + self.cols) else {
+                return;
+            };
+            if (old_flags & CELL_WIDE) != 0
+                && col + 1 < row_slice.len()
+                && row_slice[col + 1].is_wide_spacer()
+            {
+                row_slice[col + 1] = blank;
+                Some(col + 1)
+            } else if (old_flags & CELL_WIDE_SPACER) != 0
+                && col > 0
+                && row_slice[col - 1].is_wide()
+            {
+                row_slice[col - 1] = blank;
+                Some(col - 1)
+            } else {
+                None
+            }
         };
-        if (old_flags & CELL_WIDE) != 0
-            && col + 1 < row_slice.len()
-            && row_slice[col + 1].is_wide_spacer()
-        {
-            row_slice[col + 1] = blank;
-        } else if (old_flags & CELL_WIDE_SPACER) != 0
-            && col > 0
-            && row_slice[col - 1].is_wide()
-        {
-            row_slice[col - 1] = blank;
+        if let Some(partner_col) = cleared_col {
+            let abs_row = self.scrollback.len() + live_row;
+            if self.hyperlink_max_row_plus_one > abs_row {
+                self.clear_hyperlink_range(abs_row, partner_col, partner_col);
+            }
         }
     }
 
@@ -981,7 +1031,7 @@ impl Terminal {
         if let Some(cell) = self.cells.get(row_off + col) {
             let old_flags = cell.flags;
             if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
-                self.clear_wide_overlap_at_cold(row_off, col, old_flags);
+                self.clear_wide_overlap_at_cold(row, row_off, col, old_flags);
             }
         }
     }
@@ -1007,15 +1057,27 @@ impl Terminal {
         };
 
         if !self.is_alt_screen() && row_offset > 0 {
-            for r in 0..row_offset.min(self.rows) {
-                self.push_grid_row_to_scrollback(r);
+            if self.max_scrollback > 0 {
+                for r in 0..row_offset.min(self.rows) {
+                    self.push_grid_row_to_scrollback(r);
+                }
+            } else {
+                self.shift_hyperlinks_after_eviction(0, row_offset.min(self.rows));
             }
+        } else if self.is_alt_screen() && row_offset > 0 {
+            let hist_len = self.scrollback.len();
+            self.shift_hyperlinks_scroll_up(
+                hist_len,
+                hist_len + self.rows.saturating_sub(1),
+                row_offset.min(self.rows),
+            );
         }
 
         let mut new_cells = vec![empty; cell_count];
         let copy_rows = (self.rows.saturating_sub(row_offset)).min(new_rows);
         let copy_cols = self.cols.min(new_cols);
 
+        let hist_len = self.scrollback.len();
         for r in 0..copy_rows {
             let src_row = self.row_cells(r + row_offset);
             let dst = r * new_cols;
@@ -1023,6 +1085,10 @@ impl Terminal {
             // Avoid leaving an orphaned wide lead cell at the clipped right edge.
             if copy_cols < old_cols && copy_cols > 0 && new_cells[dst + copy_cols - 1].is_wide() {
                 new_cells[dst + copy_cols - 1] = empty;
+                let abs_row = hist_len + r;
+                if self.hyperlink_max_row_plus_one > abs_row {
+                    self.clear_hyperlink_range(abs_row, copy_cols - 1, copy_cols - 1);
+                }
             }
         }
 
@@ -1065,6 +1131,15 @@ impl Terminal {
                         && resized[dst + saved_copy_cols - 1].is_wide()
                     {
                         resized[dst + saved_copy_cols - 1] = empty;
+                        Self::clear_hyperlink_range_in(
+                            &mut saved.hyperlink_spans,
+                            &mut saved.hyperlinks,
+                            saved.active_hyperlink,
+                            hist_len + r,
+                            saved_copy_cols - 1,
+                            saved_copy_cols - 1,
+                            None,
+                        );
                     }
                 }
             }
@@ -1077,6 +1152,27 @@ impl Terminal {
             saved.saved_cursor.x = saved.saved_cursor.x.min(new_cols - 1);
             saved.saved_cursor.y = saved.saved_cursor.y.min(new_rows - 1);
             saved.saved_cursor.wrap_next = false;
+            Self::clip_hyperlink_spans_to_grid(
+                &mut saved.hyperlink_spans,
+                &mut saved.hyperlinks,
+                saved.active_hyperlink,
+                hist_len,
+                new_cols,
+                new_rows,
+            );
+        }
+
+        if !self.hyperlink_spans.is_empty() {
+            let hist_len = self.scrollback.len();
+            Self::clip_hyperlink_spans_to_grid(
+                &mut self.hyperlink_spans,
+                &mut self.hyperlinks,
+                self.active_hyperlink,
+                hist_len,
+                new_cols,
+                new_rows,
+            );
+            self.sync_hyperlink_max_row();
         }
 
         self.clean_reset = false;
@@ -1128,6 +1224,14 @@ impl Terminal {
                     0
                 };
             }
+            if !self.hyperlink_spans.is_empty() {
+                if !self.is_alt_screen() && self.max_scrollback == 0 {
+                    self.shift_hyperlinks_after_eviction(0, count);
+                } else if self.is_alt_screen() {
+                    let hist_len = self.scrollback.len();
+                    self.shift_hyperlinks_scroll_up(hist_len, hist_len + self.rows - 1, count);
+                }
+            }
             self.mark_all_dirty();
             return;
         }
@@ -1141,6 +1245,10 @@ impl Terminal {
         let clear_start = (bottom + 1 - count) * self.cols;
         let clear_end = (bottom + 1) * self.cols;
         self.cells[clear_start..clear_end].fill(blank);
+        if !self.hyperlink_spans.is_empty() {
+            let hist_len = self.scrollback.len();
+            self.shift_hyperlinks_scroll_up(hist_len + top, hist_len + bottom, count);
+        }
         for r in top..=bottom {
             self.mark_live_row_dirty(r);
         }
@@ -1180,6 +1288,10 @@ impl Terminal {
                 };
                 self.row_cells_mut(0).fill(blank);
             }
+            if !self.hyperlink_spans.is_empty() {
+                let hist_len = self.scrollback.len();
+                self.shift_hyperlinks_scroll_down(hist_len, hist_len + self.rows - 1, count);
+            }
             self.mark_all_dirty();
             return;
         }
@@ -1194,6 +1306,10 @@ impl Terminal {
         let clear_start = top * self.cols;
         let clear_end = (top + count) * self.cols;
         self.cells[clear_start..clear_end].fill(blank);
+        if !self.hyperlink_spans.is_empty() {
+            let hist_len = self.scrollback.len();
+            self.shift_hyperlinks_scroll_down(hist_len + top, hist_len + bottom, count);
+        }
         for r in top..=bottom {
             self.mark_live_row_dirty(r);
         }
@@ -1269,7 +1385,11 @@ impl Terminal {
                 saved_cursor: primary_saved_cursor,
                 kitty_kbd_stack: self.kitty_kbd_stack,
                 kitty_kbd_len: self.kitty_kbd_len,
+                active_hyperlink: self.active_hyperlink.take(),
+                hyperlinks: std::mem::take(&mut self.hyperlinks),
+                hyperlink_spans: std::mem::take(&mut self.hyperlink_spans),
             });
+            self.hyperlink_max_row_plus_one = 0;
             self.selection = None;
             self.display_offset = 0;
             if save_and_reset_cursor {
@@ -1341,6 +1461,10 @@ impl Terminal {
             self.saved_cursor = saved.saved_cursor;
             self.kitty_kbd_stack = saved.kitty_kbd_stack;
             self.kitty_kbd_len = saved.kitty_kbd_len;
+            self.active_hyperlink = saved.active_hyperlink;
+            self.hyperlinks = saved.hyperlinks;
+            self.hyperlink_spans = saved.hyperlink_spans;
+            self.sync_hyperlink_max_row();
             self.grapheme.invalidate();
             self.mark_all_dirty();
         }

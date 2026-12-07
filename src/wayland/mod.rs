@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::mem;
 use std::os::fd::OwnedFd;
+use std::process::Child;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,7 @@ use crate::render::{
 use crate::term::{
     BoundedVteParser, CursorShape, DirtyState, MAX_COLS, MAX_ROWS, MouseMode, Terminal,
 };
+use crate::url::{DetectedUrl, spawn_url_opener};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
@@ -88,6 +90,10 @@ const DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROC_POLL_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const BELL_FLASH_DURATION: Duration = Duration::from_millis(120);
 const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
+const URL_OPEN_COOLDOWN: Duration = Duration::from_millis(300);
+const MAX_URL_OPEN_CHILDREN: usize = 4;
+const URL_REAP_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_URL_REAP_ATTEMPTS: u8 = 8;
 
 /// Maximum bytes drained from the PTY per calloop dispatch so output floods cannot starve input or vsync.
 const MAX_PTY_READ_BYTES: usize = 256 * 1024;
@@ -526,6 +532,16 @@ pub struct App {
     pub(crate) sync_timer_token: Option<RegistrationToken>,
     pub(crate) last_sync_epoch: u64,
     pub(crate) last_pty_size: Option<(u16, u16, u16, u16)>,
+    pub(crate) hovered_url: Option<DetectedUrl>,
+    pub(crate) url_open_children: Vec<Child>,
+    pub(crate) last_url_open: Option<Instant>,
+    pub(crate) url_reap_timer_armed: bool,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.reap_url_open_children();
+    }
 }
 
 impl App {
@@ -562,11 +578,115 @@ impl App {
         let over_topbar = self
             .pointer_state
             .is_over_topbar(self.scale_120, self.show_topbar);
+        if !over_topbar && self.hovered_url.is_some() {
+            return Shape::Pointer;
+        }
         let in_mouse_mode = self.term.mouse_mode != MouseMode::None && !self.modifiers.shift;
         if over_topbar || in_mouse_mode {
             Shape::Default
         } else {
             Shape::Text
+        }
+    }
+
+    fn mark_abs_span_dirty(&mut self, start_abs: usize, end_abs: usize) {
+        if self.term.rows == 0 {
+            return;
+        }
+        let top_abs = self.term.screen_to_abs_row(0);
+        if end_abs < top_abs {
+            return;
+        }
+        let r0 = start_abs.saturating_sub(top_abs);
+        let r1 = (end_abs - top_abs).min(self.term.rows - 1);
+        for row in r0..=r1 {
+            self.term.mark_row_dirty(row);
+        }
+    }
+
+    pub(crate) fn refresh_hovered_url(&mut self) {
+        if !self.modifiers.ctrl && self.hovered_url.is_none() {
+            return;
+        }
+        let next = if !self.modifiers.ctrl
+            || !self.pointer_state.pointer_inside
+            || self
+                .pointer_state
+                .is_over_topbar(self.scale_120, self.show_topbar)
+            || self.pointer_state.is_selecting()
+        {
+            None
+        } else {
+            let (col, row) = self.pointer_grid_cell();
+            self.term.url_at_screen_pos(row, col)
+        };
+
+        let old_span = self.hovered_url.as_ref().map(|h| (h.start, h.end));
+        let new_span = next.as_ref().map(|h| (h.start, h.end));
+        if old_span != new_span {
+            if let Some((start, end)) = old_span {
+                self.mark_abs_span_dirty(start.abs_row, end.abs_row);
+            }
+            if let Some((start, end)) = new_span {
+                self.mark_abs_span_dirty(start.abs_row, end.abs_row);
+            }
+            self.hovered_url = next;
+            self.dirty = true;
+            self.update_cursor_shape(false);
+        } else if self.hovered_url.as_ref().map(|h| h.url.as_str())
+            != next.as_ref().map(|h| h.url.as_str())
+        {
+            self.hovered_url = next;
+        }
+    }
+
+    fn reap_url_open_children(&mut self) {
+        self.url_open_children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    pub(crate) fn open_url_safely(&mut self, url: &str) {
+        self.reap_url_open_children();
+        let now = Instant::now();
+        if self
+            .last_url_open
+            .is_some_and(|prev| now.saturating_duration_since(prev) < URL_OPEN_COOLDOWN)
+        {
+            return;
+        }
+        if self.url_open_children.len() >= MAX_URL_OPEN_CHILDREN {
+            return;
+        }
+        if let Some(child) = spawn_url_opener(url) {
+            self.url_open_children.push(child);
+            self.last_url_open = Some(now);
+            self.arm_url_reap_timer();
+        }
+    }
+
+    fn arm_url_reap_timer(&mut self) {
+        if self.url_reap_timer_armed {
+            return;
+        }
+        let mut attempts_left = MAX_URL_REAP_ATTEMPTS;
+        if self
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(URL_REAP_INTERVAL),
+                move |_instant, _, app| {
+                    app.reap_url_open_children();
+                    if app.url_open_children.is_empty() || attempts_left <= 1 {
+                        app.url_reap_timer_armed = false;
+                        TimeoutAction::Drop
+                    } else {
+                        attempts_left -= 1;
+                        TimeoutAction::ToDuration(URL_REAP_INTERVAL)
+                    }
+                },
+            )
+            .is_ok()
+        {
+            self.url_reap_timer_armed = true;
         }
     }
 
@@ -699,6 +819,10 @@ impl App {
                     self.dirty = true;
                 }
             }
+        }
+
+        if self.hovered_url.is_some() {
+            self.refresh_hovered_url();
         }
 
         if self.needs_proc_polling() {
@@ -936,6 +1060,9 @@ impl App {
         }
         self.pointer_state
             .update_close_button_hover(phys_w, scale_120, self.show_topbar);
+        if self.hovered_url.is_some() {
+            self.refresh_hovered_url();
+        }
         self.force_full_redraw = true;
         self.dirty_topbar = true;
         self.dirty = true;
@@ -953,6 +1080,9 @@ impl App {
             KeyAction::SendBytes(bytes) => {
                 if self.term.scroll_to_bottom() {
                     self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                 }
                 if self.term.selection.is_some() {
                     self.term.set_selection(None);
@@ -975,6 +1105,9 @@ impl App {
                 if self.term.scroll_display(lines) {
                     self.dirty_topbar = true;
                     self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                 }
             }
             KeyAction::ScrollPages(pages) => {
@@ -982,18 +1115,27 @@ impl App {
                 if self.term.scroll_display(pages.saturating_mul(page_rows)) {
                     self.dirty_topbar = true;
                     self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                 }
             }
             KeyAction::ScrollTop => {
                 if self.term.scroll_to_top() {
                     self.dirty_topbar = true;
                     self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                 }
             }
             KeyAction::ScrollBottom => {
                 if self.term.scroll_to_bottom() {
                     self.dirty_topbar = true;
                     self.dirty = true;
+                    if self.hovered_url.is_some() {
+                        self.refresh_hovered_url();
+                    }
                 }
             }
             KeyAction::ZoomFont(delta) => {
@@ -1109,6 +1251,9 @@ impl App {
         if self.term.scroll_display(lines) {
             self.dirty_topbar = true;
             self.dirty = true;
+            if self.hovered_url.is_some() {
+                self.refresh_hovered_url();
+            }
         }
     }
 
@@ -1414,6 +1559,7 @@ impl App {
                 padding_logical: self.padding_logical,
                 dirty: render_dirty,
                 dirty_topbar: render_dirty_topbar,
+                hovered_url: self.hovered_url.as_ref().map(|h| (h.start, h.end)),
             },
             &mut self.damage_buf,
         );
