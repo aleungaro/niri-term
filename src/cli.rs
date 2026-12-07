@@ -88,7 +88,7 @@ OPTIONS:
     -t, --title <TITLE>               Set initial window title
         --app-id, --class <ID>        Set Wayland app_id / window class
         --no-topbar                   Hide the top header bar
-        --no-osc52                    Disable OSC 52 clipboard write sequences
+        --no-osc52                    Disable OSC 52 clipboard write sequences (default: off; overrides config)
     -e <CMD> [ARGS...]                Execute command instead of the default shell
     -- <CMD> [ARGS...]                Stop option parsing and execute command with remaining args
     -h, --help                        Show application name, version, and this help message
@@ -388,7 +388,7 @@ mod tests {
                 assert_eq!(cfg.title.as_deref(), Some("Build"));
                 assert_eq!(cfg.app_id.as_deref(), Some("floating-term"));
                 assert!(cfg.topbar);
-                assert!(cfg.osc52);
+                assert!(!cfg.osc52);
             }
             other => panic!("unexpected: {other:?}"),
         }

@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -25,7 +25,8 @@ fn is_immutable_system_font(uid: u32, mode: u32) -> bool {
 }
 
 /// Returns `true` only for immutable-safe local Linux filesystems where root-owned, non-group/world
-/// writable files cannot be externally truncated or mutated by network peers or user FUSE daemons.
+/// writable files cannot be externally truncated or mutated by network peers, user FUSE daemons, or
+/// overlayfs upperdir mutations.
 fn is_safe_local_fs_type(f_type: u64) -> bool {
     matches!(
         f_type,
@@ -37,7 +38,6 @@ fn is_safe_local_fs_type(f_type: u64) -> bool {
             | 0x2FC12FC1 // zfs
             | 0xE0F5E1E2 // erofs
             | 0x73717368 // squashfs
-            | 0x794C7630 // overlayfs
             | 0x3153464A // jfs
     )
 }
@@ -82,10 +82,11 @@ impl MappedFont {
             // SAFETY: `can_safely_mmap` verified `file` is a regular, non-empty, root-owned file
             // with no group/world write bits (`uid == 0 && (mode & 0o022) == 0`, `<= 64 MiB`) on
             // an allowlisted local Linux filesystem while running as non-root (`geteuid() != 0`),
-            // mapped privately (`MAP_PRIVATE`, `PROT_READ`). Unprivileged processes cannot mutate
-            // or truncate this inode, and package upgrades atomically unlink and replace inodes,
-            // keeping `0 RssAnon` (~1.5 MiB PSS) on large system Nerd Fonts.
-            let mmap = unsafe { Mmap::map(&file).ok()? };
+            // mapped privately (`MAP_PRIVATE`, `PROT_READ`) with the already-validated `meta.len()`
+            // pinned via `MmapOptions::len` instead of re-statting the FD. Unprivileged processes
+            // cannot mutate or truncate this inode, and package upgrades atomically unlink and
+            // replace inodes, keeping `0 RssAnon` (~1.5 MiB PSS) on large system Nerd Fonts.
+            let mmap = unsafe { MmapOptions::new().len(meta.len() as usize).map(&file).ok()? };
             Some(Self {
                 backing: FontBacking::Mmap(mmap),
             })
@@ -177,7 +178,6 @@ mod tests {
             0x2FC1_2FC1,    // zfs
             0xE0F5_E1E2,    // erofs
             0x7371_7368,    // squashfs
-            0x794C_7630,    // overlayfs
             0x3153_464A,    // jfs
         ] {
             assert!(
@@ -186,11 +186,12 @@ mod tests {
             );
         }
 
-        // Rejected FUSE, network, FAT, and in-memory filesystems
+        // Rejected FUSE, network, overlayfs, FAT, and in-memory filesystems
         for unsafe_fs in [
             0x6573_5546_u64, // FUSE
             0x6969,          // NFS
             0xFF53_4D42,     // CIFS
+            0x794C_7630,     // overlayfs
             0x4D44,          // VFAT/MSDOS
             0x0102_1994,     // tmpfs
         ] {

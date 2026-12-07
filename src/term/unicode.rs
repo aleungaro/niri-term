@@ -224,8 +224,27 @@ pub fn char_width(ch: char) -> usize {
     if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
         return 0;
     }
+    if cp < 0x0300 {
+        return usize::from(cp != 0x00AD);
+    }
+    // Fast-path common narrow TUI/symbol/Braille/PUA blocks (verified disjoint from
+    // ZERO_WIDTH_RANGES and WIDE_RANGES across all Unicode 16.0 scalars).
+    if (0x2500..=0x25FC).contains(&cp)
+        || (0x2800..=0x2B1A).contains(&cp)
+        || (0xE000..=0xF8FF).contains(&cp)
+    {
+        return 1;
+    }
+    // Fast-path common wide CJK Unified Ideographs and Hangul Syllables (verified wholly
+    // contained within WIDE_RANGES).
+    if (0x4E00..=0x9FFF).contains(&cp) || (0xAC00..=0xD7A3).contains(&cp) {
+        return 2;
+    }
     if in_ranges(cp, ZERO_WIDTH_RANGES) {
         return 0;
+    }
+    if cp < 0x1100 {
+        return 1;
     }
     if in_ranges(cp, WIDE_RANGES) {
         return 2;
@@ -582,5 +601,29 @@ mod tests {
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn char_width_fast_paths_match_table_lookup_for_all_unicode_scalars() {
+        let mut count = 0usize;
+        for ch in '\0'..=char::MAX {
+            count += 1;
+            let cp = ch as u32;
+            let expected = if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
+                0
+            } else if in_ranges(cp, ZERO_WIDTH_RANGES) {
+                0
+            } else if in_ranges(cp, WIDE_RANGES) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                char_width(ch),
+                expected,
+                "char_width fast-path mismatch at U+{cp:04X}"
+            );
+        }
+        assert_eq!(count, 1_112_064);
     }
 }

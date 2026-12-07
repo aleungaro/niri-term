@@ -1,7 +1,10 @@
 use crate::clipboard::{GridPoint, Selection};
 
 use super::color::{ANSI_16, DEFAULT_BG, DEFAULT_FG, Rgb};
-use super::{Cell, CursorShape, MAX_COLS, MAX_ROWS, MouseMode, Terminal};
+use super::{
+    Cell, CursorShape, GraphemeState, MAX_COLS, MAX_ROWS, MAX_SCROLLBACK_CELLS,
+    MAX_SCROLLBACK_LINES, MouseMode, Terminal,
+};
 
 fn row_text(cells: &[Cell]) -> String {
     cells.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()
@@ -578,8 +581,13 @@ fn osc_color_queries_osc52_write_only_bel_and_dec_special_graphics() {
         "\x1b]10;rgb:1212/3434/5656\x1b\\\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\\x1b]4;2;rgb:0101/2323/4545\x1b\\"
     );
 
-    // OSC 52 write succeeds; `?` read query is strictly ignored (no reply, no overwrite).
+    // OSC 52 is disabled by default; opt-in enables write-only clipboard, `?` query is ignored.
     term.pending_reply.clear();
+    assert!(!term.osc52_enabled);
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    term.set_osc52_enabled(true);
     parser.advance(&mut term, b"\x1b]52;c;aGVsbG8gd29ybGQ=\x1b\\");
     assert_eq!(term.take_pending_clipboard().as_deref(), Some("hello world"));
     assert_eq!(term.take_pending_clipboard(), None);
@@ -724,7 +732,7 @@ fn esc_c_ris_resets_in_place_without_reallocating_cells() {
     term.set_palette(custom_palette);
     term.set_cursor_color(cursor_rgb);
     term.set_default_cursor_shape(CursorShape::Beam);
-    term.set_osc52_enabled(false);
+    term.set_osc52_enabled(true);
 
     let mut parser = vte::Parser::new();
     // Mutate grid, scrollback, ring offset, modes, title, reply, bell, selection, charset, margins.
@@ -764,7 +772,7 @@ fn esc_c_ris_resets_in_place_without_reallocating_cells() {
     assert_eq!(term.default_cursor_shape, CursorShape::Beam);
     assert_eq!(term.cursor_shape, CursorShape::Beam);
     assert_eq!(term.max_scrollback, 16);
-    assert!(!term.osc52_enabled);
+    assert!(term.osc52_enabled);
     // RIS must NOT reset rep_budget (prevents bypassing per-batch REP DoS budget).
     assert_eq!(term.rep_budget, budget_before_ris);
 
@@ -849,7 +857,15 @@ fn osc52_hardening_toggle_target_utf8_sanitization_and_strict_base64() {
     let mut term = Terminal::new(20, 4);
     let mut parser = vte::Parser::new();
 
-    // Enabled by default; both target `c` and empty target `""` are accepted.
+    // Disabled by default: OSC 52 writes are rejected until explicitly enabled.
+    assert!(!term.osc52_enabled);
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8=\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+    parser.advance(&mut term, b"\x1b]52;;aGk=\x1b\\");
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    // Once opted in, both target `c` and empty target `""` are accepted.
+    term.set_osc52_enabled(true);
     assert!(term.osc52_enabled);
     parser.advance(&mut term, b"\x1b]52;;aGk=\x1b\\");
     assert_eq!(term.take_pending_clipboard().as_deref(), Some("hi"));
@@ -2097,4 +2113,303 @@ fn resize_saved_cursor_bce_wide_overlap_and_scrollback_wide_spacer() {
     assert_eq!(hist_row[2].ch, '中');
     assert!(hist_row[2].is_wide());
     assert!(hist_row[3].is_wide_spacer());
+}
+
+#[test]
+fn cell_and_grapheme_state_sizes_and_osc52_default_off() {
+    assert_eq!(size_of::<Cell>(), 12);
+    assert!(size_of::<GraphemeState>() <= 12);
+
+    let mut term = Terminal::with_config(80, 24, DEFAULT_FG, DEFAULT_BG, 100);
+    let mut parser = vte::Parser::new();
+    assert!(!term.osc52_enabled);
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(term.take_pending_clipboard(), None);
+
+    term.set_osc52_enabled(true);
+    parser.advance(&mut term, b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(term.take_pending_clipboard().as_deref(), Some("hello"));
+}
+
+#[test]
+fn scrollback_cell_cap_line_clamp_tracking_and_eviction_reuse() {
+    assert_eq!(MAX_SCROLLBACK_LINES, 100_000);
+    assert_eq!(MAX_SCROLLBACK_CELLS, 8 * 1024 * 1024);
+
+    // 1) max_scrollback is clamped to MAX_SCROLLBACK_LINES in with_config.
+    let clamped = Terminal::with_config(80, 24, DEFAULT_FG, DEFAULT_BG, 999_999);
+    assert_eq!(clamped.max_scrollback, MAX_SCROLLBACK_LINES);
+    assert_eq!(clamped.scrollback_cells(), 0);
+
+    // 2) Exact scrollback_cells tracking across pushes, line-cap eviction, reuse, CSI 3 J, and ESC c.
+    let mut term = Terminal::with_config(10, 2, DEFAULT_FG, DEFAULT_BG, 3);
+    let mut parser = vte::Parser::new();
+
+    // Push 3 lines of exact trimmed length 4: "AAA0", "AAA1", "AAA2".
+    parser.advance(&mut term, b"AAA0\r\nAAA1\r\nAAA2\r\nLIVE\r\nNOW");
+    assert_eq!(term.scrollback_len(), 3);
+    assert_eq!(term.scrollback_cells(), 12);
+
+    // Capture raw slice pointer of oldest scrollback row (length 4).
+    let front_ptr_before = term.abs_row_cells(0).expect("row 0").as_ptr();
+    // Scroll one more 4-cell line ("LIVE") into scrollback: must evict row 0 and reuse its Box<[Cell]>!
+    parser.advance(&mut term, b"\r\nNEXT");
+    assert_eq!(term.scrollback_len(), 3);
+    assert_eq!(term.scrollback_cells(), 12);
+    let back_row = term.abs_row_cells(2).expect("row 2");
+    assert_eq!(row_text(back_row), "LIVE");
+    assert_eq!(
+        back_row.as_ptr(),
+        front_ptr_before,
+        "same-width eviction must reuse Box<[Cell]> allocation in place"
+    );
+
+    // CSI 3 J clears scrollback and resets scrollback_cells to 0.
+    parser.advance(&mut term, b"\x1b[3J");
+    assert_eq!(term.scrollback_len(), 0);
+    assert_eq!(term.scrollback_cells(), 0);
+
+    // ESC c (RIS) also resets scrollback_cells to 0.
+    parser.advance(&mut term, b"12345\r\n67890\r\nX");
+    assert!(term.scrollback_cells() > 0);
+    parser.advance(&mut term, b"\x1bc");
+    assert_eq!(term.scrollback_len(), 0);
+    assert_eq!(term.scrollback_cells(), 0);
+
+    // 3) Hard cell-cap eviction: pushing a wider row evicts multiple older rows to stay <= cap.
+    let mut cap_term = Terminal::with_config(20, 2, DEFAULT_FG, DEFAULT_BG, 100);
+    // Push 3 rows of width 4 (12 cells total) under cell cap = 12.
+    for tag in ["AAAA", "BBBB", "CCCC"] {
+        parser.advance(&mut cap_term, b"\x1b[1;1H\x1b[2K");
+        parser.advance(&mut cap_term, tag.as_bytes());
+        cap_term.push_grid_row_to_scrollback_with_cell_cap(0, 12);
+    }
+    assert_eq!(cap_term.scrollback_len(), 3);
+    assert_eq!(cap_term.scrollback_cells(), 12);
+
+    // Anchor selection on abs_row 2 ("CCCC") and display_offset = 1.
+    cap_term.set_selection(Some(Selection::range(
+        GridPoint { abs_row: 2, col: 0 },
+        GridPoint { abs_row: 2, col: 3 },
+    )));
+    assert!(cap_term.scroll_display(1));
+    assert_eq!(cap_term.display_offset, 1);
+
+    // Push a width-8 row under cap = 12 -> must evict TWO 4-cell rows ("AAAA", "BBBB") so 4 + 8 = 12!
+    parser.advance(&mut cap_term, b"\x1b[1;1H\x1b[2KDDDDDDDD");
+    cap_term.push_grid_row_to_scrollback_with_cell_cap(0, 12);
+    assert_eq!(cap_term.scrollback_len(), 2);
+    assert_eq!(cap_term.scrollback_cells(), 12);
+    assert_eq!(row_text(cap_term.abs_row_cells(0).expect("r0")), "CCCC");
+    assert_eq!(row_text(cap_term.abs_row_cells(1).expect("r1")), "DDDDDDDD");
+    // Selection shifted down by 2 evictions (abs_row 2 -> 0) and still reads "CCCC".
+    assert_eq!(cap_term.selected_text().as_deref(), Some("CCCC"));
+    assert_eq!(cap_term.display_offset, 2);
+}
+
+#[test]
+fn cht_cbt_word_wise_tab_stepping_and_grid_budget() {
+    let mut term = Terminal::new(MAX_COLS, 2);
+    let mut parser = vte::Parser::new();
+
+    // Helper: iterative reference implementation matching single-step semantics.
+    let ref_next = |t: &Terminal, from: usize, n: usize| -> usize {
+        if n == 0 {
+            return from.min(t.cols - 1);
+        }
+        let mut x = from;
+        for _ in 0..n.min(t.cols) {
+            let mut found = t.cols - 1;
+            for c in (x + 1)..t.cols {
+                if (t.tab_stops[c / 64] & (1u64 << (c % 64))) != 0 {
+                    found = c;
+                    break;
+                }
+            }
+            x = found;
+            if x + 1 >= t.cols {
+                break;
+            }
+        }
+        x
+    };
+    let ref_prev = |t: &Terminal, from: usize, n: usize| -> usize {
+        if n == 0 {
+            return from.min(t.cols - 1);
+        }
+        let mut x = from;
+        for _ in 0..n.min(t.cols) {
+            let mut found = 0;
+            for c in (0..x).rev() {
+                if (t.tab_stops[c / 64] & (1u64 << (c % 64))) != 0 {
+                    found = c;
+                    break;
+                }
+            }
+            x = found;
+            if x == 0 {
+                break;
+            }
+        }
+        x
+    };
+
+    // Test 1: default 8-col stops across word boundaries and huge n.
+    for &from in &[0, 1, 7, 8, 63, 64, 65, 511, 512, 1016, 1022, 1023] {
+        for &n in &[0, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 1024, 999_999] {
+            assert_eq!(
+                term.next_tab_stop_n(from, n),
+                ref_next(&term, from, n),
+                "default next_tab_stop_n(from={from}, n={n})"
+            );
+            assert_eq!(
+                term.prev_tab_stop_n(from, n),
+                ref_prev(&term, from, n),
+                "default prev_tab_stop_n(from={from}, n={n})"
+            );
+        }
+    }
+
+    // Test 2: worst-case dense tab stops (all 1024 bits set).
+    term.tab_stops = [u64::MAX; super::TAB_STOP_WORDS];
+    for &from in &[0, 1, 62, 63, 64, 127, 128, 511, 512, 960, 1022, 1023] {
+        for &n in &[1, 2, 63, 64, 65, 500, 1023, 1024, 65535] {
+            assert_eq!(
+                term.next_tab_stop_n(from, n),
+                ref_next(&term, from, n),
+                "dense next_tab_stop_n(from={from}, n={n})"
+            );
+            assert_eq!(
+                term.prev_tab_stop_n(from, n),
+                ref_prev(&term, from, n),
+                "dense prev_tab_stop_n(from={from}, n={n})"
+            );
+        }
+    }
+
+    // Test 3: non-multiple-of-64 column width with stops set past `cols - 1`.
+    let mut narrow = Terminal::new(70, 2);
+    narrow.tab_stops = [u64::MAX; super::TAB_STOP_WORDS];
+    assert_eq!(narrow.next_tab_stop_n(0, 69), 69);
+    assert_eq!(narrow.next_tab_stop_n(0, 70), 69);
+    assert_eq!(narrow.next_tab_stop_n(68, 5), 69);
+    assert_eq!(narrow.prev_tab_stop_n(69, 69), 0);
+    assert_eq!(narrow.prev_tab_stop_n(69, 100), 0);
+
+    // Test 4: CSI I and CSI Z charge grid_op_budget and stop when exhausted.
+    let before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1;1H\x1b[500I\x1b[200Z");
+    assert_eq!(term.cursor_x, 300);
+    assert_eq!(before - term.grid_op_budget, 2);
+
+    term.grid_op_budget = 0;
+    parser.advance(&mut term, b"\x1b[10I\x1b[10Z");
+    assert_eq!(term.cursor_x, 300, "exhausted budget must skip CHT/CBT");
+}
+
+#[test]
+fn pen_cached_effective_colors_palette_and_print_fast_path_wide_overlap() {
+    let mut term = Terminal::new(12, 3);
+    let mut parser = vte::Parser::new();
+
+    // 1) Bold-bright ANSI color, palette mutation, inverse, save/restore, alt screen, DECSTR.
+    parser.advance(&mut term, b"\x1b[31;1mA\x1b7");
+    assert_eq!(term.visible_row(0)[0].fg, ANSI_16[9]);
+    assert!(term.visible_row(0)[0].is_bold());
+
+    let mut custom = ANSI_16;
+    custom[9] = Rgb(0xDE, 0xAD, 0xBE);
+    custom[1] = Rgb(0x11, 0x22, 0x33);
+    term.set_palette(custom);
+    // Cached eff_fg must immediately reflect the updated palette!
+    parser.advance(&mut term, b"B");
+    assert_eq!(term.visible_row(0)[1].fg, Rgb(0xDE, 0xAD, 0xBE));
+
+    // Unbold updates cached eff_fg from bright palette[9] to normal palette[1].
+    parser.advance(&mut term, b"\x1b[22mC");
+    assert_eq!(term.visible_row(0)[2].fg, Rgb(0x11, 0x22, 0x33));
+
+    // Inverse swaps eff_fg and eff_bg.
+    parser.advance(&mut term, b"\x1b[7mD");
+    assert_eq!(term.visible_row(0)[3].fg, DEFAULT_BG);
+    assert_eq!(term.visible_row(0)[3].bg, Rgb(0x11, 0x22, 0x33));
+
+    // Restore cursor (`ESC 8`) refreshes saved pen against the updated custom palette.
+    parser.advance(&mut term, b"\x1b8E");
+    assert_eq!(term.visible_row(0)[1].ch, 'E');
+    assert_eq!(term.visible_row(0)[1].fg, Rgb(0xDE, 0xAD, 0xBE));
+
+    // Alt-screen save/restore preserves cached pen colors cleanly.
+    parser.advance(&mut term, b"\x1b[?1049h\x1b[32mX\x1b[?1049lF");
+    assert_eq!(term.visible_row(0)[2].ch, 'F');
+    assert_eq!(term.visible_row(0)[2].fg, Rgb(0xDE, 0xAD, 0xBE));
+
+    // 2) print_ascii_fast overwriting lead & spacer halves of wide chars clears partner with BCE.
+    let bce_bg = Rgb(0x10, 0x20, 0x30);
+    parser.advance(&mut term, "\x1b[2;1H\x1b[0m中漢".as_bytes());
+    assert_wide_invariants(term.visible_row(1));
+    // Overwrite lead cell (col 0) of '中' with ASCII 'x' using BCE bg -> col 1 must be blanked with BCE bg.
+    parser.advance(&mut term, b"\x1b[2;1H\x1b[48;2;16;32;48mx");
+    assert_wide_invariants(term.visible_row(1));
+    assert_eq!(term.visible_row(1)[0].ch, 'x');
+    assert_eq!(term.visible_row(1)[0].bg, bce_bg);
+    assert_eq!(term.visible_row(1)[1].ch, ' ');
+    assert_eq!(term.visible_row(1)[1].bg, bce_bg);
+    assert!(!term.visible_row(1)[1].is_wide_spacer());
+
+    // Overwrite spacer cell (col 3) of '漢' with ASCII 'y' -> col 2 must be blanked with BCE bg.
+    parser.advance(&mut term, b"\x1b[2;4Hy");
+    assert_wide_invariants(term.visible_row(1));
+    assert_eq!(term.visible_row(1)[2].ch, ' ');
+    assert_eq!(term.visible_row(1)[2].bg, bce_bg);
+    assert!(!term.visible_row(1)[2].is_wide());
+    assert_eq!(term.visible_row(1)[3].ch, 'y');
+
+    // 3) ASCII after pending ZWJ routes through print_slow, clears zwj_pending, and prints cleanly.
+    parser.advance(&mut term, "\x1b[3;1H\x1b[0m\u{1F468}\u{200D}Z".as_bytes());
+    assert!(!term.grapheme.zwj_pending);
+    assert_eq!(term.visible_row(2)[0].ch, '\u{1F468}');
+    assert!(term.visible_row(2)[0].is_wide());
+    assert_eq!(term.visible_row(2)[2].ch, 'Z');
+}
+
+#[test]
+fn csi_0j_home_fast_path_and_alt_cells_cache_cleanup() {
+    let mut term = Terminal::new(10, 4);
+    let mut parser = vte::Parser::new();
+
+    // Rotate grid_top via scrolling, then run CSI H + CSI 0 J with BCE bg.
+    parser.advance(&mut term, b"L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5");
+    assert_ne!(term.grid_top, 0);
+    let _ = term.take_dirty_state();
+    let bce_bg = Rgb(0x33, 0x44, 0x55);
+    let budget_before = term.grid_op_budget;
+
+    parser.advance(&mut term, b"\x1b[48;2;51;68;85m\x1b[H\x1b[0J");
+    assert_eq!(term.grid_top, 0, "CSI 0 J at (0,0) must flatten grid_top");
+    assert!(term.is_all_dirty(), "CSI 0 J at (0,0) must mark all dirty");
+    assert_eq!(budget_before - term.grid_op_budget, term.cells.len());
+    assert!(
+        term.cells
+            .iter()
+            .all(|c| c.ch == ' ' && c.bg == bce_bg && !c.is_wide() && !c.is_wide_spacer())
+    );
+
+    // Enter & leave alt screen so alt_cells_cache is populated, then resize -> cache released.
+    parser.advance(&mut term, b"\x1b[?1049hALT\x1b[?1049l");
+    assert!(term.alt_cells_cache.is_some());
+    term.resize(12, 5);
+    assert!(
+        term.alt_cells_cache.is_none(),
+        "resize must release dead alt_cells_cache capacity"
+    );
+
+    // Enter & leave alt screen again, then RIS (`ESC c`) -> cache released.
+    parser.advance(&mut term, b"\x1b[?1049hALT\x1b[?1049l");
+    assert!(term.alt_cells_cache.is_some());
+    parser.advance(&mut term, b"\x1bc");
+    assert!(
+        term.alt_cells_cache.is_none(),
+        "RIS must release alt_cells_cache capacity"
+    );
 }

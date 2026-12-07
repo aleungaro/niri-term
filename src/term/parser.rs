@@ -10,6 +10,16 @@ pub const MAX_OSC_BYTES: usize = 256 * 1024;
 /// so its internal `osc_raw: Vec<u8>` capacity is released back to the allocator.
 const SHRINK_OSC_THRESHOLD: usize = 16 * 1024;
 
+/// Finds the earliest 7-bit OSC terminator or abort byte (`0x07`, `0x18`, `0x1A`, `0x1B`)
+/// using SIMD `memchr2`. Never treats 8-bit `0x9C` (UTF-8 continuation byte) as ST.
+#[inline]
+fn find_osc_terminator(haystack: &[u8]) -> Option<usize> {
+    match memchr::memchr2(0x1B, 0x07, haystack) {
+        Some(pos) => memchr::memchr2(0x18, 0x1A, &haystack[..pos]).or(Some(pos)),
+        None => memchr::memchr2(0x18, 0x1A, haystack),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     /// Underlying `vte::Parser` is neither in `Escape` nor `OscString`.
@@ -80,7 +90,7 @@ impl BoundedVteParser {
                     let mut scan = pos;
                     let mut enter_esc_at = None;
 
-                    while let Some(rel) = bytes[scan..].iter().position(|&b| b == 0x1B) {
+                    while let Some(rel) = memchr::memchr(0x1B, &bytes[scan..]) {
                         let esc_idx = scan + rel;
                         if bytes.get(esc_idx + 1).is_some_and(|&next| {
                             matches!(next, 0x18 | 0x1A | 0x20..=0x5C | 0x5E..=0x7E)
@@ -118,9 +128,7 @@ impl BoundedVteParser {
                 }
                 State::InOsc { bytes: osc_bytes } => {
                     let rest = &bytes[pos..];
-                    let term_pos = rest
-                        .iter()
-                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B));
+                    let term_pos = find_osc_terminator(rest);
                     let payload_len = term_pos.unwrap_or(rest.len());
                     let remaining_budget = MAX_OSC_BYTES.saturating_sub(osc_bytes);
 
@@ -163,10 +171,7 @@ impl BoundedVteParser {
                 }
                 State::DropOsc { esc_seen: false } => {
                     let rest = &bytes[pos..];
-                    if let Some(rel) = rest
-                        .iter()
-                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1A | 0x1B))
-                    {
+                    if let Some(rel) = find_osc_terminator(rest) {
                         let b = rest[rel];
                         pos += rel + 1;
                         if b == 0x1B {
@@ -245,19 +250,20 @@ mod tests {
         .as_bytes();
 
         let mut raw_term = Terminal::new(20, 4);
+        raw_term.set_osc52_enabled(true);
         let mut raw_parser = vte::Parser::new();
         raw_parser.advance(&mut raw_term, stream);
 
         let mut bounded_term = Terminal::new(20, 4);
+        bounded_term.set_osc52_enabled(true);
         let mut bounded_parser = BoundedVteParser::new();
         feed_chunks(&mut bounded_parser, &mut bounded_term, stream, 1);
 
         assert_eq!(bounded_term.osc_title, raw_term.osc_title);
         assert_eq!(bounded_term.osc_title.as_deref(), Some("“niri-term”"));
-        assert_eq!(
-            bounded_term.take_pending_clipboard(),
-            raw_term.take_pending_clipboard()
-        );
+        let bounded_clip = bounded_term.take_pending_clipboard();
+        assert_eq!(bounded_clip, raw_term.take_pending_clipboard());
+        assert_eq!(bounded_clip.as_deref(), Some("hello world"));
         assert_eq!(bounded_term.pending_reply, raw_term.pending_reply);
         assert_eq!(
             row_text(bounded_term.visible_row(0)),
@@ -277,6 +283,7 @@ mod tests {
 
         // 1) ST (`ESC \`) terminated, split RIGHT between `ESC` and `\`.
         let mut term = Terminal::new(20, 4);
+        term.set_osc52_enabled(true);
         let mut parser = BoundedVteParser::new();
         let mut part1 = b"\x1b]52;c;".to_vec();
         part1.extend_from_slice(b64.as_bytes());
@@ -327,6 +334,7 @@ mod tests {
         for &(label, terminator) in terminators {
             // Test both OSC 0 (title) and OSC 52 (clipboard), streamed in 4 KiB chunks.
             let mut term = Terminal::new(20, 4);
+            term.set_osc52_enabled(true);
             let mut parser = BoundedVteParser::new();
 
             let mut osc0 = b"\x1b]0;".to_vec();
@@ -389,6 +397,7 @@ mod tests {
 
         // Exact `MAX_OSC_BYTES` payload: `"0;"` (2 bytes) + `(MAX_OSC_BYTES - 2)` bytes of 'x'.
         let mut term = Terminal::new(10, 2);
+        term.set_osc52_enabled(true);
         let mut parser = BoundedVteParser::new();
 
         let mut exact_osc = Vec::with_capacity(MAX_OSC_BYTES + 3);
@@ -587,5 +596,22 @@ mod tests {
             assert_eq!(p.state, State::Ground);
             assert_eq!(row_text(t.visible_row(0)), "XY");
         }
+    }
+
+    #[test]
+    fn find_osc_terminator_picks_earliest_7bit_byte_and_ignores_0x9c() {
+        use super::find_osc_terminator;
+
+        assert_eq!(find_osc_terminator(b"plain text \x9c still plain"), None);
+        assert_eq!(find_osc_terminator(b"abc\x07def\x1b\\"), Some(3));
+        assert_eq!(find_osc_terminator(b"abc\x1b\\def\x07"), Some(3));
+        // CAN (0x18) / SUB (0x1A) occurring before BEL/ESC must be returned first.
+        assert_eq!(find_osc_terminator(b"ab\x18cd\x07ef"), Some(2));
+        assert_eq!(find_osc_terminator(b"ab\x1acd\x1b\\"), Some(2));
+        // CAN / SUB with no BEL or ESC anywhere in haystack.
+        assert_eq!(find_osc_terminator(b"abcd\x18ef"), Some(4));
+        assert_eq!(find_osc_terminator(b"abcd\x1aef"), Some(4));
+        // 0x9C before real terminator must be ignored.
+        assert_eq!(find_osc_terminator(b"\x9c\x9c\x07"), Some(2));
     }
 }

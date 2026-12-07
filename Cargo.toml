@@ -1,12 +1,13 @@
 [package]
 name = "niri-term"
-version = "1.11.0"
+version = "1.12.1"
 edition = "2024"
 description = "Minimal, lightweight native Wayland terminal emulator tailored for niri"
 license = "MIT"
 
 [dependencies]
 libc = "0.2.191"
+memchr = "2"
 memmap2 = "0.9.12"
 smithay-client-toolkit = "0.21.1"
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }

@@ -43,7 +43,7 @@ use smithay_client_toolkit::{
 use config::{AppConfig, CursorStyle};
 use pty::Pty;
 use render::{font::FontRenderer, topbar::TopbarTracker};
-use term::{BoundedVteParser, CursorShape, Terminal};
+use term::{BoundedVteParser, CursorShape, DirtyState, Terminal};
 use wayland::{
     APP_NAME, App, INITIAL_HEIGHT, INITIAL_WIDTH, MIN_SCALE_120, PtyEventSource,
     clipboard_state::WaylandClipboard,
@@ -187,7 +187,12 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         window_state: WindowState::empty(),
         window_capabilities: WindowManagerCapabilities::empty(),
         pool: None,
-        buffer: None,
+        buffers: [None, None],
+        retired_buffers: Vec::new(),
+        active_buffer_idx: 0,
+        prev_frame_dirty: DirtyState::default(),
+        prev_frame_topbar: false,
+        pending_dirty: DirtyState::default(),
         buf_dimensions: (0, 0),
         opaque_region_size: None,
         last_viewport_size: None,

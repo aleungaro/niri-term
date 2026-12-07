@@ -158,9 +158,10 @@ dependencies = [
 
 [[package]]
 name = "niri-term"
-version = "1.11.0"
+version = "1.12.1"
 dependencies = [
  "libc",
+ "memchr",
  "memmap2",
  "smithay-client-toolkit",
  "ttf-parser",

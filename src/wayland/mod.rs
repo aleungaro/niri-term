@@ -56,7 +56,9 @@ use crate::render::{
     render_frame_into,
     topbar::{TopbarTracker, topbar_height_phys},
 };
-use crate::term::{BoundedVteParser, CursorShape, MAX_COLS, MAX_ROWS, MouseMode, Terminal};
+use crate::term::{
+    BoundedVteParser, CursorShape, DirtyState, MAX_COLS, MAX_ROWS, MouseMode, Terminal,
+};
 
 use clipboard_state::WaylandClipboard;
 use pointer_state::{PointerState, WHEEL_LINES_PER_NOTCH};
@@ -73,6 +75,11 @@ pub const MAX_SCALE_120: u32 = 960;
 
 /// Hard byte budget for a single `wl_shm` ARGB8888 buffer (128 MiB, well below SCTK `RawPool`'s `i32::MAX` limit).
 const MAX_SHM_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+/// Hard byte budget for the entire `wl_shm` `SlotPool` (256 MiB = 2x `MAX_SHM_BUFFER_BYTES`,
+/// well below SCTK `RawPool`'s `i32::MAX` limit).
+const MAX_SHM_POOL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum number of unreleased (`wl_buffer.release` pending) buffers permitted in flight at once.
+const MAX_IN_FLIGHT_BUFFERS: usize = 2;
 
 const ACTIVE_CMD_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const ACTIVE_CMD_BACKOFF_INTERVAL: Duration = Duration::from_millis(500);
@@ -102,6 +109,101 @@ const fn interest_eq(a: Interest, b: Interest) -> bool {
 #[inline]
 const fn should_shrink_pool(pool_len: usize, needed_bytes: usize) -> bool {
     pool_len.saturating_mul(2) > needed_bytes.saturating_mul(5)
+}
+
+/// Aligns a buffer byte length up to SCTK `SlotPool`'s 64-byte slot alignment.
+#[inline]
+const fn align_slot_bytes(bytes: usize) -> usize {
+    bytes.saturating_add(63) & !63
+}
+
+/// Bounded allocation plan for creating a new `SlotPool` buffer without ever exceeding
+/// `MAX_SHM_POOL_BYTES` (even under SCTK's 2x pool doubling) or `MAX_IN_FLIGHT_BUFFERS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotAllocPlan {
+    /// Allocate directly via `pool.create_buffer(...)`.
+    Direct,
+    /// Explicitly `pool.resize(target)` first so SCTK's 2x doubling cannot overshoot `MAX_SHM_POOL_BYTES`.
+    ResizeThenAlloc(usize),
+    /// Replace the oversized/fragmented `SlotPool` with a fresh `needed_bytes` pool (safe because
+    /// `in_flight_buffers < MAX_IN_FLIGHT_BUFFERS` and `live_slot_bytes + aligned <= MAX_SHM_POOL_BYTES`,
+    /// avoiding front-buffer release deadlocks on large-window resize or post-shrink double buffering).
+    ReplacePool,
+    /// Reject allocation: would exceed `MAX_IN_FLIGHT_BUFFERS` or `MAX_SHM_POOL_BYTES`.
+    Reject,
+}
+
+fn plan_slot_allocation(
+    pool_len: usize,
+    live_buffers: usize,
+    in_flight_buffers: usize,
+    live_slot_bytes: usize,
+    needed_bytes: usize,
+) -> SlotAllocPlan {
+    let aligned = align_slot_bytes(needed_bytes);
+    if aligned == 0 || aligned > MAX_SHM_BUFFER_BYTES {
+        return SlotAllocPlan::Reject;
+    }
+    if in_flight_buffers >= MAX_IN_FLIGHT_BUFFERS {
+        return SlotAllocPlan::Reject;
+    }
+    if live_slot_bytes.saturating_add(aligned) > MAX_SHM_POOL_BYTES {
+        return SlotAllocPlan::Reject;
+    }
+    if live_buffers == 0 && aligned <= pool_len {
+        return SlotAllocPlan::Direct;
+    }
+    let worst_needed = pool_len.saturating_add(aligned);
+    if worst_needed > MAX_SHM_POOL_BYTES {
+        return SlotAllocPlan::ReplacePool;
+    }
+    if pool_len.saturating_mul(2) <= MAX_SHM_POOL_BYTES {
+        SlotAllocPlan::Direct
+    } else {
+        SlotAllocPlan::ResizeThenAlloc(worst_needed)
+    }
+}
+
+/// Returns the union of two `DirtyState` bitmasks (used for age >= 2 buffer reuse
+/// and preserving dirty rows across deferred frame commits).
+#[inline]
+const fn dirty_state_union(a: DirtyState, b: DirtyState) -> DirtyState {
+    DirtyState {
+        all: a.all || b.all,
+        rows: [
+            a.rows[0] | b.rows[0],
+            a.rows[1] | b.rows[1],
+            a.rows[2] | b.rows[2],
+            a.rows[3] | b.rows[3],
+        ],
+    }
+}
+
+#[inline]
+const fn dirty_state_has_rows(dirty: DirtyState) -> bool {
+    dirty.all || (dirty.rows[0] | dirty.rows[1] | dirty.rows[2] | dirty.rows[3]) != 0
+}
+
+/// Updates buffer-ring dirty tracking after committing a frame to `target_idx`:
+/// - Same-slot (age-1) reuse accumulates `cur_dirty`/`cur_topbar` into what the other slot missed.
+/// - Switching slots resets `prev_frame_dirty`/`prev_frame_topbar` to only what the previous active
+///   slot missed on this frame (`cur_dirty`/`cur_topbar`).
+fn record_committed_frame_dirty(
+    active_buffer_idx: &mut usize,
+    prev_frame_dirty: &mut DirtyState,
+    prev_frame_topbar: &mut bool,
+    target_idx: usize,
+    cur_dirty: DirtyState,
+    cur_topbar: bool,
+) {
+    if target_idx != *active_buffer_idx {
+        *active_buffer_idx = target_idx;
+        *prev_frame_dirty = cur_dirty;
+        *prev_frame_topbar = cur_topbar;
+    } else {
+        *prev_frame_dirty = dirty_state_union(*prev_frame_dirty, cur_dirty);
+        *prev_frame_topbar |= cur_topbar;
+    }
 }
 
 /// Computes the next calloop timer action for foreground `/proc` polling so even idle foreground
@@ -371,7 +473,12 @@ pub struct App {
     pub(crate) window_state: WindowState,
     pub(crate) window_capabilities: WindowManagerCapabilities,
     pub(crate) pool: Option<SlotPool>,
-    pub(crate) buffer: Option<Buffer>,
+    pub(crate) buffers: [Option<Buffer>; 2],
+    pub(crate) retired_buffers: Vec<Buffer>,
+    pub(crate) active_buffer_idx: usize,
+    pub(crate) prev_frame_dirty: DirtyState,
+    pub(crate) prev_frame_topbar: bool,
+    pub(crate) pending_dirty: DirtyState,
     pub(crate) buf_dimensions: (u32, u32),
     pub(crate) opaque_region_size: Option<(u32, u32)>,
     pub(crate) last_viewport_size: Option<(i32, i32)>,
@@ -444,7 +551,9 @@ impl App {
         if self.scale_120 != clamped {
             self.scale_120 = clamped;
             self.font.set_scale_120(clamped);
-            self.update_grid_geometry();
+            if self.configured {
+                self.update_grid_geometry();
+            }
             self.update_cursor_shape(false);
         }
     }
@@ -889,12 +998,14 @@ impl App {
             }
             KeyAction::ZoomFont(delta) => {
                 let next = (self.font.base_px() + delta).clamp(9.0, 42.0);
-                self.font.set_base_px(next);
-                self.update_grid_geometry();
+                if self.font.set_base_px(next) {
+                    self.update_grid_geometry();
+                }
             }
             KeyAction::ResetFont => {
-                self.font.set_base_px(self.default_font_px);
-                self.update_grid_geometry();
+                if self.font.set_base_px(self.default_font_px) {
+                    self.update_grid_geometry();
+                }
             }
             KeyAction::None => {}
         }
@@ -1001,9 +1112,10 @@ impl App {
         }
     }
 
-    /// Renders the top bar + dirty terminal rows into a Wayland shared-memory buffer with
+    /// Renders the top bar + dirty terminal rows into a persistent 2-slot Wayland shared-memory
+    /// buffer ring with buffer-age dirty union, hard `MAX_SHM_POOL_BYTES` / in-flight caps,
     /// partial `damage_buffer` rects, opaque region hint, lazy `SlotPool` allocation, and
-    /// `2.5x` high-water shrinking. Returns `true` only when a frame was committed.
+    /// unreleased-buffer-safe `2.5x` high-water shrinking. Returns `true` only when committed.
     pub fn draw(&mut self) -> bool {
         let scale_120 = self.scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let logical_w = self.logical_width.min(MAX_LOGICAL_DIM);
@@ -1042,13 +1154,40 @@ impl App {
             return false;
         };
 
+        // Reclaim any retired buffers from prior sizes once the compositor releases them.
+        self.retired_buffers
+            .retain(|b| b.slot().has_active_buffers());
+
         if self.buf_dimensions != (width, height) {
-            self.buffer = None;
+            for slot in &mut self.buffers {
+                if let Some(buf) = slot.take() {
+                    if buf.slot().has_active_buffers() {
+                        self.retired_buffers.push(buf);
+                    }
+                }
+            }
+            self.active_buffer_idx = 0;
+            self.prev_frame_dirty = DirtyState::default();
+            self.prev_frame_topbar = false;
             self.buf_dimensions = (width, height);
             self.force_full_redraw = true;
+        }
 
+        // Only replace and shrink the `SlotPool` when zero unreleased buffers pin the old memfd.
+        let any_active = !self.retired_buffers.is_empty()
+            || self
+                .buffers
+                .iter()
+                .flatten()
+                .any(|b| b.slot().has_active_buffers());
+        if !any_active {
             if let Some(pool) = self.pool.as_ref() {
                 if should_shrink_pool(pool.len(), needed_bytes) {
+                    self.buffers = [None, None];
+                    self.active_buffer_idx = 0;
+                    self.prev_frame_dirty = DirtyState::default();
+                    self.prev_frame_topbar = false;
+                    self.force_full_redraw = true;
                     if let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) {
                         self.pool = Some(new_pool);
                     }
@@ -1056,7 +1195,7 @@ impl App {
             }
         }
 
-        let mut dirty = self.term.take_dirty_state();
+        let mut cur_frame_dirty = dirty_state_union(self.pending_dirty, self.term.take_dirty_state());
         let cur_cursor = if self.term.cursor_visible {
             let vy = self.term.cursor_y.saturating_add(self.term.display_offset);
             (vy < self.term.rows).then_some((self.term.cursor_x, vy))
@@ -1065,28 +1204,32 @@ impl App {
         };
 
         if self.force_full_redraw {
-            dirty.all = true;
+            cur_frame_dirty.all = true;
         }
         if self.prev_focused != self.focused && self.term.cursor_shape == CursorShape::Block {
             if let Some((_cx, visual_cursor_y)) = cur_cursor {
-                dirty.mark_row(visual_cursor_y);
+                cur_frame_dirty.mark_row(visual_cursor_y);
             }
         }
         if self.prev_cursor != cur_cursor {
             if let Some((_ox, oy)) = self.prev_cursor {
-                dirty.mark_row(oy);
+                cur_frame_dirty.mark_row(oy);
             }
             if let Some((_nx, ny)) = cur_cursor {
-                dirty.mark_row(ny);
+                cur_frame_dirty.mark_row(ny);
             }
         }
-        let mut dirty_topbar = self.dirty_topbar
+        let cur_frame_topbar = self.dirty_topbar
             || self.force_full_redraw
             || self.prev_display_offset != self.term.display_offset;
 
-        let has_dirty_rows =
-            dirty.all || (dirty.rows[0] | dirty.rows[1] | dirty.rows[2] | dirty.rows[3]) != 0;
-        if !self.force_full_redraw && !dirty_topbar && !has_dirty_rows && self.buffer.is_some() {
+        let has_any_buffer = self.buffers[0].is_some() || self.buffers[1].is_some();
+        if !self.force_full_redraw
+            && !cur_frame_topbar
+            && !dirty_state_has_rows(cur_frame_dirty)
+            && has_any_buffer
+        {
+            self.pending_dirty = DirtyState::default();
             self.dirty_topbar = false;
             self.prev_cursor = cur_cursor;
             self.prev_focused = self.focused;
@@ -1095,50 +1238,154 @@ impl App {
             return false;
         }
 
-        let pool = match self.pool.as_mut() {
-            Some(pool) => pool,
-            None => {
-                let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) else {
-                    self.force_full_redraw = true;
-                    return false;
-                };
-                self.pool.insert(new_pool)
-            }
-        };
-
-        if self.buffer.is_none() {
-            let Ok((new_buf, _)) =
-                pool.create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
-            else {
+        if self.pool.is_none() {
+            let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) else {
+                self.pending_dirty = cur_frame_dirty;
+                self.dirty_topbar = cur_frame_topbar;
                 self.force_full_redraw = true;
                 return false;
             };
-            self.buffer = Some(new_buf);
-            self.force_full_redraw = true;
-            dirty.all = true;
-            dirty_topbar = true;
+            self.pool = Some(new_pool);
         }
 
-        let Some(buffer) = self.buffer.as_mut() else {
-            self.force_full_redraw = true;
+        let active_idx = self.active_buffer_idx & 1;
+        let other_idx = 1 - active_idx;
+        let active_ready = self.buffers[active_idx]
+            .as_ref()
+            .is_some_and(|b| !b.slot().has_active_buffers());
+        let other_ready = self.buffers[other_idx]
+            .as_ref()
+            .is_some_and(|b| !b.slot().has_active_buffers());
+
+        let (mut target_idx, mut render_dirty, mut render_dirty_topbar, newly_allocated) =
+            if active_ready {
+                (active_idx, cur_frame_dirty, cur_frame_topbar, false)
+            } else if self.buffers[active_idx].is_none() {
+                (active_idx, cur_frame_dirty, cur_frame_topbar, true)
+            } else if other_ready {
+                (
+                    other_idx,
+                    dirty_state_union(cur_frame_dirty, self.prev_frame_dirty),
+                    cur_frame_topbar || self.prev_frame_topbar,
+                    false,
+                )
+            } else if self.buffers[other_idx].is_none() {
+                (other_idx, cur_frame_dirty, cur_frame_topbar, true)
+            } else {
+                // Both slots are still held by the compositor: never allocate a 3rd buffer.
+                self.pending_dirty = cur_frame_dirty;
+                self.dirty_topbar = cur_frame_topbar;
+                self.dirty = true;
+                return false;
+            };
+
+        if newly_allocated {
+            let pool_len = self.pool.as_ref().map_or(0, SlotPool::len);
+            let live_buffers = self.buffers.iter().flatten().count() + self.retired_buffers.len();
+            let in_flight_buffers = self
+                .buffers
+                .iter()
+                .flatten()
+                .chain(self.retired_buffers.iter())
+                .filter(|b| b.slot().has_active_buffers())
+                .count();
+            let live_slot_bytes: usize = self
+                .buffers
+                .iter()
+                .flatten()
+                .chain(self.retired_buffers.iter())
+                .map(|b| b.slot().len())
+                .sum();
+
+            match plan_slot_allocation(
+                pool_len,
+                live_buffers,
+                in_flight_buffers,
+                live_slot_bytes,
+                needed_bytes,
+            ) {
+                SlotAllocPlan::Direct => {}
+                SlotAllocPlan::ResizeThenAlloc(target_len) => {
+                    let Some(pool) = self.pool.as_mut() else {
+                        self.pending_dirty = cur_frame_dirty;
+                        self.dirty_topbar = cur_frame_topbar;
+                        self.dirty = true;
+                        return false;
+                    };
+                    if pool.resize(target_len).is_err() {
+                        self.pending_dirty = cur_frame_dirty;
+                        self.dirty_topbar = cur_frame_topbar;
+                        self.dirty = true;
+                        return false;
+                    }
+                }
+                SlotAllocPlan::ReplacePool => {
+                    let Ok(new_pool) = SlotPool::new(needed_bytes, &self.shm) else {
+                        self.pending_dirty = cur_frame_dirty;
+                        self.dirty_topbar = cur_frame_topbar;
+                        self.dirty = true;
+                        return false;
+                    };
+                    for slot in &mut self.buffers {
+                        if let Some(buf) = slot.take() {
+                            if buf.slot().has_active_buffers() {
+                                self.retired_buffers.push(buf);
+                            }
+                        }
+                    }
+                    self.active_buffer_idx = 0;
+                    self.prev_frame_dirty = DirtyState::default();
+                    self.prev_frame_topbar = false;
+                    target_idx = 0;
+                    self.pool = Some(new_pool);
+                }
+                SlotAllocPlan::Reject => {
+                    self.pending_dirty = cur_frame_dirty;
+                    self.dirty_topbar = cur_frame_topbar;
+                    self.dirty = true;
+                    return false;
+                }
+            }
+
+            let Some(pool) = self.pool.as_mut() else {
+                self.pending_dirty = cur_frame_dirty;
+                self.dirty_topbar = cur_frame_topbar;
+                self.dirty = true;
+                return false;
+            };
+            let Ok((new_buf, _)) =
+                pool.create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
+            else {
+                self.pending_dirty = cur_frame_dirty;
+                self.dirty_topbar = cur_frame_topbar;
+                self.force_full_redraw = true;
+                self.dirty = true;
+                return false;
+            };
+            self.buffers[target_idx] = Some(new_buf);
+            render_dirty.all = true;
+            render_dirty_topbar = true;
+        }
+
+        let Some(pool) = self.pool.as_mut() else {
+            self.pending_dirty = cur_frame_dirty;
+            self.dirty_topbar = cur_frame_topbar;
+            self.dirty = true;
             return false;
         };
 
-        let raw_slice = match pool.canvas(buffer) {
-            Some(slice) => slice,
-            None => {
-                let Ok((next_buffer, slice)) =
-                    pool.create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
-                else {
-                    self.force_full_redraw = true;
-                    return false;
-                };
-                *buffer = next_buffer;
-                self.force_full_redraw = true;
-                dirty.all = true;
-                dirty_topbar = true;
-                slice
-            }
+        let Some(buffer) = self.buffers[target_idx].as_ref() else {
+            self.pending_dirty = cur_frame_dirty;
+            self.dirty_topbar = cur_frame_topbar;
+            self.dirty = true;
+            return false;
+        };
+
+        let Some(raw_slice) = pool.canvas(buffer) else {
+            self.pending_dirty = cur_frame_dirty;
+            self.dirty_topbar = cur_frame_topbar;
+            self.dirty = true;
+            return false;
         };
 
         let mut canvas = Canvas::new(raw_slice, width as usize, height as usize);
@@ -1165,13 +1412,14 @@ impl App {
                 focused: self.focused,
                 scale_120,
                 padding_logical: self.padding_logical,
-                dirty,
-                dirty_topbar,
+                dirty: render_dirty,
+                dirty_topbar: render_dirty_topbar,
             },
             &mut self.damage_buf,
         );
 
-        if self.damage_buf.is_empty() && !self.force_full_redraw {
+        if self.damage_buf.is_empty() && !self.force_full_redraw && !newly_allocated {
+            self.pending_dirty = DirtyState::default();
             self.force_full_redraw = false;
             self.dirty_topbar = false;
             self.prev_cursor = cur_cursor;
@@ -1214,6 +1462,15 @@ impl App {
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             self.frame_pending = true;
             self.window.commit();
+            record_committed_frame_dirty(
+                &mut self.active_buffer_idx,
+                &mut self.prev_frame_dirty,
+                &mut self.prev_frame_topbar,
+                target_idx,
+                cur_frame_dirty,
+                cur_frame_topbar,
+            );
+            self.pending_dirty = DirtyState::default();
             self.force_full_redraw = false;
             self.dirty_topbar = false;
             self.prev_cursor = cur_cursor;
@@ -1223,6 +1480,9 @@ impl App {
             return true;
         }
 
+        self.pending_dirty = cur_frame_dirty;
+        self.dirty_topbar = cur_frame_topbar;
+        self.dirty = true;
         false
     }
 }
@@ -1480,5 +1740,139 @@ mod tests {
             SyncTimerAction::DisarmAndRedraw
         );
         assert_eq!(last_epoch, 3);
+    }
+
+    #[test]
+    fn dirty_state_union_and_ring_buffer_age_tracking() {
+        let mut a = DirtyState::empty();
+        a.mark_row(2);
+        a.mark_row(65);
+        let mut b = DirtyState::empty();
+        b.mark_row(130);
+        b.mark_row(200);
+
+        let u = dirty_state_union(a, b);
+        assert!(!u.all);
+        assert!(dirty_state_has_rows(u));
+        for row in [2, 65, 130, 200] {
+            assert!(u.is_row_dirty(row));
+        }
+        assert!(!u.is_row_dirty(0));
+        assert!(!u.is_row_dirty(3));
+
+        let with_all = dirty_state_union(a, DirtyState::all());
+        assert!(with_all.all);
+
+        // Simulate age-1 reuse followed by age-N swap to the other slot.
+        let mut active_idx = 0usize;
+        let mut prev_dirty = DirtyState::empty();
+        let mut prev_topbar = false;
+
+        // Frame 1 on slot 1 (swap): slot 0 misses row 3.
+        let mut f1 = DirtyState::empty();
+        f1.mark_row(3);
+        record_committed_frame_dirty(&mut active_idx, &mut prev_dirty, &mut prev_topbar, 1, f1, false);
+        assert_eq!(active_idx, 1);
+        assert!(prev_dirty.is_row_dirty(3));
+        assert!(!prev_topbar);
+
+        // Frame 2 reuses slot 1 (age-1): slot 0 now misses BOTH row 3 and row 5 (plus topbar).
+        let mut f2 = DirtyState::empty();
+        f2.mark_row(5);
+        record_committed_frame_dirty(&mut active_idx, &mut prev_dirty, &mut prev_topbar, 1, f2, true);
+        assert_eq!(active_idx, 1);
+        assert!(prev_dirty.is_row_dirty(3));
+        assert!(prev_dirty.is_row_dirty(5));
+        assert!(prev_topbar);
+
+        // Frame 3 switches back to slot 0: render union covers rows 3, 5, and 9 + topbar,
+        // and slot 1 now only missed row 9 (not topbar).
+        let mut f3 = DirtyState::empty();
+        f3.mark_row(9);
+        let render_dirty = dirty_state_union(f3, prev_dirty);
+        assert!(render_dirty.is_row_dirty(3));
+        assert!(render_dirty.is_row_dirty(5));
+        assert!(render_dirty.is_row_dirty(9));
+        record_committed_frame_dirty(&mut active_idx, &mut prev_dirty, &mut prev_topbar, 0, f3, false);
+        assert_eq!(active_idx, 0);
+        assert!(!prev_dirty.is_row_dirty(3));
+        assert!(!prev_dirty.is_row_dirty(5));
+        assert!(prev_dirty.is_row_dirty(9));
+        assert!(!prev_topbar);
+    }
+
+    #[test]
+    fn slot_allocation_plan_enforces_pool_and_in_flight_caps() {
+        let fhd = 1920 * 1080 * 4;
+        // Initial 1st and 2nd slots at 1080p allocate directly.
+        assert_eq!(plan_slot_allocation(fhd, 0, 0, 0, fhd), SlotAllocPlan::Direct);
+        assert_eq!(
+            plan_slot_allocation(fhd, 1, 1, align_slot_bytes(fhd), fhd),
+            SlotAllocPlan::Direct
+        );
+
+        // Maximum single buffer (128 MiB) allows 2 slots up to MAX_SHM_POOL_BYTES (256 MiB).
+        assert_eq!(
+            plan_slot_allocation(MAX_SHM_BUFFER_BYTES, 0, 0, 0, MAX_SHM_BUFFER_BYTES),
+            SlotAllocPlan::Direct
+        );
+        assert_eq!(
+            plan_slot_allocation(
+                MAX_SHM_BUFFER_BYTES,
+                1,
+                1,
+                MAX_SHM_BUFFER_BYTES,
+                MAX_SHM_BUFFER_BYTES
+            ),
+            SlotAllocPlan::Direct
+        );
+
+        // 2 unreleased in-flight buffers ALWAYS block a 3rd allocation (prevents withhold-release DoS).
+        assert_eq!(
+            plan_slot_allocation(fhd * 2, 2, MAX_IN_FLIGHT_BUFFERS, fhd * 2, fhd),
+            SlotAllocPlan::Reject
+        );
+
+        // When pool_len > MAX_SHM_POOL_BYTES / 2, explicit resize prevents SCTK's 2x doubling overshoot.
+        let pool_160m = 160 * 1024 * 1024;
+        let buf_80m = 80 * 1024 * 1024;
+        assert_eq!(
+            plan_slot_allocation(pool_160m, 1, 1, buf_80m, buf_80m),
+            SlotAllocPlan::ResizeThenAlloc(pool_160m + buf_80m)
+        );
+
+        // Oversized/fragmented pools with 1 active buffer replace the pool cleanly instead of
+        // deadlocking a compositor that holds the front buffer until the next commit.
+        let pool_180m = 180 * 1024 * 1024;
+        let buf_90m = 90 * 1024 * 1024;
+        assert_eq!(
+            plan_slot_allocation(pool_180m, 1, 1, buf_90m, buf_90m),
+            SlotAllocPlan::ReplacePool
+        );
+        let buf_103m = 103 * 1024 * 1024;
+        assert_eq!(
+            plan_slot_allocation(MAX_SHM_POOL_BYTES, 1, 1, buf_103m, buf_103m),
+            SlotAllocPlan::ReplacePool
+        );
+
+        // Live slot bytes + new buffer exceeding MAX_SHM_POOL_BYTES is still strictly rejected.
+        let pool_200m = 200 * 1024 * 1024;
+        assert_eq!(
+            plan_slot_allocation(pool_200m, 1, 1, pool_200m, buf_80m),
+            SlotAllocPlan::Reject
+        );
+
+        // Empty pool at MAX_SHM_POOL_BYTES reuses coalesced free space directly.
+        assert_eq!(
+            plan_slot_allocation(MAX_SHM_POOL_BYTES, 0, 0, 0, MAX_SHM_BUFFER_BYTES),
+            SlotAllocPlan::Direct
+        );
+
+        // Zero or oversized buffer requests are rejected.
+        assert_eq!(plan_slot_allocation(fhd, 0, 0, 0, 0), SlotAllocPlan::Reject);
+        assert_eq!(
+            plan_slot_allocation(fhd, 0, 0, 0, MAX_SHM_BUFFER_BYTES + 4),
+            SlotAllocPlan::Reject
+        );
     }
 }

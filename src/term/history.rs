@@ -1,7 +1,8 @@
 use crate::clipboard::{GridPoint, MAX_PASTE_BYTES, Selection, word_bounds_at};
 
 use super::{
-    CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER, CELL_WRAP, Cell, Terminal,
+    CELL_STRIKETHROUGH, CELL_UNDERCURL, CELL_UNDERLINE, CELL_WIDE_SPACER, CELL_WRAP, Cell,
+    MAX_SCROLLBACK_CELLS, Terminal,
 };
 
 impl Terminal {
@@ -181,6 +182,7 @@ impl Terminal {
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
         self.scrollback.shrink_to_fit();
+        self.scrollback_cells = 0;
         self.display_offset = 0;
         self.selection = None;
         self.mark_all_dirty();
@@ -201,25 +203,50 @@ impl Terminal {
     /// Pushes a live grid row (`0..rows`) into the compact scrollback ring buffer, trimming
     /// trailing blank cells so sparse terminal output uses minimal heap memory.
     pub(crate) fn push_grid_row_to_scrollback(&mut self, grid_row: usize) {
+        self.push_grid_row_to_scrollback_with_cell_cap(grid_row, MAX_SCROLLBACK_CELLS);
+    }
+
+    pub(crate) fn push_grid_row_to_scrollback_with_cell_cap(
+        &mut self,
+        grid_row: usize,
+        max_cells: usize,
+    ) {
         if self.max_scrollback == 0 {
             return;
         }
         let default_bg = self.default_bg;
         let keep_flags =
             CELL_WRAP | CELL_WIDE_SPACER | CELL_UNDERLINE | CELL_UNDERCURL | CELL_STRIKETHROUGH;
-        let row_slice = self.row_cells(grid_row);
-        let trimmed_len = row_slice
+        let row_off = self.phys_row_offset(grid_row);
+        let cols = self.cols;
+        let trimmed_len = self.cells[row_off..row_off + cols]
             .iter()
             .rposition(|c| c.ch != ' ' || c.bg != default_bg || (c.flags & keep_flags) != 0)
             .map_or(0, |idx| idx + 1);
 
-        let compact: Box<[Cell]> = Box::from(&row_slice[..trimmed_len]);
-
-        if self.scrollback.len() == self.max_scrollback {
-            let _ = self.scrollback.pop_front();
-            self.shift_selection_after_eviction(0);
+        let mut reused: Option<Box<[Cell]>> = None;
+        while !self.scrollback.is_empty()
+            && (self.scrollback.len() >= self.max_scrollback
+                || self.scrollback_cells.saturating_add(trimmed_len) > max_cells)
+        {
+            if let Some(evicted) = self.scrollback.pop_front() {
+                self.scrollback_cells = self.scrollback_cells.saturating_sub(evicted.len());
+                self.shift_selection_after_eviction(0);
+                if reused.is_none() && evicted.len() == trimmed_len {
+                    reused = Some(evicted);
+                }
+            }
         }
+
+        let compact = if let Some(mut buf) = reused {
+            buf.copy_from_slice(&self.cells[row_off..row_off + trimmed_len]);
+            buf
+        } else {
+            Box::from(&self.cells[row_off..row_off + trimmed_len])
+        };
+
         self.scrollback.push_back(compact);
+        self.scrollback_cells = self.scrollback_cells.saturating_add(trimmed_len);
 
         if self.display_offset > 0 {
             self.display_offset = (self.display_offset + 1).min(self.scrollback.len());

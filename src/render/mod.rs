@@ -413,8 +413,8 @@ fn render_row(
     }
 
     // Pass 2: Procedural box/block/braille drawing, font glyph blitting, and SGR decorations.
-    let focused_block_cursor_on_row =
-        cursor_on_row && ctx.focused && term.cursor_shape == CursorShape::Block;
+    let block_cursor_on_row = cursor_on_row && term.cursor_shape == CursorShape::Block;
+    let focused_block_cursor_on_row = block_cursor_on_row && ctx.focused;
     for (col, cell) in row_cells[..col_limit].iter().enumerate() {
         if cell.is_wide_spacer() {
             continue;
@@ -434,8 +434,16 @@ fn render_row(
             ctx.cell_w
         };
 
+        let on_block_cursor = block_cursor_on_row && col == term.cursor_x;
         let on_focused_block = focused_block_cursor_on_row && col == term.cursor_x;
         let is_selected = is_col_selected(col);
+        let eff_bg = if on_focused_block {
+            ctx.cursor_bg
+        } else if is_selected {
+            SELECTION_BG
+        } else {
+            cell.bg
+        };
         let mut fg = if on_focused_block {
             ctx.cursor_text_fg
         } else if is_selected {
@@ -444,7 +452,6 @@ fn render_row(
             cell.fg
         };
         if cell.is_dim() && !on_focused_block {
-            let eff_bg = if is_selected { SELECTION_BG } else { cell.bg };
             fg = dim_color(fg, eff_bg);
         }
 
@@ -466,6 +473,22 @@ fn render_row(
                     italic: cell.is_italic(),
                     bold_dx: ctx.bold_dx,
                 };
+                // Cell clipping guarantees uniform `eff_bg` except on an unfocused hollow block
+                // cursor (which strokes a border over the cell) or a split-bg/cursor wide spacer.
+                let uniform_bg = if on_block_cursor {
+                    ctx.focused
+                } else if cell.is_wide() && col + 1 < col_limit {
+                    let spacer_selected = is_col_selected(col + 1);
+                    let spacer_bg = if spacer_selected {
+                        SELECTION_BG
+                    } else {
+                        row_cells[col + 1].bg
+                    };
+                    spacer_bg == eff_bg && !(block_cursor_on_row && col + 1 == term.cursor_x)
+                } else {
+                    true
+                };
+                let solid_bg = uniform_bg.then_some(eff_bg);
                 batch.draw_grid_char_styled(
                     canvas,
                     cell_x,
@@ -474,6 +497,7 @@ fn render_row(
                     ctx.cell_h,
                     cell.ch,
                     fg,
+                    solid_bg,
                     style,
                 );
             }
@@ -962,6 +986,40 @@ mod tests {
         assert_eq!(
             count_color_in_rect(&canvas, 0, cell_h * 3, cell_w * 6, cell_h, SELECTION_BG),
             0
+        );
+    }
+
+    #[test]
+    fn unfocused_hollow_block_cursor_preserves_border_under_glyph() {
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let width = cell_w * 4;
+        let height = cell_h * 2;
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+
+        let fg = Rgb(0xCD, 0xD6, 0xF4);
+        let bg = Rgb(0x1E, 0x1E, 0x2E);
+        let cursor = Rgb(0xFF, 0x55, 0x00);
+        let mut term = Terminal::with_config(4, 2, fg, bg, 100);
+        term.set_cursor_color(Some(cursor));
+        term.cursor_shape = CursorShape::Block;
+        feed(&mut term, b"M\x1b[1;1H");
+
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        params.focused = false;
+        render_frame(&mut canvas, &mut font, params);
+
+        // Top and bottom 1px borders of the unfocused hollow block cursor must remain intact
+        // (solid-bg overwrite would have erased cursor border pixels where glyph alpha == 0).
+        let top_cursor_px = count_color_in_rect(&canvas, 0, 0, cell_w, 1, cursor);
+        let bottom_cursor_px = count_color_in_rect(&canvas, 0, cell_h - 1, cell_w, 1, cursor);
+        assert!(
+            top_cursor_px >= cell_w / 2 && bottom_cursor_px >= cell_w / 2,
+            "unfocused hollow block cursor border must be preserved (top={top_cursor_px}, bottom={bottom_cursor_px})"
         );
     }
 }

@@ -213,11 +213,16 @@ impl PointerState {
 
     /// Returns `true` when the pointer is currently positioned over the rendered top bar.
     pub fn is_over_topbar(&self, scale_120: u32, show_topbar: bool) -> bool {
-        if !show_topbar {
+        if !show_topbar
+            || !self.pos.0.is_finite()
+            || !self.pos.1.is_finite()
+            || self.pos.0 < 0.0
+            || self.pos.1 < 0.0
+        {
             return false;
         }
         let scale_clamped = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
-        let py = (self.pos.1 * (f64::from(scale_clamped) / 120.0)).max(0.0) as usize;
+        let py = (self.pos.1 * (f64::from(scale_clamped) / 120.0)) as usize;
         py < topbar_height_phys(true, scale_clamped)
     }
 
@@ -378,12 +383,17 @@ mod tests {
         );
         assert!(!ptr.is_over_topbar(scale_120, true));
 
-        // Negative / above topbar clamps to (0, 0) and detects topbar hover
+        // Negative coords clamp grid_cell to (0, 0) but must NOT report topbar hover
         ptr.pos = (-50.0, 0.0);
         assert_eq!(
             ptr.grid_cell(scale_120, true, padding, cell_w, cell_h, 80, 24),
             (0, 0)
         );
+        assert!(!ptr.is_over_topbar(scale_120, true));
+        assert!(!ptr.is_over_topbar(scale_120, false));
+
+        // Valid positive coords inside topbar detect topbar hover
+        ptr.pos = (10.0, 0.0);
         assert!(ptr.is_over_topbar(scale_120, true));
         assert!(!ptr.is_over_topbar(scale_120, false));
 
@@ -742,5 +752,47 @@ mod tests {
         ptr.mark_topbar_button_pressed(BTN_LEFT);
         let _ = ptr.clear_close_button_state();
         assert!(!ptr.consume_topbar_button_release(BTN_LEFT));
+    }
+
+    #[test]
+    fn is_over_topbar_rejects_non_finite_and_negative_coords() {
+        let mut ptr = PointerState::default();
+        let bad_coords = [
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::INFINITY),
+            (-1.0, 0.0),
+            (0.0, -1.0),
+            (-50.0, -10.0),
+            (-0.0001, 5.0),
+            (5.0, -0.0001),
+        ];
+        for bad in bad_coords {
+            ptr.pos = bad;
+            assert!(
+                !ptr.is_over_topbar(120, true),
+                "expected is_over_topbar to reject {bad:?} at 1.0x"
+            );
+            assert!(
+                !ptr.is_over_topbar(240, true),
+                "expected is_over_topbar to reject {bad:?} at 2.0x"
+            );
+        }
+
+        // Valid coordinates inside the topbar return true when shown, false when hidden.
+        ptr.pos = (0.0, 0.0);
+        assert!(ptr.is_over_topbar(120, true));
+        assert!(!ptr.is_over_topbar(120, false));
+
+        ptr.pos = (100.0, (TOPBAR_HEIGHT_LOGICAL - 1) as f64);
+        assert!(ptr.is_over_topbar(180, true));
+
+        // Exact lower boundary of topbar is outside.
+        ptr.pos = (100.0, TOPBAR_HEIGHT_LOGICAL as f64);
+        assert!(!ptr.is_over_topbar(120, true));
     }
 }

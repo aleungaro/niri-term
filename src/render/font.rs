@@ -14,7 +14,7 @@ use ttf_parser::{Face, GlyphId};
 
 use crate::term::color::Rgb;
 
-use super::canvas::Canvas;
+use super::canvas::{Canvas, fast_div255};
 use super::font_mmap::MappedFont;
 use super::raster::{RasterizedGlyph, empty_glyph, rasterize_glyph};
 
@@ -51,8 +51,11 @@ pub struct GlyphBatch<'a> {
     fallback: &'a OnceCell<Option<MappedFont>>,
     fallback_face: Option<Face<'a>>,
     px: f32,
+    px_key: u16,
     baseline: isize,
     ascii_cache: &'a mut [Option<RasterizedGlyph>; ASCII_COUNT],
+    ascii_bold_cache: &'a mut Option<Box<[Option<RasterizedGlyph>; ASCII_COUNT]>>,
+    ascii_bold_dx: &'a mut usize,
     hot_cache: &'a mut HashMap<(char, u16), RasterizedGlyph>,
     cold_cache: &'a mut HashMap<(char, u16), RasterizedGlyph>,
     hot_bytes: &'a mut usize,
@@ -63,6 +66,8 @@ pub struct GlyphBatch<'a> {
 impl<'a> GlyphBatch<'a> {
     /// Draws a grid character at `(cell_x, cell_y)` with optional bold/italic styling,
     /// strictly clipped to `[cell_x, cell_x + span_w)` × `[cell_y, cell_y + cell_h)`.
+    /// When `solid_bg` is `Some(bg)`, the single-pass (or first-pass) blit blends against `bg`
+    /// directly without reading framebuffer pixels.
     pub fn draw_grid_char_styled(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -72,6 +77,7 @@ impl<'a> GlyphBatch<'a> {
         cell_h: usize,
         ch: char,
         fg: Rgb,
+        solid_bg: Option<Rgb>,
         style: GlyphStyle,
     ) {
         let baseline = self.baseline;
@@ -83,6 +89,44 @@ impl<'a> GlyphBatch<'a> {
         );
         if (' '..='~').contains(&ch) {
             let idx = (ch as usize) - ASCII_FIRST;
+            if style.bold && !style.italic {
+                let dx = style.bold_dx.max(1);
+                if dx <= 4 {
+                    if *self.ascii_bold_dx != dx {
+                        *self.ascii_bold_cache = None;
+                        *self.ascii_bold_dx = dx;
+                    }
+                    let bold_table = self
+                        .ascii_bold_cache
+                        .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                    let ascii_cache = &mut *self.ascii_cache;
+                    let primary_face = &mut self.primary_face;
+                    let primary_bytes = self.primary_bytes;
+                    let fallback = self.fallback;
+                    let fallback_face = &mut self.fallback_face;
+                    let px = self.px;
+                    let bold_glyph = bold_table[idx].get_or_insert_with(|| {
+                        let base = ascii_cache[idx].get_or_insert_with(|| {
+                            let face = ensure_primary_face(primary_face, primary_bytes);
+                            rasterize_with_face(face, fallback, fallback_face, ch, px)
+                        });
+                        dilate_glyph_horizontal(base, dx)
+                    });
+                    blit_glyph_clipped(
+                        canvas,
+                        cell_x,
+                        cell_y,
+                        baseline,
+                        bold_glyph,
+                        fg,
+                        solid_bg,
+                        GlyphStyle::default(),
+                        clip,
+                    );
+                    return;
+                }
+            }
+
             let primary_face = &mut self.primary_face;
             let primary_bytes = self.primary_bytes;
             let fallback = self.fallback;
@@ -92,17 +136,23 @@ impl<'a> GlyphBatch<'a> {
                 let face = ensure_primary_face(primary_face, primary_bytes);
                 rasterize_with_face(face, fallback, fallback_face, ch, px)
             });
-            blit_glyph_clipped(canvas, cell_x, cell_y, baseline, glyph, fg, style, clip);
+            blit_glyph_clipped(
+                canvas, cell_x, cell_y, baseline, glyph, fg, solid_bg, style, clip,
+            );
             return;
         }
 
-        let key = (ch, px_key(self.px));
+        let key = (ch, self.px_key);
         if let Some(glyph) = self.hot_cache.get(&key) {
-            blit_glyph_clipped(canvas, cell_x, cell_y, baseline, glyph, fg, style, clip);
+            blit_glyph_clipped(
+                canvas, cell_x, cell_y, baseline, glyph, fg, solid_bg, style, clip,
+            );
             return;
         }
         let glyph = self.promote_or_rasterize_hot(key, ch, self.px);
-        blit_glyph_clipped(canvas, cell_x, cell_y, baseline, glyph, fg, style, clip);
+        blit_glyph_clipped(
+            canvas, cell_x, cell_y, baseline, glyph, fg, solid_bg, style, clip,
+        );
     }
 
     /// Draws a character at an explicit pixel size and baseline (used by UI chrome like the top bar),
@@ -186,6 +236,8 @@ pub struct FontRenderer {
     baseline: isize,
     metrics_cache: HashMap<u16, (usize, usize, isize)>,
     ascii_cache: Box<[Option<RasterizedGlyph>; ASCII_COUNT]>,
+    ascii_bold_cache: Option<Box<[Option<RasterizedGlyph>; ASCII_COUNT]>>,
+    ascii_bold_dx: usize,
     hot_cache: HashMap<(char, u16), RasterizedGlyph>,
     cold_cache: HashMap<(char, u16), RasterizedGlyph>,
     hot_bytes: usize,
@@ -200,7 +252,7 @@ impl FontRenderer {
     }
 
     pub fn with_font(base_px: f32, config_font_path: Option<&str>) -> Result<Self, String> {
-        let primary = load_primary_font(config_font_path)?;
+        let (primary, primary_is_fallback) = load_primary_font(config_font_path)?;
         let (cell_width, cell_height, baseline) = {
             let face = Face::parse(primary.as_bytes(), 0)
                 .map_err(|e| format!("Failed to parse font: {e:?}"))?;
@@ -208,10 +260,14 @@ impl FontRenderer {
         };
         let mut metrics_cache = HashMap::new();
         metrics_cache.insert(px_key(base_px), (cell_width, cell_height, baseline));
+        let fallback = OnceCell::new();
+        if primary_is_fallback {
+            let _ = fallback.set(None);
+        }
 
         Ok(Self {
             primary,
-            fallback: OnceCell::new(),
+            fallback,
             base_px,
             scale_120: 120,
             px: base_px,
@@ -220,6 +276,8 @@ impl FontRenderer {
             baseline,
             metrics_cache,
             ascii_cache: Box::new(std::array::from_fn(|_| None)),
+            ascii_bold_cache: None,
+            ascii_bold_dx: 0,
             hot_cache: HashMap::new(),
             cold_cache: HashMap::new(),
             hot_bytes: 0,
@@ -237,10 +295,14 @@ impl FontRenderer {
         }
     }
 
-    pub fn set_base_px(&mut self, base_px: f32) {
-        if (self.base_px - base_px).abs() > 0.1 {
+    /// Updates logical base font size; returns `true` only when `self.base_px` actually changed.
+    pub fn set_base_px(&mut self, base_px: f32) -> bool {
+        if base_px.is_finite() && base_px > 0.0 && (self.base_px - base_px).abs() > 0.1 {
             self.base_px = base_px;
             self.recompute_metrics();
+            true
+        } else {
+            false
         }
     }
 
@@ -256,8 +318,11 @@ impl FontRenderer {
             fallback: &self.fallback,
             fallback_face: None,
             px: self.px,
+            px_key: px_key(self.px),
             baseline: self.baseline,
             ascii_cache: &mut self.ascii_cache,
+            ascii_bold_cache: &mut self.ascii_bold_cache,
+            ascii_bold_dx: &mut self.ascii_bold_dx,
             hot_cache: &mut self.hot_cache,
             cold_cache: &mut self.cold_cache,
             hot_bytes: &mut self.hot_bytes,
@@ -271,6 +336,8 @@ impl FontRenderer {
         for slot in self.ascii_cache.iter_mut() {
             *slot = None;
         }
+        self.ascii_bold_cache = None;
+        self.ascii_bold_dx = 0;
         let _ = mem::take(&mut self.hot_cache);
         let _ = mem::take(&mut self.cold_cache);
         self.hot_bytes = 0;
@@ -339,6 +406,7 @@ impl FontRenderer {
             cell_h,
             ch,
             fg,
+            None,
             GlyphStyle::default(),
         );
     }
@@ -419,6 +487,52 @@ fn blit_glyph(
     }
 }
 
+/// Pre-dilates a glyph horizontally by `dx` pixels via exact Porter-Duff Over
+/// (`a1 + a2 - fast_div255(a1 * a2)`), allowing bold ASCII glyphs to blit in a single pass.
+fn dilate_glyph_horizontal(base: &RasterizedGlyph, dx: usize) -> RasterizedGlyph {
+    let src_w = base.width as usize;
+    let src_h = base.height as usize;
+    if src_w == 0 || src_h == 0 || dx == 0 {
+        return empty_glyph();
+    }
+    let Some(src_len) = src_w.checked_mul(src_h) else {
+        return empty_glyph();
+    };
+    if base.bitmap.len() < src_len {
+        return empty_glyph();
+    }
+    let Some(out_w) = src_w.checked_add(dx).filter(|&w| w <= u16::MAX as usize) else {
+        return empty_glyph();
+    };
+    let Some(out_len) = out_w.checked_mul(src_h) else {
+        return empty_glyph();
+    };
+
+    let mut bitmap = vec![0u8; out_len];
+    for row in 0..src_h {
+        let src_row = &base.bitmap[row * src_w..(row + 1) * src_w];
+        let dst_row = &mut bitmap[row * out_w..(row + 1) * out_w];
+        for (col, dst) in dst_row.iter_mut().enumerate() {
+            let a1 = if col < src_w { src_row[col] } else { 0 };
+            let a2 = if col >= dx { src_row[col - dx] } else { 0 };
+            *dst = porter_duff_over_alpha(a1, a2);
+        }
+    }
+
+    RasterizedGlyph {
+        xmin: base.xmin,
+        ymin: base.ymin,
+        width: out_w as u16,
+        height: base.height,
+        bitmap: bitmap.into_boxed_slice(),
+    }
+}
+
+#[inline(always)]
+const fn porter_duff_over_alpha(a1: u8, a2: u8) -> u8 {
+    (a1 as u16 + a2 as u16 - fast_div255(a1 as u32 * a2 as u32) as u16) as u8
+}
+
 #[inline]
 fn blit_glyph_clipped(
     canvas: &mut Canvas<'_>,
@@ -427,6 +541,7 @@ fn blit_glyph_clipped(
     baseline: isize,
     glyph: &RasterizedGlyph,
     fg: Rgb,
+    solid_bg: Option<Rgb>,
     style: GlyphStyle,
     clip: (usize, usize, usize, usize),
 ) {
@@ -443,20 +558,37 @@ fn blit_glyph_clipped(
     let (cx0, cy0, cx1, cy1) = clip;
 
     if style.italic {
-        canvas.blend_bitmap_italic_clipped(
-            x0,
-            y0,
-            bmp_w,
-            bmp_h,
-            &glyph.bitmap,
-            fg,
-            cx0,
-            cy0,
-            cx1,
-            cy1,
-        );
+        if let Some(bg) = solid_bg {
+            canvas.blend_bitmap_italic_clipped_solid_bg(
+                x0,
+                y0,
+                bmp_w,
+                bmp_h,
+                &glyph.bitmap,
+                fg,
+                bg,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        } else {
+            canvas.blend_bitmap_italic_clipped(
+                x0,
+                y0,
+                bmp_w,
+                bmp_h,
+                &glyph.bitmap,
+                fg,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        }
         if style.bold {
             let dx = style.bold_dx.max(1) as isize;
+            // Second pass must read framebuffer output from pass 1 (never solid_bg).
             canvas.blend_bitmap_italic_clipped(
                 x0.saturating_add(dx),
                 y0,
@@ -471,20 +603,37 @@ fn blit_glyph_clipped(
             );
         }
     } else {
-        canvas.blend_bitmap_clipped(
-            x0,
-            y0,
-            bmp_w,
-            bmp_h,
-            &glyph.bitmap,
-            fg,
-            cx0,
-            cy0,
-            cx1,
-            cy1,
-        );
+        if let Some(bg) = solid_bg {
+            canvas.blend_bitmap_clipped_solid_bg(
+                x0,
+                y0,
+                bmp_w,
+                bmp_h,
+                &glyph.bitmap,
+                fg,
+                bg,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        } else {
+            canvas.blend_bitmap_clipped(
+                x0,
+                y0,
+                bmp_w,
+                bmp_h,
+                &glyph.bitmap,
+                fg,
+                cx0,
+                cy0,
+                cx1,
+                cy1,
+            );
+        }
         if style.bold {
             let dx = style.bold_dx.max(1) as isize;
+            // Second pass must read framebuffer output from pass 1 (never solid_bg).
             canvas.blend_bitmap_clipped(
                 x0.saturating_add(dx),
                 y0,
@@ -586,15 +735,20 @@ fn rasterize_with_face<'a>(
     empty_glyph()
 }
 
-fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, String> {
+fn is_fallback_font_path(path: &str) -> bool {
+    Path::new(path) == Path::new(FALLBACK_FONT_PATH)
+}
+
+fn load_primary_font(config_font_path: Option<&str>) -> Result<(MappedFont, bool), String> {
     if let Ok(custom) = env::var("NIRI_TERM_FONT") {
         if let Some(mapped) = MappedFont::open(&custom) {
-            return Ok(mapped);
+            return Ok((mapped, is_fallback_font_path(&custom)));
         }
     }
 
     if let Some(cfg_path) = config_font_path {
         return MappedFont::open(cfg_path)
+            .map(|mapped| (mapped, is_fallback_font_path(cfg_path)))
             .ok_or_else(|| format!("configured font file '{cfg_path}' could not be loaded"));
     }
 
@@ -608,7 +762,7 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, Strin
 
     for path in candidates {
         if let Some(mapped) = MappedFont::open(path) {
-            return Ok(mapped);
+            return Ok((mapped, is_fallback_font_path(path)));
         }
     }
 
@@ -623,7 +777,7 @@ fn load_primary_font(config_font_path: Option<&str>) -> Result<MappedFont, Strin
             let trimmed = path.trim();
             if !trimmed.is_empty() {
                 if let Some(mapped) = MappedFont::open(trimmed) {
-                    return Ok(mapped);
+                    return Ok((mapped, is_fallback_font_path(trimmed)));
                 }
             }
         }
@@ -1076,5 +1230,189 @@ mod tests {
             );
         }
         assert!(renderer.hot_cache.contains_key(&('A', px_key(13.5))));
+    }
+
+    #[test]
+    fn ascii_bold_cache_is_lazy_dilates_exact_porter_duff_and_clears_on_dx_or_scale() {
+        assert_eq!(
+            size_of::<Option<Box<[Option<RasterizedGlyph>; ASCII_COUNT]>>>(),
+            size_of::<usize>(),
+            "lazy ascii_bold_cache must be niche-optimized to one pointer when empty"
+        );
+
+        // Exhaustively verify Porter-Duff Over alpha across all 256x256 pairs.
+        for a1 in 0u8..=255 {
+            for a2 in 0u8..=255 {
+                let out = porter_duff_over_alpha(a1, a2);
+                if a1 == 0 {
+                    assert_eq!(out, a2);
+                } else if a2 == 0 {
+                    assert_eq!(out, a1);
+                } else if a1 == 255 || a2 == 255 {
+                    assert_eq!(out, 255);
+                } else {
+                    assert!(out >= a1.max(a2));
+                }
+            }
+        }
+
+        let mut renderer = FontRenderer::new(16.0).expect("init font");
+        assert!(
+            renderer.ascii_bold_cache.is_none(),
+            "ascii_bold_cache must remain unallocated until first bold ASCII char"
+        );
+
+        let cell_w = renderer.cell_width;
+        let cell_h = renderer.cell_height;
+        let mut raw = vec![0u8; 64 * 64 * 4];
+        let mut canvas = Canvas::new(&mut raw, 64, 64);
+        let bg = Rgb(0x1E, 0x1E, 0x2E);
+        let fg = Rgb(0xCD, 0xD6, 0xF4);
+        canvas.clear(bg);
+
+        // Normal and italic ASCII must NOT allocate ascii_bold_cache.
+        {
+            let mut batch = renderer.begin_frame();
+            assert_eq!(batch.px_key, px_key(16.0));
+            batch.draw_grid_char_styled(
+                &mut canvas,
+                0,
+                0,
+                cell_w,
+                cell_h,
+                'H',
+                fg,
+                Some(bg),
+                GlyphStyle::default(),
+            );
+            batch.draw_grid_char_styled(
+                &mut canvas,
+                cell_w,
+                0,
+                cell_w,
+                cell_h,
+                'H',
+                fg,
+                Some(bg),
+                GlyphStyle {
+                    bold: false,
+                    italic: true,
+                    bold_dx: 1,
+                },
+            );
+        }
+        assert!(renderer.ascii_bold_cache.is_none());
+
+        // Bold non-italic ASCII populates ascii_bold_cache with exact Porter-Duff dilation.
+        {
+            let mut batch = renderer.begin_frame();
+            batch.draw_grid_char_styled(
+                &mut canvas,
+                cell_w * 2,
+                0,
+                cell_w,
+                cell_h,
+                'H',
+                fg,
+                Some(bg),
+                GlyphStyle {
+                    bold: true,
+                    italic: false,
+                    bold_dx: 1,
+                },
+            );
+        }
+        let idx = ('H' as usize) - ASCII_FIRST;
+        let base_w = {
+            let base = renderer.ascii_cache[idx].as_ref().expect("base 'H' cached");
+            let bold_table = renderer
+                .ascii_bold_cache
+                .as_ref()
+                .expect("ascii_bold_cache lazily populated");
+            let dilated = bold_table[idx].as_ref().expect("bold 'H' cached");
+            assert_eq!(renderer.ascii_bold_dx, 1);
+            assert_eq!(dilated.width, base.width + 1);
+            assert_eq!(dilated.height, base.height);
+            assert_eq!(dilated.xmin, base.xmin);
+            assert_eq!(dilated.ymin, base.ymin);
+            let sw = base.width as usize;
+            let dw = dilated.width as usize;
+            for row in 0..base.height as usize {
+                for col in 0..dw {
+                    let a1 = if col < sw { base.bitmap[row * sw + col] } else { 0 };
+                    let a2 = if col >= 1 { base.bitmap[row * sw + col - 1] } else { 0 };
+                    assert_eq!(
+                        dilated.bitmap[row * dw + col],
+                        porter_duff_over_alpha(a1, a2),
+                        "dilation mismatch at ({col},{row})"
+                    );
+                }
+            }
+            base.width
+        };
+
+        // Changing bold_dx invalidates and rebuilds with the new dilation width.
+        {
+            let mut batch = renderer.begin_frame();
+            batch.draw_grid_char_styled(
+                &mut canvas,
+                cell_w * 3,
+                0,
+                cell_w,
+                cell_h,
+                'H',
+                fg,
+                Some(bg),
+                GlyphStyle {
+                    bold: true,
+                    italic: false,
+                    bold_dx: 2,
+                },
+            );
+        }
+        assert_eq!(renderer.ascii_bold_dx, 2);
+        let dilated2 = renderer
+            .ascii_bold_cache
+            .as_ref()
+            .expect("rebuilt bold table")[idx]
+            .as_ref()
+            .expect("bold 'H' at dx=2");
+        assert_eq!(dilated2.width, base_w + 2);
+
+        // Scale change frees ascii_bold_cache back to None.
+        renderer.set_scale_120(180);
+        assert!(renderer.ascii_bold_cache.is_none());
+        assert_eq!(renderer.ascii_bold_dx, 0);
+    }
+
+    #[test]
+    fn set_base_px_returns_true_only_when_changed() {
+        let mut renderer = FontRenderer::new(15.0).expect("init font");
+        assert!(!renderer.set_base_px(15.0));
+        assert!(!renderer.set_base_px(15.05));
+        assert!(!renderer.set_base_px(f32::NAN));
+        assert!(!renderer.set_base_px(f32::INFINITY));
+        assert!(!renderer.set_base_px(0.0));
+        assert!(!renderer.set_base_px(-12.0));
+        assert_eq!(renderer.base_px(), 15.0);
+
+        assert!(renderer.set_base_px(18.0));
+        assert_eq!(renderer.base_px(), 18.0);
+        assert!(!renderer.set_base_px(18.0));
+    }
+
+    #[test]
+    fn fallback_font_path_detection_skips_duplicate_open() {
+        assert!(is_fallback_font_path(FALLBACK_FONT_PATH));
+        assert!(!is_fallback_font_path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"));
+
+        if Path::new(FALLBACK_FONT_PATH).is_file() {
+            let renderer = FontRenderer::with_font(15.0, Some(FALLBACK_FONT_PATH))
+                .expect("open fallback font as primary");
+            assert!(
+                matches!(renderer.fallback.get(), Some(None)),
+                "when primary equals FALLBACK_FONT_PATH, fallback OnceCell must be pre-set to None"
+            );
+        }
     }
 }

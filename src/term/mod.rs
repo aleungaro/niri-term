@@ -17,6 +17,12 @@ pub use parser::BoundedVteParser;
 pub const MAX_COLS: usize = 1024;
 pub const MAX_ROWS: usize = 512;
 
+/// Hard upper bound on scrollback line count.
+pub const MAX_SCROLLBACK_LINES: usize = 100_000;
+
+/// Hard upper bound on total cells retained in scrollback (~96 MiB at 12 B/Cell).
+pub const MAX_SCROLLBACK_CELLS: usize = 8 * 1024 * 1024;
+
 /// Number of `u64` words needed to store inline tab-stop bits across `MAX_COLS` columns.
 pub(crate) const TAB_STOP_WORDS: usize = MAX_COLS / 64;
 
@@ -206,10 +212,13 @@ pub(crate) enum Charset {
 pub(crate) struct Pen {
     pub fg: Rgb,
     pub bg: Rgb,
+    pub eff_fg: Rgb,
+    pub eff_bg: Rgb,
+    pub flags: u16,
+    pub eff_flags: u16,
     pub fg_ansi_idx: Option<u8>,
     pub fg_is_default: bool,
     pub bg_is_default: bool,
-    pub flags: u16,
     pub inverse: bool,
 }
 
@@ -218,20 +227,64 @@ impl Pen {
         Self {
             fg,
             bg,
+            eff_fg: fg,
+            eff_bg: bg,
+            flags: 0,
+            eff_flags: CELL_DEFAULT_FG | CELL_DEFAULT_BG,
             fg_ansi_idx: None,
             fg_is_default: true,
             bg_is_default: true,
-            flags: 0,
             inverse: false,
+        }
+    }
+
+    #[inline]
+    pub fn refresh_effective(&mut self, default_fg: Rgb, default_bg: Rgb, palette: &[Rgb; 16]) {
+        let resolved_fg = if self.fg_is_default {
+            default_fg
+        } else {
+            match self.fg_ansi_idx {
+                Some(idx) if idx < 8 => {
+                    let pal_idx = if (self.flags & CELL_BOLD) != 0 {
+                        (idx + 8) as usize
+                    } else {
+                        idx as usize
+                    };
+                    palette[pal_idx]
+                }
+                _ => self.fg,
+            }
+        };
+        let resolved_bg = if self.bg_is_default {
+            default_bg
+        } else {
+            self.bg
+        };
+
+        if self.inverse {
+            self.eff_fg = resolved_bg;
+            self.eff_bg = resolved_fg;
+            self.eff_flags = self.flags;
+        } else {
+            let mut flags = self.flags;
+            if self.fg_is_default {
+                flags |= CELL_DEFAULT_FG;
+            }
+            if self.bg_is_default {
+                flags |= CELL_DEFAULT_BG;
+            }
+            self.eff_fg = resolved_fg;
+            self.eff_bg = resolved_bg;
+            self.eff_flags = flags;
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GraphemeState {
-    pub row: usize,
-    pub col: usize,
     pub base: char,
+    pub row: u16,
+    pub col: u16,
     pub width: u8,
     pub zwj_pending: bool,
     pub ri_open: bool,
@@ -241,9 +294,9 @@ pub(crate) struct GraphemeState {
 impl GraphemeState {
     pub const fn invalid() -> Self {
         Self {
+            base: '\0',
             row: 0,
             col: 0,
-            base: '\0',
             width: 0,
             zwj_pending: false,
             ri_open: false,
@@ -327,6 +380,7 @@ pub struct Terminal {
     pub display_offset: usize,
     pub(crate) max_scrollback: usize,
     pub(crate) scrollback: VecDeque<Box<[Cell]>>,
+    pub(crate) scrollback_cells: usize,
     pub(crate) grid_top: usize,
 
     pub(crate) wrap_next: bool,
@@ -374,8 +428,10 @@ impl Terminal {
     ) -> Self {
         let cols = cols.clamp(2, MAX_COLS);
         let rows = rows.clamp(1, MAX_ROWS);
+        let max_scrollback = max_scrollback.min(MAX_SCROLLBACK_LINES);
         let cell_count = cols.checked_mul(rows).unwrap_or(MAX_COLS * MAX_ROWS);
-        let init_pen = Pen::with_colors(default_fg, default_bg);
+        let mut init_pen = Pen::with_colors(default_fg, default_bg);
+        init_pen.refresh_effective(default_fg, default_bg, &ANSI_16);
         let saved_cursor = SavedCursor {
             x: 0,
             y: 0,
@@ -415,12 +471,13 @@ impl Terminal {
             osc_title: None,
             pending_reply: Vec::new(),
             pending_clipboard: None,
-            osc52_enabled: true,
+            osc52_enabled: false,
             bell_rung: false,
             selection: None,
             display_offset: 0,
             max_scrollback,
             scrollback: VecDeque::new(),
+            scrollback_cells: 0,
             grid_top: 0,
             wrap_next: false,
             last_char: None,
@@ -484,44 +541,102 @@ impl Terminal {
         self.tab_stops = [0; TAB_STOP_WORDS];
     }
 
+    #[inline]
     pub(crate) fn next_tab_stop(&self, from: usize) -> usize {
+        self.next_tab_stop_n(from, 1)
+    }
+
+    pub(crate) fn next_tab_stop_n(&self, from: usize, n: usize) -> usize {
+        if n == 0 {
+            return from.min(self.cols - 1);
+        }
         let limit = self.cols.min(MAX_COLS);
-        let mut col = from + 1;
-        while col < limit {
-            let word_idx = col / 64;
-            let bit = col % 64;
-            let masked = self.tab_stops[word_idx] & (!0u64 << bit);
-            if masked != 0 {
-                let found = word_idx * 64 + masked.trailing_zeros() as usize;
-                return if found < limit { found } else { self.cols - 1 };
+        let start_col = from + 1;
+        if start_col >= limit {
+            return self.cols - 1;
+        }
+        let first_word = start_col / 64;
+        let last_word = (limit - 1) / 64;
+        let mut remaining = n;
+        for word_idx in first_word..=last_word {
+            let mut word = self.tab_stops[word_idx];
+            if word_idx == first_word {
+                word &= !0u64 << (start_col % 64);
             }
-            col = (word_idx + 1) * 64;
+            if word_idx == last_word {
+                let end_bit = (limit - 1) % 64;
+                let hi_mask = if end_bit == 63 {
+                    !0u64
+                } else {
+                    (1u64 << (end_bit + 1)) - 1
+                };
+                word &= hi_mask;
+            }
+            let ones = word.count_ones() as usize;
+            if remaining > ones {
+                remaining -= ones;
+            } else {
+                for _ in 1..remaining {
+                    word &= word - 1;
+                }
+                return word_idx * 64 + word.trailing_zeros() as usize;
+            }
         }
         self.cols - 1
     }
 
-    pub(crate) fn prev_tab_stop(&self, from: usize) -> usize {
-        let mut col = from.min(MAX_COLS);
-        while col > 0 {
-            let prev = col - 1;
-            let word_idx = prev / 64;
-            let bit = prev % 64;
-            let mask = if bit == 63 {
-                !0u64
-            } else {
-                (1u64 << (bit + 1)) - 1
-            };
-            let masked = self.tab_stops[word_idx] & mask;
-            if masked != 0 {
-                return word_idx * 64 + (63 - masked.leading_zeros() as usize);
+    pub(crate) fn prev_tab_stop_n(&self, from: usize, n: usize) -> usize {
+        if n == 0 {
+            return from.min(self.cols - 1);
+        }
+        let col = from.min(MAX_COLS);
+        if col == 0 {
+            return 0;
+        }
+        let end_col = col - 1;
+        let start_word = end_col / 64;
+        let mut remaining = n;
+        for word_idx in (0..=start_word).rev() {
+            let mut word = self.tab_stops[word_idx];
+            if word_idx == start_word {
+                let hi_bit = end_col % 64;
+                let mask = if hi_bit == 63 {
+                    !0u64
+                } else {
+                    (1u64 << (hi_bit + 1)) - 1
+                };
+                word &= mask;
             }
-            col = word_idx * 64;
+            let ones = word.count_ones() as usize;
+            if remaining > ones {
+                remaining -= ones;
+            } else {
+                let mut rev = word.reverse_bits();
+                for _ in 1..remaining {
+                    rev &= rev - 1;
+                }
+                return word_idx * 64 + (63 - rev.trailing_zeros() as usize);
+            }
         }
         0
     }
 
     pub fn set_palette(&mut self, palette: [Rgb; 16]) {
         self.palette = palette;
+        self.pen
+            .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+        self.saved_cursor
+            .pen
+            .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+        if let Some(ref mut saved) = self.alt_screen {
+            saved
+                .pen
+                .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+            saved
+                .saved_cursor
+                .pen
+                .refresh_effective(self.default_fg, self.default_bg, &self.palette);
+        }
         self.mark_all_dirty();
     }
 
@@ -579,14 +694,15 @@ impl Terminal {
             return;
         }
         let empty = Cell::empty(self.default_fg, self.default_bg);
-        let init_pen = Pen::with_colors(self.default_fg, self.default_bg);
+        let mut init_pen = Pen::with_colors(self.default_fg, self.default_bg);
+        init_pen.refresh_effective(self.default_fg, self.default_bg, &self.palette);
 
         self.cells.fill(empty);
         self.scrollback.clear();
         self.scrollback.shrink_to_fit();
-        if let Some(saved) = self.alt_screen.take() {
-            self.alt_cells_cache = Some(saved.cells);
-        }
+        self.scrollback_cells = 0;
+        self.alt_screen = None;
+        self.alt_cells_cache = None;
         self.alt_cache_preserved = false;
         self.grid_top = 0;
         self.display_offset = 0;
@@ -646,7 +762,8 @@ impl Terminal {
     /// attributes, tab stops, keyboard stacks, and grapheme state without clearing grid cells.
     pub(crate) fn soft_reset(&mut self) {
         self.clean_reset = false;
-        let init_pen = Pen::with_colors(self.default_fg, self.default_bg);
+        let mut init_pen = Pen::with_colors(self.default_fg, self.default_bg);
+        init_pen.refresh_effective(self.default_fg, self.default_bg, &self.palette);
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.origin_mode = false;
@@ -776,33 +893,14 @@ impl Terminal {
         self.scrollback.len()
     }
 
-    #[inline]
-    pub(crate) fn effective_colors(&self) -> (Rgb, Rgb, u16) {
-        let resolved_fg = match self.pen.fg_ansi_idx {
-            Some(idx) if idx < 8 => {
-                let pal_idx = if (self.pen.flags & CELL_BOLD) != 0 {
-                    (idx + 8) as usize
-                } else {
-                    idx as usize
-                };
-                self.palette[pal_idx]
-            }
-            _ => self.pen.fg,
-        };
-        let resolved_bg = self.pen.bg;
+    #[cfg(test)]
+    pub fn scrollback_cells(&self) -> usize {
+        self.scrollback_cells
+    }
 
-        if self.pen.inverse {
-            (resolved_bg, resolved_fg, self.pen.flags)
-        } else {
-            let mut flags = self.pen.flags;
-            if self.pen.fg_is_default {
-                flags |= CELL_DEFAULT_FG;
-            }
-            if self.pen.bg_is_default {
-                flags |= CELL_DEFAULT_BG;
-            }
-            (resolved_fg, resolved_bg, flags)
-        }
+    #[inline(always)]
+    pub(crate) fn effective_colors(&self) -> (Rgb, Rgb, u16) {
+        (self.pen.eff_fg, self.pen.eff_bg, self.pen.eff_flags)
     }
 
     #[inline]
@@ -847,18 +945,44 @@ impl Terminal {
         }
     }
 
+    /// Cold helper that blanks the partner cell of an overwritten wide character half.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_wide_overlap_at_cold(
+        &mut self,
+        row_off: usize,
+        col: usize,
+        old_flags: u16,
+    ) {
+        let blank = self.blank_cell();
+        let Some(row_slice) = self.cells.get_mut(row_off..row_off + self.cols) else {
+            return;
+        };
+        if (old_flags & CELL_WIDE) != 0
+            && col + 1 < row_slice.len()
+            && row_slice[col + 1].is_wide_spacer()
+        {
+            row_slice[col + 1] = blank;
+        } else if (old_flags & CELL_WIDE_SPACER) != 0
+            && col > 0
+            && row_slice[col - 1].is_wide()
+        {
+            row_slice[col - 1] = blank;
+        }
+    }
+
     /// Blanks the partner cell if `(row, col)` currently holds either half of a wide character pair.
+    #[inline]
     pub(crate) fn clear_wide_overlap_at(&mut self, row: usize, col: usize) {
         if row >= self.rows || col >= self.cols {
             return;
         }
-        let blank = self.blank_cell();
-        let row_slice = self.row_cells_mut(row);
-        let cell = row_slice[col];
-        if cell.is_wide() && col + 1 < row_slice.len() && row_slice[col + 1].is_wide_spacer() {
-            row_slice[col + 1] = blank;
-        } else if cell.is_wide_spacer() && col > 0 && row_slice[col - 1].is_wide() {
-            row_slice[col - 1] = blank;
+        let row_off = self.phys_row_offset(row);
+        if let Some(cell) = self.cells.get(row_off + col) {
+            let old_flags = cell.flags;
+            if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
+                self.clear_wide_overlap_at_cold(row_off, col, old_flags);
+            }
         }
     }
 
@@ -923,6 +1047,7 @@ impl Terminal {
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
         self.grapheme.invalidate();
+        self.alt_cells_cache = None;
         self.alt_cache_preserved = false;
 
         if let Some(ref mut saved) = self.alt_screen {
@@ -1167,6 +1292,8 @@ impl Terminal {
                 charset_g1: Charset::Ascii,
                 active_charset: 0,
             };
+            self.pen
+                .refresh_effective(self.default_fg, self.default_bg, &self.palette);
             self.kitty_kbd_stack = [0; KITTY_KBD_STACK_CAP];
             self.kitty_kbd_len = 0;
             self.grapheme.invalidate();
@@ -1187,6 +1314,8 @@ impl Terminal {
                 self.cursor_x = saved.cursor_x.min(self.cols - 1);
                 self.cursor_y = saved.cursor_y.min(self.rows - 1);
                 self.pen = saved.pen;
+                self.pen
+                    .refresh_effective(self.default_fg, self.default_bg, &self.palette);
                 self.origin_mode = saved.origin_mode;
                 self.auto_wrap = saved.auto_wrap;
                 self.charset_g0 = saved.charset_g0;

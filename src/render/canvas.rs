@@ -157,7 +157,7 @@ impl<'a> Canvas<'a> {
             for px in x..x_end {
                 let dx = (px as f32 + 0.5 - cx).abs() - inner_hx;
                 let sd = if dx > 0.0 && dy > 0.0 {
-                    dx.hypot(dy) - r
+                    (dx * dx + dy * dy).sqrt() - r
                 } else {
                     dx.max(dy) - r
                 };
@@ -216,12 +216,8 @@ impl<'a> Canvas<'a> {
                 let v = (dx - dy) * FRAC_1_SQRT_2;
 
                 let du1 = (u.abs() - seg_half).max(0.0);
-                let d1 = du1.hypot(v);
-
                 let dv2 = (v.abs() - seg_half).max(0.0);
-                let d2 = dv2.hypot(u);
-
-                let dist = d1.min(d2);
+                let dist = (du1 * du1 + v * v).min(dv2 * dv2 + u * u).sqrt();
                 let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     let alpha = (cov * 255.0 + 0.5) as u8;
@@ -306,6 +302,66 @@ impl<'a> Canvas<'a> {
         clip_x1: usize,
         clip_y1: usize,
     ) {
+        self.blend_bitmap_clipped_with(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            bitmap,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            |dst_slice, src_slice| blend_scanline(dst_slice, src_slice, fg),
+        );
+    }
+
+    /// Alpha-blends an 8-bit coverage bitmap against a known uniform `bg` without reading
+    /// framebuffer pixels, strictly clipped to `[clip_x0..clip_x1)` × `[clip_y0..clip_y1)`.
+    pub fn blend_bitmap_clipped_solid_bg(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        fg: Rgb,
+        bg: Rgb,
+        clip_x0: usize,
+        clip_y0: usize,
+        clip_x1: usize,
+        clip_y1: usize,
+    ) {
+        self.blend_bitmap_clipped_with(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            bitmap,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            |dst_slice, src_slice| blend_scanline_solid_bg(dst_slice, src_slice, fg, bg),
+        );
+    }
+
+    #[inline(always)]
+    fn blend_bitmap_clipped_with<F>(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        clip_x0: usize,
+        clip_y0: usize,
+        clip_x1: usize,
+        clip_y1: usize,
+        mut blend_row: F,
+    ) where
+        F: FnMut(&mut [[u8; 4]], &[u8]),
+    {
         let width = self.width;
         let eff_height = self.eff_height;
         if bmp_w == 0 || bmp_h == 0 || width == 0 || eff_height == 0 {
@@ -338,7 +394,6 @@ impl<'a> Canvas<'a> {
         }
 
         let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let solid_px = [fg.2, fg.1, fg.0, 0xFF];
         let span = col_end - col_start;
         let dst_x_start = (x0 + col_start as isize) as usize;
 
@@ -349,7 +404,7 @@ impl<'a> Canvas<'a> {
             let dst_slice = &mut pixels[dst_base..dst_base + span];
             let src_slice = &bitmap[bmp_base..bmp_base + span];
 
-            blend_scanline(dst_slice, src_slice, fg, solid_px);
+            blend_row(dst_slice, src_slice);
         }
     }
 
@@ -393,6 +448,66 @@ impl<'a> Canvas<'a> {
         clip_x1: usize,
         clip_y1: usize,
     ) {
+        self.blend_bitmap_italic_clipped_with(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            bitmap,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            |dst_slice, src_slice| blend_scanline(dst_slice, src_slice, fg),
+        );
+    }
+
+    /// Alpha-blends an 8-bit coverage bitmap with ~14° synthetic italic shear against a known
+    /// uniform `bg` without reading framebuffer pixels, strictly clipped per scanline.
+    pub fn blend_bitmap_italic_clipped_solid_bg(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        fg: Rgb,
+        bg: Rgb,
+        clip_x0: usize,
+        clip_y0: usize,
+        clip_x1: usize,
+        clip_y1: usize,
+    ) {
+        self.blend_bitmap_italic_clipped_with(
+            x0,
+            y0,
+            bmp_w,
+            bmp_h,
+            bitmap,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            |dst_slice, src_slice| blend_scanline_solid_bg(dst_slice, src_slice, fg, bg),
+        );
+    }
+
+    #[inline(always)]
+    fn blend_bitmap_italic_clipped_with<F>(
+        &mut self,
+        x0: isize,
+        y0: isize,
+        bmp_w: usize,
+        bmp_h: usize,
+        bitmap: &[u8],
+        clip_x0: usize,
+        clip_y0: usize,
+        clip_x1: usize,
+        clip_y1: usize,
+        mut blend_row: F,
+    ) where
+        F: FnMut(&mut [[u8; 4]], &[u8]),
+    {
         let width = self.width;
         let eff_height = self.eff_height;
         if bmp_w == 0 || bmp_h == 0 || width == 0 || eff_height == 0 {
@@ -423,7 +538,6 @@ impl<'a> Canvas<'a> {
         }
 
         let (pixels, _) = self.bytes.as_chunks_mut::<4>();
-        let solid_px = [fg.2, fg.1, fg.0, 0xFF];
         let half_h = (bmp_h / 2) as isize;
         let cx0_i = cx0 as isize;
         let cx1_i = cx1 as isize;
@@ -445,7 +559,7 @@ impl<'a> Canvas<'a> {
             let dst_slice = &mut pixels[dst_base..dst_base + span];
             let src_slice = &bitmap[bmp_base..bmp_base + span];
 
-            blend_scanline(dst_slice, src_slice, fg, solid_px);
+            blend_row(dst_slice, src_slice);
         }
     }
 }
@@ -467,16 +581,48 @@ fn blend_pixel(dst: &mut [u8; 4], fg: Rgb, solid_px: [u8; 4], alpha: u8) {
     }
 }
 
+/// Branchless 32-bit SWAR scanline alpha blend (`R+B` packed in `0x00RR_00BB`, `G` in `0x0000_00GG`),
+/// matching `fast_div255` bit-for-bit across all `fg, dst, alpha ∈ 0..=255` and auto-vectorizing cleanly.
 #[inline(always)]
-fn blend_scanline(dst_slice: &mut [[u8; 4]], src_slice: &[u8], fg: Rgb, solid_px: [u8; 4]) {
+fn blend_scanline(dst_slice: &mut [[u8; 4]], src_slice: &[u8], fg: Rgb) {
+    let fg_rb = ((fg.0 as u32) << 16) | (fg.2 as u32);
+    let fg_g = fg.1 as u32;
     for (dst, &alpha) in dst_slice.iter_mut().zip(src_slice) {
-        blend_pixel(dst, fg, solid_px, alpha);
+        let a = alpha as u32;
+        let inv = 255 - a;
+        let d = u32::from_le_bytes(*dst);
+        let dst_rb = d & 0x00FF_00FF;
+        let dst_g = (d >> 8) & 0x00FF;
+        let t_rb = fg_rb * a + dst_rb * inv + 0x0080_0080;
+        let out_rb = ((t_rb + ((t_rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+        let t_g = fg_g * a + dst_g * inv + 128;
+        let out_g = (t_g + (t_g >> 8)) & 0xFF00;
+        *dst = (0xFF00_0000 | out_rb | out_g).to_le_bytes();
+    }
+}
+
+/// Branchless 32-bit SWAR scanline blend against a uniform `bg` (write-only to framebuffer,
+/// zero destination reads), matching `fast_div255` bit-for-bit across all `fg, bg, alpha ∈ 0..=255`.
+#[inline(always)]
+fn blend_scanline_solid_bg(dst_slice: &mut [[u8; 4]], src_slice: &[u8], fg: Rgb, bg: Rgb) {
+    let fg_rb = ((fg.0 as u32) << 16) | (fg.2 as u32);
+    let fg_g = fg.1 as u32;
+    let bg_rb = ((bg.0 as u32) << 16) | (bg.2 as u32);
+    let bg_g = bg.1 as u32;
+    for (dst, &alpha) in dst_slice.iter_mut().zip(src_slice) {
+        let a = alpha as u32;
+        let inv = 255 - a;
+        let t_rb = fg_rb * a + bg_rb * inv + 0x0080_0080;
+        let out_rb = ((t_rb + ((t_rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+        let t_g = fg_g * a + bg_g * inv + 128;
+        let out_g = (t_g + (t_g >> 8)) & 0xFF00;
+        *dst = (0xFF00_0000 | out_rb | out_g).to_le_bytes();
     }
 }
 
 /// Exact division by 255 for `v` in `0..=65025` (`(v + 128 + ((v + 128) >> 8)) >> 8`), avoiding hardware `div`.
 #[inline(always)]
-const fn fast_div255(v: u32) -> u8 {
+pub(crate) const fn fast_div255(v: u32) -> u8 {
     let t = v + 128;
     ((t + (t >> 8)) >> 8) as u8
 }
@@ -749,5 +895,102 @@ mod tests {
             100,
             100,
         );
+    }
+
+    #[test]
+    fn swar_blend_scanline_matches_scalar_fast_div255_bit_for_bit() {
+        let alphas: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let color_pairs = [
+            (Rgb(0x00, 0x00, 0x00), Rgb(0xFF, 0xFF, 0xFF)),
+            (Rgb(0xFF, 0xFF, 0xFF), Rgb(0x00, 0x00, 0x00)),
+            (Rgb(0xFF, 0x00, 0x80), Rgb(0x00, 0xFF, 0x7F)),
+            (Rgb(0x01, 0xFE, 0x81), Rgb(0xFE, 0x01, 0x7E)),
+            (Rgb(0xCD, 0xD6, 0xF4), Rgb(0x1E, 0x1E, 0x2E)),
+            (Rgb(0xF3, 0x8B, 0xA8), Rgb(0x45, 0x26, 0x30)),
+            (Rgb(0x80, 0x80, 0x80), Rgb(0x80, 0x80, 0x80)),
+            (Rgb(0xFF, 0xFF, 0xFF), Rgb(0xFF, 0xFF, 0xFF)),
+            (Rgb(0x00, 0x00, 0x00), Rgb(0x00, 0x00, 0x00)),
+        ];
+
+        for (fg, bg) in color_pairs {
+            let bg_px = bg.to_argb8888().to_le_bytes();
+            let fg_px = fg.to_argb8888().to_le_bytes();
+            let mut scalar_out = [bg_px; 256];
+            for (dst, &alpha) in scalar_out.iter_mut().zip(&alphas) {
+                blend_pixel(dst, fg, fg_px, alpha);
+            }
+
+            let mut swar_fb = [bg_px; 256];
+            blend_scanline(&mut swar_fb, &alphas, fg);
+            assert_eq!(
+                swar_fb, scalar_out,
+                "SWAR framebuffer blend diverged for fg={fg:?}, bg={bg:?}"
+            );
+
+            let mut swar_solid = [[0x5A; 4]; 256];
+            blend_scanline_solid_bg(&mut swar_solid, &alphas, fg, bg);
+            assert_eq!(
+                swar_solid, scalar_out,
+                "SWAR solid-bg blend diverged for fg={fg:?}, bg={bg:?}"
+            );
+        }
+
+        // Exhaustive channel sweep: verify every (fg_c, dst_c) ∈ 0..=255 across key alphas
+        // covering rounding boundaries and lane carry edges.
+        for alpha in [0u8, 1, 2, 63, 64, 127, 128, 129, 191, 253, 254, 255] {
+            let a = alpha as u32;
+            let inv = 255 - a;
+            let alphas_row = [alpha; 256];
+            for fg_c in 0u8..=255 {
+                let fg = Rgb(fg_c, fg_c.wrapping_add(73), 255 - fg_c);
+                let mut swar_fb: [[u8; 4]; 256] =
+                    std::array::from_fn(|d| [d as u8, (255 - d) as u8, (d as u8).wrapping_add(17), 0xFF]);
+                let orig = swar_fb;
+                blend_scanline(&mut swar_fb, &alphas_row, fg);
+                for (i, (&got, &dst)) in swar_fb.iter().zip(&orig).enumerate() {
+                    let expected = [
+                        fast_div255(fg.2 as u32 * a + dst[0] as u32 * inv),
+                        fast_div255(fg.1 as u32 * a + dst[1] as u32 * inv),
+                        fast_div255(fg.0 as u32 * a + dst[2] as u32 * inv),
+                        0xFF,
+                    ];
+                    assert_eq!(
+                        got, expected,
+                        "exhaustive SWAR mismatch at alpha={alpha}, fg_c={fg_c}, idx={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_bitmap_clipped_solid_bg_matches_framebuffer_blend_for_normal_and_italic() {
+        let bg = Rgb(0x1E, 0x1E, 0x2E);
+        let fg = Rgb(0xA6, 0xE3, 0xA1);
+        let mask: Vec<u8> = (0..(12 * 14)).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+
+        let mut raw_fb = vec![0u8; 24 * 24 * 4];
+        let mut raw_solid = vec![0u8; 24 * 24 * 4];
+        {
+            let mut c_fb = Canvas::new(&mut raw_fb, 24, 24);
+            let mut c_solid = Canvas::new(&mut raw_solid, 24, 24);
+            c_fb.clear(bg);
+            c_solid.clear(bg);
+
+            c_fb.blend_bitmap_clipped(3, 4, 12, 14, &mask, fg, 5, 6, 17, 18);
+            c_solid.blend_bitmap_clipped_solid_bg(3, 4, 12, 14, &mask, fg, bg, 5, 6, 17, 18);
+        }
+        assert_eq!(raw_solid, raw_fb, "normal clipped solid-bg blit must match framebuffer blit");
+
+        {
+            let mut c_fb = Canvas::new(&mut raw_fb, 24, 24);
+            let mut c_solid = Canvas::new(&mut raw_solid, 24, 24);
+            c_fb.clear(bg);
+            c_solid.clear(bg);
+
+            c_fb.blend_bitmap_italic_clipped(3, 4, 12, 14, &mask, fg, 5, 6, 17, 18);
+            c_solid.blend_bitmap_italic_clipped_solid_bg(3, 4, 12, 14, &mask, fg, bg, 5, 6, 17, 18);
+        }
+        assert_eq!(raw_solid, raw_fb, "italic clipped solid-bg blit must match framebuffer blit");
     }
 }

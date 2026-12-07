@@ -64,7 +64,7 @@ impl Default for AppConfig {
             cursor_color: None,
             cursor_style: CursorStyle::default(),
             topbar: true,
-            osc52: true,
+            osc52: false,
             font_path: None,
             font_size: DEFAULT_FONT_PX,
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
@@ -390,7 +390,9 @@ mod tests {
 
     #[test]
     fn parses_osc52_modes() {
-        assert!(AppConfig::default().osc52);
+        assert!(!AppConfig::default().osc52);
+        let empty = parse_config_str("").expect("parse empty config");
+        assert!(!empty.osc52);
         for enabled in ["on", "ON", "write-only", "WRITE-ONLY", "true", "True"] {
             let cfg = parse_config_str(&format!("osc52 = {enabled}"))
                 .unwrap_or_else(|e| panic!("expected '{enabled}' to parse: {e}"));

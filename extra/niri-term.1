@@ -1,4 +1,4 @@
-.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.11.0" "User Commands"
+.TH NIRI-TERM 1 "2026-12-07" "niri-term 1.12.1" "User Commands"
 .SH NAME
 niri-term \- minimal native Wayland terminal emulator tailored for niri
 .SH SYNOPSIS
@@ -43,7 +43,7 @@ Set the Wayland \fBapp_id\fR (window class) for compositor window rules.
 Hide the top header bar.
 .TP
 .B \-\-no\-osc52
-Disable OSC 52 clipboard write sequences (overrides the \fBosc52\fR config key).
+Disable OSC 52 clipboard write sequences (overrides an opt-in \fBosc52\fR config setting).
 .TP
 .BI \-e " CMD " [ ARGS ...]
 Execute \fICMD\fR with optional \fIARGS\fR instead of the default shell.
@@ -88,8 +88,8 @@ Show or hide the top header bar: \fBon\fR, \fBoff\fR, \fBtrue\fR, or
 .TP
 .B osc52
 Control write-only OSC 52 clipboard integration: \fBwrite-only\fR, \fBon\fR,
-\fBtrue\fR, \fBoff\fR, or \fBfalse\fR (default: \fBwrite-only\fR; clipboard
-read queries are always ignored).
+\fBtrue\fR, \fBoff\fR, or \fBfalse\fR (default: \fBoff\fR; opt-in via
+\fBosc52 = write-only\fR; clipboard read queries are always ignored).
 .TP
 .B font
 Path to a TrueType font file (expands leading \fB~/\fR via \fBHOME\fR).
