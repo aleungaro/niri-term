@@ -20,8 +20,7 @@ optdepends=(
 )
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Temporary SKIP until v1.13.2 tag tarball SHA-256 is recorded post-tag
-sha256sums=('SKIP')
+sha256sums=('bd17ae7dc8ad644efbfbd7af6dc740fb806d87b1f3d28900b37a66e0dbabe183')
 
 prepare() {
   cd "$pkgname-$pkgver"
