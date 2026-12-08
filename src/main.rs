@@ -243,6 +243,7 @@ fn run(cfg: AppConfig) -> Result<(), String> {
         url_open_children: Vec::new(),
         last_url_open: None,
         url_reap_timer_armed: false,
+        url_reap_attempts_left: 0,
     };
 
     while !app.exit {

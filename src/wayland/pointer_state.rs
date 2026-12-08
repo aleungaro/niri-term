@@ -20,7 +20,7 @@ use super::{MAX_SCALE_120, MIN_SCALE_120, scale_logical_to_phys_usize};
 const DOUBLE_CLICK_MS: u64 = 350;
 pub const WHEEL_LINES_PER_NOTCH: isize = 3;
 
-const fn topbar_button_bit(button: u32) -> u8 {
+const fn pointer_button_bit(button: u32) -> u8 {
     match button {
         BTN_LEFT => 1 << 0,
         BTN_MIDDLE => 1 << 1,
@@ -74,6 +74,7 @@ pub struct PointerState {
     pub close_button_pressed: bool,
     pub url_click_target: Option<String>,
     topbar_pressed_mask: u8,
+    tui_pressed_mask: u8,
     selecting: bool,
     click_count: u8,
     last_click: Option<(Instant, usize, usize)>,
@@ -103,6 +104,7 @@ impl PointerState {
         self.close_button_hovered = false;
         self.close_button_pressed = false;
         self.topbar_pressed_mask = 0;
+        self.tui_pressed_mask = 0;
         self.url_click_target = None;
     }
 
@@ -191,20 +193,46 @@ impl PointerState {
     /// so its subsequent release is never leaked to TUI mouse reporting even if dragged into the grid.
     #[inline]
     pub fn mark_topbar_button_pressed(&mut self, button: u32) {
-        self.topbar_pressed_mask |= topbar_button_bit(button);
+        self.topbar_pressed_mask |= pointer_button_bit(button);
     }
 
     /// Consumes a matching topbar-originated button release; returns `true` if the press was
     /// owned by the top bar and the release must not be forwarded to the terminal.
     #[inline]
     pub fn consume_topbar_button_release(&mut self, button: u32) -> bool {
-        let bit = topbar_button_bit(button);
+        let bit = pointer_button_bit(button);
         if bit != 0 && (self.topbar_pressed_mask & bit) != 0 {
             self.topbar_pressed_mask &= !bit;
             true
         } else {
             false
         }
+    }
+
+    /// Marks a pointer button as pressed while TUI mouse reporting emitted `Press` to the PTY,
+    /// so only paired releases are forwarded back to the terminal.
+    #[inline]
+    pub fn mark_tui_button_pressed(&mut self, button: u32) {
+        self.tui_pressed_mask |= pointer_button_bit(button);
+    }
+
+    /// Consumes a matching TUI-owned button press; returns `true` only if `MouseEventKind::Press`
+    /// was previously emitted for this button and not yet released or cancelled.
+    #[inline]
+    pub fn consume_tui_button_release(&mut self, button: u32) -> bool {
+        let bit = pointer_button_bit(button);
+        if bit != 0 && (self.tui_pressed_mask & bit) != 0 {
+            self.tui_pressed_mask &= !bit;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all tracked TUI-owned button presses (e.g. on pointer leave or mouse-mode exit).
+    #[inline]
+    pub fn clear_tui_buttons(&mut self) {
+        self.tui_pressed_mask = 0;
     }
 
     /// Records a left-click on the top bar outside the close button and returns `true` if it
@@ -862,6 +890,47 @@ mod tests {
         ptr.mark_topbar_button_pressed(BTN_LEFT);
         let _ = ptr.clear_close_button_state();
         assert!(!ptr.consume_topbar_button_release(BTN_LEFT));
+    }
+
+    #[test]
+    fn tui_pressed_mask_prevents_unpaired_releases_after_cancel_or_non_tui_press() {
+        let mut ptr = PointerState::default();
+
+        // Non-TUI presses (e.g., Ctrl+click URL, Shift+double/triple-click, topbar click)
+        // never mark tui_pressed_mask, so releases are never leaked to the PTY.
+        assert!(!ptr.consume_tui_button_release(BTN_LEFT));
+        assert!(!ptr.consume_tui_button_release(BTN_MIDDLE));
+        assert!(!ptr.consume_tui_button_release(BTN_RIGHT));
+
+        // Paired TUI press -> release consumes exactly once.
+        ptr.mark_tui_button_pressed(BTN_LEFT);
+        assert!(ptr.consume_tui_button_release(BTN_LEFT));
+        assert!(!ptr.consume_tui_button_release(BTN_LEFT));
+
+        // Independent bit tracking across chorded BTN_LEFT / BTN_MIDDLE / BTN_RIGHT presses.
+        ptr.mark_tui_button_pressed(BTN_LEFT);
+        ptr.mark_tui_button_pressed(BTN_MIDDLE);
+        ptr.mark_tui_button_pressed(BTN_RIGHT);
+        assert!(ptr.consume_tui_button_release(BTN_MIDDLE));
+        assert!(!ptr.consume_tui_button_release(BTN_MIDDLE));
+        assert!(ptr.consume_tui_button_release(BTN_RIGHT));
+        assert!(ptr.consume_tui_button_release(BTN_LEFT));
+
+        // Unknown extra buttons are ignored.
+        ptr.mark_tui_button_pressed(0x115);
+        assert!(!ptr.consume_tui_button_release(0x115));
+
+        // cancel_drag() (e.g. KeyboardHandler::leave) clears tracked TUI presses.
+        ptr.mark_tui_button_pressed(BTN_LEFT);
+        ptr.mark_tui_button_pressed(BTN_RIGHT);
+        ptr.cancel_drag();
+        assert!(!ptr.consume_tui_button_release(BTN_LEFT));
+        assert!(!ptr.consume_tui_button_release(BTN_RIGHT));
+
+        // clear_tui_buttons() (e.g. PointerEventKind::Leave or mouse-mode exit) clears mask.
+        ptr.mark_tui_button_pressed(BTN_MIDDLE);
+        ptr.clear_tui_buttons();
+        assert!(!ptr.consume_tui_button_release(BTN_MIDDLE));
     }
 
     #[test]

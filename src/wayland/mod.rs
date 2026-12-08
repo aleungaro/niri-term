@@ -238,6 +238,18 @@ fn next_foreground_poll_action(
     TimeoutAction::Drop
 }
 
+/// Computes the next calloop timer action for bounded `xdg-open` child reaping so overlapping
+/// URL launches refresh the full reap window while idle state always drops to `0.0` wakeups/sec.
+fn next_url_reap_action(has_children: bool, attempts_left: &mut u8) -> TimeoutAction {
+    *attempts_left = attempts_left.saturating_sub(1);
+    if !has_children || *attempts_left == 0 {
+        *attempts_left = 0;
+        TimeoutAction::Drop
+    } else {
+        TimeoutAction::ToDuration(URL_REAP_INTERVAL)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncTimerAction {
     None,
@@ -536,6 +548,7 @@ pub struct App {
     pub(crate) url_open_children: Vec<Child>,
     pub(crate) last_url_open: Option<Instant>,
     pub(crate) url_reap_timer_armed: bool,
+    pub(crate) url_reap_attempts_left: u8,
 }
 
 impl Drop for App {
@@ -640,7 +653,10 @@ impl App {
         }
     }
 
-    fn reap_url_open_children(&mut self) {
+    pub(crate) fn reap_url_open_children(&mut self) {
+        if self.url_open_children.is_empty() {
+            return;
+        }
         self.url_open_children
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
@@ -665,28 +681,31 @@ impl App {
     }
 
     fn arm_url_reap_timer(&mut self) {
+        self.url_reap_attempts_left = MAX_URL_REAP_ATTEMPTS;
         if self.url_reap_timer_armed {
             return;
         }
-        let mut attempts_left = MAX_URL_REAP_ATTEMPTS;
         if self
             .loop_handle
             .insert_source(
                 Timer::from_duration(URL_REAP_INTERVAL),
-                move |_instant, _, app| {
+                |_instant, _, app| {
                     app.reap_url_open_children();
-                    if app.url_open_children.is_empty() || attempts_left <= 1 {
+                    let action = next_url_reap_action(
+                        !app.url_open_children.is_empty(),
+                        &mut app.url_reap_attempts_left,
+                    );
+                    if matches!(action, TimeoutAction::Drop) {
                         app.url_reap_timer_armed = false;
-                        TimeoutAction::Drop
-                    } else {
-                        attempts_left -= 1;
-                        TimeoutAction::ToDuration(URL_REAP_INTERVAL)
                     }
+                    action
                 },
             )
             .is_ok()
         {
             self.url_reap_timer_armed = true;
+        } else {
+            self.url_reap_attempts_left = 0;
         }
     }
 
@@ -789,6 +808,7 @@ impl App {
             if self.term.mouse_mode == MouseMode::None {
                 self.pointer_state.pressed_mouse_button = None;
                 self.pointer_state.last_reported_cell = None;
+                self.pointer_state.clear_tui_buttons();
             }
             self.update_cursor_shape(false);
         }
@@ -1835,6 +1855,45 @@ mod tests {
             next_foreground_poll_action(false, false, &mut idle_ticks),
             TimeoutAction::Drop
         ));
+    }
+
+    #[test]
+    fn url_reap_timer_refreshes_on_overlap_and_drops_to_zero_idle_wakeups() {
+        let mut attempts_left = MAX_URL_REAP_ATTEMPTS;
+
+        // Advance 7 ticks (near exhaustion: 1 attempt left).
+        for expected_remaining in (1..MAX_URL_REAP_ATTEMPTS).rev() {
+            assert!(matches!(
+                next_url_reap_action(true, &mut attempts_left),
+                TimeoutAction::ToDuration(d) if d == URL_REAP_INTERVAL
+            ));
+            assert_eq!(attempts_left, expected_remaining);
+        }
+
+        // Overlapping second URL launch refreshes the full reap window before tick 8 drops it.
+        attempts_left = MAX_URL_REAP_ATTEMPTS;
+        for expected_remaining in (1..MAX_URL_REAP_ATTEMPTS).rev() {
+            assert!(matches!(
+                next_url_reap_action(true, &mut attempts_left),
+                TimeoutAction::ToDuration(d) if d == URL_REAP_INTERVAL
+            ));
+            assert_eq!(attempts_left, expected_remaining);
+        }
+
+        // Final tick drops cleanly to 0 idle wakeups/sec.
+        assert!(matches!(
+            next_url_reap_action(true, &mut attempts_left),
+            TimeoutAction::Drop
+        ));
+        assert_eq!(attempts_left, 0);
+
+        // Once all children exit, timer drops immediately and zeroes remaining attempts.
+        let mut early_exit = MAX_URL_REAP_ATTEMPTS;
+        assert!(matches!(
+            next_url_reap_action(false, &mut early_exit),
+            TimeoutAction::Drop
+        ));
+        assert_eq!(early_exit, 0);
     }
 
     #[test]

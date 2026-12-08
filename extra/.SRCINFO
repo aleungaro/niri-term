@@ -1,6 +1,6 @@
 pkgbase = niri-term
 	pkgdesc = Minimal, lightweight native Wayland terminal emulator tailored for niri
-	pkgver = 1.13.0
+	pkgver = 1.13.1
 	pkgrel = 1
 	url = https://github.com/aleungaro/niri-term
 	arch = x86_64
@@ -18,8 +18,9 @@ pkgbase = niri-term
 	optdepends = ttf-dejavu: DejaVu Sans Mono fallback font
 	optdepends = ttf-liberation: fallback monospace font
 	optdepends = fontconfig: automatic monospace font lookup via fc-match
+	optdepends = xdg-utils: open clicked URLs with Ctrl+Click
 	options = !lto
-	source = niri-term-1.13.0.tar.gz::https://github.com/aleungaro/niri-term/archive/refs/tags/v1.13.0.tar.gz
-	sha256sums = 0bed229d1f71d632c759e586ef79f138c6f4e28a40aa7f28beab2f3e3aec09cd
+	source = niri-term-1.13.1.tar.gz::https://github.com/aleungaro/niri-term/archive/refs/tags/v1.13.1.tar.gz
+	sha256sums = SKIP
 
 pkgname = niri-term

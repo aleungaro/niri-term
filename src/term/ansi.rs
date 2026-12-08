@@ -510,16 +510,19 @@ impl Terminal {
             }
             (cleared_prev, cleared_cx, cleared_last)
         };
-        let abs_row = self.scrollback.len() + cy;
-        if self.hyperlink_max_row_plus_one > abs_row {
-            self.shift_hyperlinks_right_in_row(
-                abs_row,
-                cx,
-                count,
-                cleared_prev_wide,
-                cleared_cx_spacer,
-                cleared_last_wide,
-            );
+        if self.hyperlink_max_cell_key != 0 {
+            let abs_row = self.scrollback.len() + cy;
+            let mono_row = self.abs_to_mono_row(abs_row);
+            if self.hyperlink_max_cell_key > (mono_row << 16) {
+                self.shift_hyperlinks_right_in_row(
+                    abs_row,
+                    cx,
+                    count,
+                    cleared_prev_wide,
+                    cleared_cx_spacer,
+                    cleared_last_wide,
+                );
+            }
         }
         self.mark_live_row_dirty(cy);
     }
@@ -541,9 +544,10 @@ impl Terminal {
         }
 
         let prev_abs = self.scrollback.len() + prev_row;
-        let existing_url = if self.hyperlink_max_row_plus_one > prev_abs {
-            self.hyperlink_id_at(prev_abs, prev_col)
-                .and_then(|id| self.hyperlinks.get(&id).cloned())
+        let prev_mono = self.abs_to_mono_row(prev_abs);
+        let existing_url = if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col)
+        {
+            self.hyperlink_url_at_mono(prev_mono, prev_col)
         } else {
             None
         };
@@ -567,14 +571,14 @@ impl Terminal {
                 flags: spacer_flags,
             };
             if let Some(url) = existing_url {
-                if self.hyperlink_max_row_plus_one > prev_abs {
-                    self.clear_hyperlink_range(prev_abs, prev_col, prev_col + 1);
+                if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col) {
+                    self.clear_hyperlink_range_mono(prev_mono, prev_col, prev_col + 1);
                 }
                 if let Some(id) = self.intern_hyperlink(&url) {
-                    self.record_hyperlink_span(prev_abs, prev_col, prev_col + 1, id);
+                    self.record_hyperlink_span_mono(prev_mono, prev_col, prev_col + 1, id);
                 }
-            } else if self.hyperlink_max_row_plus_one > prev_abs {
-                self.clear_hyperlink_range(prev_abs, prev_col + 1, prev_col + 1);
+            } else if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
+                self.clear_hyperlink_range_mono(prev_mono, prev_col + 1, prev_col + 1);
             }
             self.mark_live_row_dirty(prev_row);
             if prev_col + 2 < self.cols {
@@ -590,8 +594,8 @@ impl Terminal {
             let mut wrap_blank = self.blank_cell();
             wrap_blank.flags |= CELL_WIDE_SPACER | CELL_WRAP;
             self.row_cells_mut(prev_row)[prev_col] = wrap_blank;
-            if self.hyperlink_max_row_plus_one > prev_abs {
-                self.clear_hyperlink_range(prev_abs, prev_col, prev_col);
+            if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col) {
+                self.clear_hyperlink_range_mono(prev_mono, prev_col, prev_col);
             }
             self.mark_live_row_dirty(prev_row);
 
@@ -622,15 +626,16 @@ impl Terminal {
                 flags: spacer_flags,
             };
             let next_abs = self.scrollback.len() + next_row;
+            let next_mono = self.abs_to_mono_row(next_abs);
             if let Some(url) = existing_url {
-                if self.hyperlink_max_row_plus_one > next_abs {
-                    self.clear_hyperlink_range(next_abs, 0, 1);
+                if self.hyperlink_max_cell_key > Self::pack_cell_key(next_mono, 0) {
+                    self.clear_hyperlink_range_mono(next_mono, 0, 1);
                 }
                 if let Some(id) = self.intern_hyperlink(&url) {
-                    self.record_hyperlink_span(next_abs, 0, 1, id);
+                    self.record_hyperlink_span_mono(next_mono, 0, 1, id);
                 }
-            } else if self.hyperlink_max_row_plus_one > next_abs {
-                self.clear_hyperlink_range(next_abs, 0, 1);
+            } else if self.hyperlink_max_cell_key > Self::pack_cell_key(next_mono, 0) {
+                self.clear_hyperlink_range_mono(next_mono, 0, 1);
             }
             self.mark_live_row_dirty(next_row);
             if self.cols > 2 {
@@ -678,10 +683,10 @@ impl Terminal {
                 false
             }
         };
-        if cleared_spacer {
-            let prev_abs = self.scrollback.len() + prev_row;
-            if self.hyperlink_max_row_plus_one > prev_abs {
-                self.clear_hyperlink_range(prev_abs, prev_col + 1, prev_col + 1);
+        if cleared_spacer && self.hyperlink_max_cell_key != 0 {
+            let prev_mono = self.abs_to_mono_row(self.scrollback.len() + prev_row);
+            if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
+                self.clear_hyperlink_range_mono(prev_mono, prev_col + 1, prev_col + 1);
             }
         }
         self.cursor_x = (prev_col + 1).min(self.cols - 1);
@@ -707,7 +712,7 @@ impl Terminal {
         self.wrap_next = false;
     }
 
-    #[inline]
+    #[inline(always)]
     fn print_ascii_fast(&mut self, ch: char) {
         self.clean_reset = false;
         self.last_char = Some(ch);
@@ -734,10 +739,87 @@ impl Terminal {
                 self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
             }
         }
-        let abs_row = self.scrollback.len() + cy;
-        if self.hyperlink_max_row_plus_one > abs_row {
-            self.clear_hyperlink_cell_cold(abs_row, cx);
+        if self.hyperlink_max_cell_key != 0 {
+            let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
+            let cell_key = Self::pack_cell_key(mono_row, cx);
+            if self.hyperlink_max_cell_key > cell_key {
+                self.clear_hyperlink_cell_cold(mono_row, cx);
+            }
         }
+        self.mark_live_row_dirty(cy);
+
+        if cx + 1 < self.cols {
+            self.cursor_x = cx + 1;
+        } else if self.auto_wrap {
+            self.wrap_next = true;
+        }
+
+        if matches!(ch, '0'..='9' | '#' | '*') {
+            self.grapheme = GraphemeState {
+                base: ch,
+                row: cy as u16,
+                col: cx as u16,
+                width: 1,
+                zwj_pending: false,
+                ri_open: false,
+                valid: true,
+            };
+        } else {
+            self.grapheme.valid = false;
+        }
+    }
+
+    #[inline(never)]
+    fn record_hyperlink_ascii_fast(&mut self, ch: char, id: u32) {
+        self.clean_reset = false;
+        self.last_char = Some(ch);
+
+        if self.wrap_next {
+            self.handle_pending_wrap();
+        }
+
+        let cx = self.cursor_x;
+        let cy = self.cursor_y;
+        let row_off = self.phys_row_offset(cy);
+        let idx = row_off + cx;
+        let (fg, bg, base_flags) = self.effective_colors();
+
+        if let Some(cell) = self.cells.get_mut(idx) {
+            let old_flags = cell.flags;
+            *cell = Cell {
+                ch,
+                fg,
+                bg,
+                flags: base_flags,
+            };
+            if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
+                self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
+            }
+        }
+
+        let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
+        let cx_u16 = cx as u16;
+        let extended = self
+            .hyperlink_store
+            .as_deref_mut()
+            .and_then(|store| store.spans.back_mut())
+            .is_some_and(|back| {
+                if back.mono_row == mono_row
+                    && back.id == id
+                    && back.end_col.checked_add(1) == Some(cx_u16)
+                {
+                    back.end_col = cx_u16;
+                    true
+                } else {
+                    false
+                }
+            });
+        if extended {
+            self.hyperlink_max_cell_key = (mono_row << 16).saturating_add((cx_u16 as u64) + 1);
+        } else {
+            self.record_hyperlink_span_mono(mono_row, cx, cx, id);
+        }
+
         self.mark_live_row_dirty(cy);
 
         if cx + 1 < self.cols {
@@ -878,9 +960,11 @@ impl Terminal {
                             | CELL_WRAP,
                     };
                 }
-                let wrap_abs = self.scrollback.len() + wrap_y;
-                if self.hyperlink_max_row_plus_one > wrap_abs {
-                    self.clear_hyperlink_range(wrap_abs, last_col, last_col);
+                if self.hyperlink_max_cell_key != 0 {
+                    let wrap_mono = self.abs_to_mono_row(self.scrollback.len() + wrap_y);
+                    if self.hyperlink_max_cell_key > Self::pack_cell_key(wrap_mono, last_col) {
+                        self.clear_hyperlink_range_budgeted(wrap_mono, last_col, last_col);
+                    }
                 }
                 self.mark_live_row_dirty(wrap_y);
                 self.cursor_x = 0;
@@ -951,12 +1035,15 @@ impl Terminal {
             }
         }
 
-        let abs_row = self.scrollback.len() + cy;
         let span_end = cx + (actual_width as usize) - 1;
         if let Some(id) = self.active_hyperlink {
-            self.record_hyperlink_span(abs_row, cx, span_end, id);
-        } else if self.hyperlink_max_row_plus_one > abs_row {
-            self.clear_hyperlink_range(abs_row, cx, span_end);
+            let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
+            self.record_hyperlink_span_mono(mono_row, cx, span_end, id);
+        } else if self.hyperlink_max_cell_key != 0 {
+            let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
+            if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, cx) {
+                self.clear_hyperlink_range_budgeted(mono_row, cx, span_end);
+            }
         }
 
         self.grapheme = GraphemeState {
@@ -973,25 +1060,19 @@ impl Terminal {
     fn handle_osc_8(&mut self, params: &[&[u8]]) {
         self.clean_reset = false;
         if params.len() < 3 {
-            if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
-                self.hyperlinks.clear();
-            }
+            self.set_active_hyperlink(None);
             return;
         }
 
         if params.len() == 3 {
             let uri_bytes = params[2];
             if uri_bytes.is_empty() {
-                if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
-                    self.hyperlinks.clear();
-                }
+                self.set_active_hyperlink(None);
                 return;
             }
-            self.active_hyperlink = std::str::from_utf8(uri_bytes)
-                .ok()
-                .and_then(|uri| self.intern_hyperlink(uri));
-            if self.active_hyperlink.is_none() && self.hyperlink_spans.is_empty() {
-                self.hyperlinks.clear();
+            match std::str::from_utf8(uri_bytes) {
+                Ok(uri) => self.set_active_hyperlink(Some(uri)),
+                Err(_) => self.set_active_hyperlink(None),
             }
             return;
         }
@@ -1001,9 +1082,7 @@ impl Terminal {
         for part in &params[2..] {
             total_len = total_len.saturating_add(part.len());
             if total_len > crate::url::MAX_URL_BYTES {
-                if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
-                    self.hyperlinks.clear();
-                }
+                self.set_active_hyperlink(None);
                 return;
             }
         }
@@ -1013,17 +1092,12 @@ impl Terminal {
                 joined.push(';');
             }
             let Ok(seg) = std::str::from_utf8(part) else {
-                if self.active_hyperlink.take().is_some() && self.hyperlink_spans.is_empty() {
-                    self.hyperlinks.clear();
-                }
+                self.set_active_hyperlink(None);
                 return;
             };
             joined.push_str(seg);
         }
-        self.active_hyperlink = self.intern_hyperlink(&joined);
-        if self.active_hyperlink.is_none() && self.hyperlink_spans.is_empty() {
-            self.hyperlinks.clear();
-        }
+        self.set_active_hyperlink(Some(&joined));
     }
 
     fn handle_osc_52(&mut self, params: &[&[u8]]) {
@@ -1063,16 +1137,19 @@ impl Terminal {
 }
 
 impl Perform for Terminal {
-    #[inline]
+    #[inline(always)]
     fn print(&mut self, ch: char) {
         let cp = ch as u32;
         if (0x20..=0x7E).contains(&cp)
             && !self.insert_mode
             && !self.active_charset_is_dec_graphics()
             && !self.grapheme.zwj_pending
-            && self.active_hyperlink.is_none()
         {
-            self.print_ascii_fast(ch);
+            if let Some(id) = self.active_hyperlink {
+                self.record_hyperlink_ascii_fast(ch, id);
+            } else {
+                self.print_ascii_fast(ch);
+            }
             return;
         }
         self.print_slow(ch);
@@ -1589,13 +1666,16 @@ impl Perform for Terminal {
                             for r in (cy + 1)..self.rows {
                                 self.row_cells_mut(r).fill(blank);
                             }
-                            if self.hyperlink_max_row_plus_one > hist_len + cy {
-                                self.clear_hyperlink_range(hist_len + cy, cx, self.cols - 1);
-                                if cy + 1 < self.rows {
-                                    self.clear_hyperlink_rows(
-                                        hist_len + cy + 1,
-                                        hist_len + self.rows - 1,
-                                    );
+                            if self.hyperlink_max_cell_key != 0 {
+                                let mono_row = self.abs_to_mono_row(hist_len + cy);
+                                if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, cx) {
+                                    self.clear_hyperlink_range_mono(mono_row, cx, self.cols - 1);
+                                    if cy + 1 < self.rows {
+                                        self.clear_hyperlink_rows(
+                                            hist_len + cy + 1,
+                                            hist_len + self.rows - 1,
+                                        );
+                                    }
                                 }
                             }
                             for r in cy..self.rows {
@@ -1611,11 +1691,14 @@ impl Perform for Terminal {
                             self.row_cells_mut(r).fill(blank);
                         }
                         self.row_cells_mut(cy)[..=cx].fill(blank);
-                        if self.hyperlink_max_row_plus_one > hist_len {
-                            if cy > 0 {
-                                self.clear_hyperlink_rows(hist_len, hist_len + cy - 1);
+                        if self.hyperlink_max_cell_key != 0 {
+                            let mono_start = self.abs_to_mono_row(hist_len);
+                            if self.hyperlink_max_cell_key > (mono_start << 16) {
+                                if cy > 0 {
+                                    self.clear_hyperlink_rows(hist_len, hist_len + cy - 1);
+                                }
+                                self.clear_hyperlink_range(hist_len + cy, 0, cx);
                             }
-                            self.clear_hyperlink_range(hist_len + cy, 0, cx);
                         }
                         for r in 0..=cy {
                             self.mark_live_row_dirty(r);
@@ -1658,13 +1741,16 @@ impl Perform for Terminal {
                     2 => row.fill(blank),
                     _ => {}
                 }
-                let abs_row = self.scrollback.len() + cy;
-                if self.hyperlink_max_row_plus_one > abs_row {
-                    match mode {
-                        0 => self.clear_hyperlink_range(abs_row, cx, self.cols - 1),
-                        1 => self.clear_hyperlink_range(abs_row, 0, cx),
-                        2 => self.clear_hyperlink_rows(abs_row, abs_row),
-                        _ => {}
+                if self.hyperlink_max_cell_key != 0 {
+                    let abs_row = self.scrollback.len() + cy;
+                    let mono_row = self.abs_to_mono_row(abs_row);
+                    if self.hyperlink_max_cell_key > (mono_row << 16) {
+                        match mode {
+                            0 => self.clear_hyperlink_range_mono(mono_row, cx, self.cols - 1),
+                            1 => self.clear_hyperlink_range_mono(mono_row, 0, cx),
+                            2 => self.clear_hyperlink_rows(abs_row, abs_row),
+                            _ => {}
+                        }
                     }
                 }
                 self.mark_live_row_dirty(cy);
@@ -1686,10 +1772,10 @@ impl Perform for Terminal {
                 }
                 let row = self.row_cells_mut(cy);
                 row[cx..end].fill(blank);
-                if end > cx {
-                    let abs_row = self.scrollback.len() + cy;
-                    if self.hyperlink_max_row_plus_one > abs_row {
-                        self.clear_hyperlink_range(abs_row, cx, end - 1);
+                if end > cx && self.hyperlink_max_cell_key != 0 {
+                    let mono_row = self.abs_to_mono_row(self.scrollback.len() + cy);
+                    if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, cx) {
+                        self.clear_hyperlink_range_mono(mono_row, cx, end - 1);
                     }
                 }
                 self.mark_live_row_dirty(cy);
@@ -1728,15 +1814,18 @@ impl Perform for Terminal {
                     row[(len - count)..len].fill(blank);
                     (cleared_prev, cleared_next)
                 };
-                let abs_row = self.scrollback.len() + cy;
-                if self.hyperlink_max_row_plus_one > abs_row {
-                    self.shift_hyperlinks_left_in_row(
-                        abs_row,
-                        cx,
-                        count,
-                        cleared_prev_wide,
-                        cleared_next_wide,
-                    );
+                if self.hyperlink_max_cell_key != 0 {
+                    let abs_row = self.scrollback.len() + cy;
+                    let mono_row = self.abs_to_mono_row(abs_row);
+                    if self.hyperlink_max_cell_key > (mono_row << 16) {
+                        self.shift_hyperlinks_left_in_row(
+                            abs_row,
+                            cx,
+                            count,
+                            cleared_prev_wide,
+                            cleared_next_wide,
+                        );
+                    }
                 }
                 self.mark_live_row_dirty(cy);
             }

@@ -1,4 +1,5 @@
 use std::io::ErrorKind;
+use std::net::Ipv6Addr;
 use std::process::{Child, Command, Stdio};
 
 use crate::clipboard::GridPoint;
@@ -6,6 +7,18 @@ use crate::clipboard::GridPoint;
 /// Hard upper bound on accepted URL length in bytes (covers RFC-typical URLs while
 /// preventing oversized IPC/process-argument abuse).
 pub const MAX_URL_BYTES: usize = 2048;
+
+/// Caps failed plain-text URL candidate retries covering the hovered cell so adversarial
+/// repeated `http://...` lines stay strictly `O(line_chars.len())`.
+const MAX_CANDIDATE_RETRIES: usize = 16;
+
+/// Explicit absolute allowlist for `xdg-open` (never falls back to relative `PATH` lookup).
+const XDG_OPEN_PATHS: &[&str] = &[
+    "/usr/bin/xdg-open",
+    "/usr/local/bin/xdg-open",
+    "/bin/xdg-open",
+    "/run/current-system/sw/bin/xdg-open",
+];
 
 /// A validated clickable URL (from either an `OSC 8` hyperlink span or plain-text detection)
 /// along with its inclusive virtual-buffer coordinate range.
@@ -23,11 +36,19 @@ fn is_forbidden_url_char(ch: char) -> bool {
         || ch.is_whitespace()
         || matches!(
             ch,
-            '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E007F}'
                 | '"'
                 | '\''
                 | '`'
@@ -39,16 +60,14 @@ fn is_forbidden_url_char(ch: char) -> bool {
 
 #[inline]
 fn is_valid_host_char(ch: char) -> bool {
-    if ch.is_ascii() {
-        ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_')
-    } else {
-        true
-    }
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.')
 }
 
 #[inline]
 fn is_valid_port(port: &str) -> bool {
-    port.is_empty() || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p >= 1)
 }
 
 fn is_valid_ipv6_hostport(hostport: &str) -> bool {
@@ -65,22 +84,22 @@ fn is_valid_ipv6_hostport(hostport: &str) -> bool {
     }
 
     let (ip_part, zone_part) = match addr.split_once('%') {
-        Some((ip, zone)) => (ip, Some(zone)),
+        Some((ip, after_pct)) => {
+            let Some(zone) = after_pct.strip_prefix("25") else {
+                return false;
+            };
+            (ip, Some(zone))
+        }
         None => (addr, None),
     };
-    if ip_part.is_empty()
-        || !ip_part.contains(':')
-        || !ip_part
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-    {
+    if ip_part.parse::<Ipv6Addr>().is_err() {
         return false;
     }
     if let Some(zone) = zone_part {
         if zone.is_empty()
             || !zone
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
         {
             return false;
         }
@@ -151,11 +170,8 @@ pub fn validate_http_url(raw: &str) -> Option<&str> {
         return None;
     }
 
-    if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
-        if userinfo.is_empty() || userinfo.contains('@') || !is_valid_hostport(hostport) {
-            return None;
-        }
-    } else if !is_valid_hostport(authority) {
+    // Reject deprecated HTTP(S) `userinfo@` authority per RFC 9110 §4.2.4.
+    if authority.contains('@') || !is_valid_hostport(authority) {
         return None;
     }
 
@@ -196,6 +212,7 @@ pub fn detect_url_in_line(
     }
 
     let mut i = 0usize;
+    let mut failed_retries = 0usize;
     while i <= target_idx {
         let Some(scheme_len) = scheme_prefix_len(line_chars, i) else {
             i += 1;
@@ -209,6 +226,14 @@ pub fn detect_url_in_line(
         }
 
         let start = i;
+        let Some(&(first_host_ch, _)) = line_chars.get(start + scheme_len) else {
+            break;
+        };
+        if !(first_host_ch.is_ascii_alphanumeric() || first_host_ch == '[') {
+            i = start + scheme_len;
+            continue;
+        }
+
         let mut orig_end = start + scheme_len;
         let mut byte_len = scheme_len;
         while orig_end < line_chars.len() {
@@ -229,43 +254,40 @@ pub fn detect_url_in_line(
             continue;
         }
 
+        let mut open_paren = 0usize;
+        let mut close_paren = 0usize;
+        let mut open_bracket = 0usize;
+        let mut close_bracket = 0usize;
+        let mut open_brace = 0usize;
+        let mut close_brace = 0usize;
+        for &(c, _) in &line_chars[start..orig_end] {
+            match c {
+                '(' => open_paren += 1,
+                ')' => close_paren += 1,
+                '[' => open_bracket += 1,
+                ']' => close_bracket += 1,
+                '{' => open_brace += 1,
+                '}' => close_brace += 1,
+                _ => {}
+            }
+        }
+
         let mut end_excl = orig_end;
         while end_excl > start + scheme_len {
             let last = line_chars[end_excl - 1].0;
             let should_trim = match last {
                 '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' => true,
-                ')' => {
-                    let open = line_chars[start..end_excl]
-                        .iter()
-                        .filter(|&&(c, _)| c == '(')
-                        .count();
-                    let close = line_chars[start..end_excl]
-                        .iter()
-                        .filter(|&&(c, _)| c == ')')
-                        .count();
-                    close > open
+                ')' if close_paren > open_paren => {
+                    close_paren -= 1;
+                    true
                 }
-                ']' => {
-                    let open = line_chars[start..end_excl]
-                        .iter()
-                        .filter(|&&(c, _)| c == '[')
-                        .count();
-                    let close = line_chars[start..end_excl]
-                        .iter()
-                        .filter(|&&(c, _)| c == ']')
-                        .count();
-                    close > open
+                ']' if close_bracket > open_bracket => {
+                    close_bracket -= 1;
+                    true
                 }
-                '}' => {
-                    let open = line_chars[start..end_excl]
-                        .iter()
-                        .filter(|&&(c, _)| c == '{')
-                        .count();
-                    let close = line_chars[start..end_excl]
-                        .iter()
-                        .filter(|&&(c, _)| c == '}')
-                        .count();
-                    close > open
+                '}' if close_brace > open_brace => {
+                    close_brace -= 1;
+                    true
                 }
                 _ => false,
             };
@@ -285,7 +307,11 @@ pub fn detect_url_in_line(
                     end: line_chars[end_excl - 1].1,
                 });
             }
-            // Invalid candidate (e.g., `http://-bad,https://good.com`): resume after scheme prefix.
+            failed_retries += 1;
+            if failed_retries >= MAX_CANDIDATE_RETRIES {
+                break;
+            }
+            // Invalid candidate (e.g., `http://http://good.com`): resume after scheme prefix.
             i = start + scheme_len;
         } else {
             // Target was on trimmed trailing punctuation after this candidate.
@@ -299,20 +325,22 @@ pub fn detect_url_in_line(
 /// Re-validates `url` via [`validate_http_url`] and launches `xdg-open` detached from stdio.
 pub fn spawn_url_opener(url: &str) -> Option<Child> {
     let safe = validate_http_url(url)?;
-    let spawn_with = |program: &str| {
-        Command::new(program)
+    for &program in XDG_OPEN_PATHS {
+        match Command::new(program)
             .arg(safe)
+            .env_remove("XDG_ACTIVATION_TOKEN")
+            .env_remove("DESKTOP_STARTUP_ID")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-    };
-
-    match spawn_with("/usr/bin/xdg-open") {
-        Ok(child) => Some(child),
-        Err(err) if err.kind() == ErrorKind::NotFound => spawn_with("xdg-open").ok(),
-        Err(_) => None,
+        {
+            Ok(child) => return Some(child),
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -341,6 +369,10 @@ mod tests {
             Some("HTTP://EXAMPLE.ORG/Test")
         );
         assert_eq!(
+            validate_http_url("https://[::1]:8080"),
+            Some("https://[::1]:8080")
+        );
+        assert_eq!(
             validate_http_url("https://[::1]:8443/api?x=1#top"),
             Some("https://[::1]:8443/api?x=1#top")
         );
@@ -353,11 +385,11 @@ mod tests {
             Some("https://[fe80::1%25eth0]:9000/status")
         );
         assert_eq!(
-            validate_http_url("https://user@example.com/repo.git"),
-            Some("https://user@example.com/repo.git")
+            validate_http_url("https://xn--bcher-kva.example/path"),
+            Some("https://xn--bcher-kva.example/path")
         );
 
-        // Dangerous / non-HTTP(S) schemes must be rejected.
+        // Dangerous / non-HTTP(S) / malformed authority URLs must be rejected.
         for bad in [
             "",
             "http://",
@@ -375,13 +407,27 @@ mod tests {
             "mailto:user@example.com",
             "http://[::1",
             "http://[]/a",
+            "http://[:::]/",
             "http://[not-v6]/a",
             "http://[::1]oops/a",
+            "http://[::1]:/",
+            "http://[::1]:0/",
+            "https://[fe80::1%eth0]/",
+            "https://[fe80::1%25]/",
+            "https://[fe80::1%25eth0%25extra]/",
+            "http://http://evil.com",
+            "https://example.com:/",
+            "https://example.com:0/",
             "https://example.com:abc",
             "https://example.com:99999",
+            "https://user@example.com/repo.git",
+            "https://github.com@evil.com/login",
             "https://user@-bad.com",
             "https://user@/path",
             "https://a@b@example.com",
+            "https://g\u{043E}\u{043E}gle.com/",
+            "https://example\u{3002}com/",
+            "https://example.com\u{200B}/",
         ] {
             assert_eq!(validate_http_url(bad), None, "must reject {bad:?}");
         }
@@ -395,12 +441,25 @@ mod tests {
             "https://example.com/\nfoo",
             "https://example.com/\x1b[31mred",
             "https://example.com/\x00nul",
+            "https://example.com/\u{00AD}shy",
+            "https://example.com/\u{034F}cgj",
             "https://example.com/\u{061C}alm",
+            "https://example.com/\u{180E}mvs",
+            "https://example.com/\u{200B}zwsp",
+            "https://example.com/\u{200C}zwnj",
+            "https://example.com/\u{200D}zwj",
             "https://example.com/\u{200E}lrm",
             "https://example.com/\u{200F}rlm",
             "https://example.com/\u{202E}rlo",
+            "https://example.com/\u{2060}wj",
+            "https://example.com/\u{2064}invplus",
             "https://example.com/\u{2066}lri",
             "https://example.com/\u{2069}pdi",
+            "https://example.com/\u{3164}filler",
+            "https://example.com/\u{FE0F}vs16",
+            "https://example.com/\u{FEFF}bom",
+            "https://example.com/\u{FFA0}hwfiller",
+            "https://example.com/\u{E0001}tag",
             "https://example.com/\"quote\"",
             "https://example.com/'quote'",
             "https://example.com/`cmd`",
@@ -484,6 +543,37 @@ mod tests {
         assert_eq!(
             detect_url_in_line(&chars6, 20).map(|d| d.url),
             Some("https://good.example.com/ok".to_string())
+        );
+    }
+
+    #[test]
+    fn detect_url_in_line_handles_adversarial_cubic_dos_payloads_fast() {
+        use std::time::Instant;
+
+        let payloads = [
+            format!("{}{}", "http://-".repeat(256), ")".repeat(2080)),
+            format!("{}x{}", "http://a:".repeat(256), ")".repeat(2080)),
+            "http://a:)".repeat(256),
+        ];
+
+        for payload in &payloads {
+            let chars = to_line_chars(payload, 0);
+            let target = (chars.len() / 2).min(2047);
+            let t0 = Instant::now();
+            assert_eq!(detect_url_in_line(&chars, target), None);
+            assert!(
+                t0.elapsed().as_millis() < 100,
+                "adversarial detect_url_in_line took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // Valid URL after a malformed `http://http://` prefix is still detected within retry cap.
+        let nested = "http://http://good.example.com/ok";
+        let chars = to_line_chars(nested, 0);
+        assert_eq!(
+            detect_url_in_line(&chars, 18).map(|d| d.url),
+            Some("http://good.example.com/ok".to_string())
         );
     }
 

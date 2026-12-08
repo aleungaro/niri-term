@@ -2417,14 +2417,18 @@ fn csi_0j_home_fast_path_and_alt_cells_cache_cleanup() {
 #[test]
 fn cell_size_is_12_bytes_and_hyperlinks_do_not_allocate_until_osc8() {
     assert_eq!(size_of::<Cell>(), 12);
+    assert!(
+        size_of::<Terminal>() <= 700,
+        "boxed HyperlinkStore & SavedScreen should keep Terminal compact (was {})",
+        size_of::<Terminal>()
+    );
 
     let mut term = Terminal::new(80, 24);
     let mut parser = vte::Parser::new();
     parser.advance(&mut term, b"plain ASCII fast path output 1234567890\r\n");
 
-    assert_eq!(term.hyperlinks.capacity(), 0);
-    assert_eq!(term.hyperlink_spans.capacity(), 0);
-    assert_eq!(term.hyperlink_max_row_plus_one, 0);
+    assert!(term.hyperlink_store.is_none());
+    assert_eq!(term.hyperlink_max_cell_key, 0);
     assert!(term.active_hyperlink.is_none());
 }
 
@@ -2524,7 +2528,12 @@ fn osc8_hyperlinks_handle_alt_screen_scrollback_eviction_and_resets() {
     // Scroll 2 more lines so row 0 (`primary.example`) is evicted from scrollback!
     parser.advance(&mut term, b"\r\nL4\r\nL5");
     assert_eq!(term.scrollback_len(), 2);
-    assert!(!term.hyperlinks.values().any(|u| u == "https://primary.example"));
+    assert!(
+        !term
+            .hyperlink_store
+            .as_deref()
+            .is_some_and(|s| s.id_by_url.contains_key("https://primary.example"))
+    );
     assert!(term.scroll_to_top());
     // Scrollback holds [L1, L2], and `live.example` sits at screen_row 2 (live row 0).
     assert_eq!(row_text(term.visible_row(2)), "LIVE");
@@ -2549,6 +2558,12 @@ fn osc8_hyperlinks_handle_alt_screen_scrollback_eviction_and_resets() {
     // DECSTR closes an open active_hyperlink without wiping already-printed spans.
     parser.advance(&mut term, b"\x1b]8;;https://open.example\x07\x1b[!pPLAIN");
     assert!(term.active_hyperlink.is_none());
+    assert!(
+        !term
+            .hyperlink_store
+            .as_deref()
+            .is_some_and(|s| s.id_by_url.contains_key("https://open.example"))
+    );
     assert_eq!(term.url_at_screen_pos(2, 5), None);
     assert_eq!(
         term.url_at_screen_pos(2, 1).map(|d| d.url),
@@ -2557,13 +2572,13 @@ fn osc8_hyperlinks_handle_alt_screen_scrollback_eviction_and_resets() {
 
     // CSI 2 J clears live spans.
     parser.advance(&mut term, b"\x1b[2J");
-    assert!(term.hyperlink_spans.is_empty());
-    assert_eq!(term.hyperlink_max_row_plus_one, 0);
+    assert_eq!(term.hyperlink_spans_len(), 0);
+    assert_eq!(term.hyperlink_max_cell_key, 0);
 
-    // RIS clears everything and releases capacity.
+    // RIS clears everything and releases the boxed store.
     parser.advance(&mut term, b"\x1b[H\x1b]8;;https://ris.example\x07RIS\x1b]8;;\x07\x1bc");
-    assert!(term.hyperlink_spans.is_empty());
-    assert!(term.hyperlinks.is_empty());
+    assert!(term.hyperlink_store.is_none());
+    assert_eq!(term.hyperlink_max_cell_key, 0);
     assert!(term.active_hyperlink.is_none());
 }
 
@@ -2623,8 +2638,10 @@ fn osc8_spans_split_shift_and_prune_on_overwrite_erase_dch_ich_il_dl_and_caps() 
         let seq = format!("\x1b]8;;https://example.com/{i}\x07x\x1b]8;;\x07 ");
         parser.advance(&mut big, seq.as_bytes());
     }
-    assert!(big.hyperlinks.len() <= super::MAX_HYPERLINKS);
-    assert!(big.hyperlink_spans.len() <= super::MAX_HYPERLINK_SPANS);
+    let store = big.hyperlink_store.as_deref().unwrap();
+    assert!(store.urls_by_id.len() <= super::MAX_HYPERLINKS);
+    assert_eq!(store.urls_by_id.len(), store.id_by_url.len());
+    assert!(store.spans.len() <= super::MAX_HYPERLINK_SPANS);
 }
 
 #[test]
@@ -2742,14 +2759,14 @@ fn osc8_and_url_edge_cases_widen_ich_wide_spacer_wrap_pad_and_resize_orphan() {
     // 3) Hovering a wrap-padding `CELL_WIDE_SPACER | CELL_WRAP` cell at the right margin
     // right after a plain-text URL must return None (never spuriously map to col - 1).
     let mut pad_term = Terminal::new(12, 3);
-    // "http://a.bc" is 11 cols (0..=10); next wide char '中' forces wrap-padding spacer at col 11.
-    parser.advance(&mut pad_term, "http://a.bc中".as_bytes());
+    // "http://a.b/" is 11 cols (0..=10); next wide char '中' in path forces wrap-padding spacer at col 11.
+    parser.advance(&mut pad_term, "http://a.b/中".as_bytes());
     assert!(pad_term.visible_row(0)[11].is_wide_spacer());
     assert!(pad_term.visible_row(0)[11].is_wrapped());
     assert!(!pad_term.visible_row(0)[10].is_wide());
     assert_eq!(
         pad_term.url_at_screen_pos(0, 10).map(|d| d.url),
-        Some("http://a.bc中".to_string())
+        Some("http://a.b/中".to_string())
     );
     assert_eq!(pad_term.url_at_screen_pos(0, 11), None);
 
@@ -2781,4 +2798,266 @@ fn osc8_and_url_edge_cases_widen_ich_wide_spacer_wrap_pad_and_resize_orphan() {
         resize_term.url_at_screen_pos(0, 1).map(|d| d.url),
         Some("https://resize.example".to_string())
     );
+}
+
+fn assert_hyperlink_store_invariants(term: &Terminal) {
+    let Some(store) = term.hyperlink_store.as_deref() else {
+        assert_eq!(term.hyperlink_max_cell_key, 0);
+        assert!(term.active_hyperlink.is_none());
+        return;
+    };
+    assert_eq!(
+        store.urls_by_id.len(),
+        store.id_by_url.len(),
+        "urls_by_id and id_by_url must stay in 1:1 bijection"
+    );
+    let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut prev: Option<super::HyperlinkSpan> = None;
+    for &span in &store.spans {
+        assert!(
+            span.mono_row >= term.scrollback_evicted_rows,
+            "span mono_row {} below evicted watermark {}",
+            span.mono_row,
+            term.scrollback_evicted_rows
+        );
+        assert!(span.start_col <= span.end_col);
+        assert!(
+            store.urls_by_id.contains_key(&span.id),
+            "dangling hyperlink span id {}",
+            span.id
+        );
+        if let Some(p) = prev {
+            assert!(
+                p.mono_row < span.mono_row
+                    || (p.mono_row == span.mono_row && p.end_col < span.start_col),
+                "spans must stay strictly sorted and non-overlapping: {p:?} before {span:?}"
+            );
+        }
+        prev = Some(span);
+        *counts.entry(span.id).or_insert(0) += 1;
+    }
+    for (&id, (url, refcount)) in &store.urls_by_id {
+        assert_eq!(store.id_by_url.get(url.as_ref()), Some(&id));
+        let actual = counts.get(&id).copied().unwrap_or(0);
+        assert_eq!(
+            *refcount, actual,
+            "refcount mismatch for id={id} url={url:?}"
+        );
+        assert!(
+            actual > 0 || term.active_hyperlink == Some(id),
+            "unreferenced inactive url leaked: id={id} url={url:?}"
+        );
+    }
+    let expected_key = store
+        .spans
+        .back()
+        .copied()
+        .map_or(0, Terminal::pack_span_max_key);
+    assert_eq!(term.hyperlink_max_cell_key, expected_key);
+}
+
+#[test]
+fn osc8_overwrite_storm_is_bounded_by_grid_op_budget() {
+    use std::time::Instant;
+
+    let mut term = Terminal::new(80, 128);
+    let mut parser = super::BoundedVteParser::new();
+
+    // Populate `MAX_HYPERLINK_SPANS` spans across rows (row 0 col 0 + 4095 later spans).
+    parser.advance(&mut term, b"\x1b]8;;https://a.example\x07ab\x1b]8;;\x07");
+    for r in 1..128usize {
+        parser.advance(&mut term, format!("\x1b[{};1H", r + 1).as_bytes());
+        for c in 0..33usize {
+            if term.hyperlink_spans_len() >= super::MAX_HYPERLINK_SPANS {
+                break;
+            }
+            let _ = c;
+            parser.advance(&mut term, b"\x1b]8;;https://fill.example\x07x\x1b]8;;\x07 ");
+        }
+    }
+    assert_eq!(term.hyperlink_spans_len(), super::MAX_HYPERLINK_SPANS);
+    assert_hyperlink_store_invariants(&term);
+
+    // 1) Same-ID `\ra` overwrite storm on row 0 col 0: fast O(log N) in-place path + budgeted.
+    term.reset_read_budget();
+    let budget_before = term.grid_op_budget;
+    parser.advance(&mut term, b"\x1b[1;1H\x1b]8;;https://a.example\x07");
+    let storm = b"\ra".repeat(20_000);
+    let t0 = Instant::now();
+    parser.advance(&mut term, &storm);
+    assert!(
+        t0.elapsed().as_millis() < 250,
+        "same-ID \\ra storm took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        term.grid_op_budget < budget_before,
+        "\\ra overwrite storm must consume grid_op_budget"
+    );
+    assert_hyperlink_store_invariants(&term);
+
+    // 2) Middle-of-deque split/merge overwrite storm (row 64, middle of 4096 spans)
+    //    exhausts `grid_op_budget` cleanly without quadratic CPU blowup.
+    let mid_row = 64usize;
+    parser.advance(
+        &mut term,
+        format!("\x1b[{};1H\x1b]8;;https://mid.example\x07abc\x1b]8;;\x07", mid_row + 1).as_bytes(),
+    );
+    term.reset_read_budget();
+    let mut split_storm = Vec::new();
+    let mid_pair = format!(
+        "\x1b[{r};2H\x1b]8;;\x07x\x1b[{r};2H\x1b]8;;https://mid.example\x07b",
+        r = mid_row + 1
+    );
+    for _ in 0..2_500 {
+        split_storm.extend_from_slice(mid_pair.as_bytes());
+    }
+    let t1 = Instant::now();
+    parser.advance(&mut term, &split_storm);
+    assert!(
+        t1.elapsed().as_millis() < 250,
+        "splice overwrite storm took {:?}",
+        t1.elapsed()
+    );
+    assert!(
+        term.is_read_budget_exhausted(),
+        "sustained splice overwrite storm must exhaust grid_op_budget"
+    );
+    assert_hyperlink_store_invariants(&term);
+
+    // 3) Evicting a front hyperlink with `k` contiguous front spans charges at least `k`,
+    //    and exhausted budget rejects new unique-URL evictions without scanning.
+    let mut cap_term = Terminal::new(80, 32);
+    for _ in 0..20 {
+        parser.advance(&mut cap_term, b"\x1b]8;;https://front.example\x07x\x1b]8;;\x07 ");
+    }
+    for i in 1..super::MAX_HYPERLINKS {
+        let seq = format!("\x1b]8;;https://u{i}.example\x07x\x1b]8;;\x07 ");
+        parser.advance(&mut cap_term, seq.as_bytes());
+    }
+    assert_eq!(
+        cap_term.hyperlink_store.as_deref().unwrap().urls_by_id.len(),
+        super::MAX_HYPERLINKS
+    );
+    cap_term.grid_op_budget = 0;
+    assert_eq!(cap_term.intern_hyperlink("https://overflow.example"), None);
+    assert!(
+        cap_term
+            .hyperlink_store
+            .as_deref()
+            .unwrap()
+            .id_by_url
+            .contains_key("https://front.example")
+    );
+
+    cap_term.reset_read_budget();
+    let before = cap_term.grid_op_budget;
+    parser.advance(
+        &mut cap_term,
+        b"\x1b]8;;https://overflow.example\x07x\x1b]8;;\x07",
+    );
+    assert!(
+        before - cap_term.grid_op_budget >= 20,
+        "evicting 20 contiguous front spans must charge >= 20 budget (charged {})",
+        before - cap_term.grid_op_budget
+    );
+    assert_hyperlink_store_invariants(&cap_term);
+}
+
+#[test]
+fn osc8_refcounted_eviction_and_widen_last_grapheme_at_full_span_cap() {
+    let mut term = Terminal::new(80, 128);
+    let mut parser = vte::Parser::new();
+
+    // Fill hyperlink store to exact MAX_HYPERLINK_SPANS with distinct URLs + filler spans.
+    let mut idx = 0usize;
+    'fill: for r in 0..127usize {
+        parser.advance(&mut term, format!("\x1b[{};1H", r + 1).as_bytes());
+        for _ in 0..35usize {
+            if term.hyperlink_spans_len() >= super::MAX_HYPERLINK_SPANS - 1 {
+                break 'fill;
+            }
+            let seq = format!("\x1b]8;;https://ex.test/{}\x07x\x1b]8;;\x07 ", idx % 400);
+            parser.advance(&mut term, seq.as_bytes());
+            idx += 1;
+        }
+    }
+    assert_eq!(term.hyperlink_spans_len(), super::MAX_HYPERLINK_SPANS - 1);
+
+    // Add one last span so spans.len() == MAX_HYPERLINK_SPANS, then close OSC 8 and send VS16
+    // (`\u{FE0F}`) to trigger `widen_last_grapheme` at full `MAX_HYPERLINK_SPANS` ([LOW-6]).
+    parser.advance(
+        &mut term,
+        "\x1b[128;1H\x1b]8;;https://heart-full.example\x07\u{2764}\x1b]8;;\x07".as_bytes(),
+    );
+    assert_eq!(term.hyperlink_spans_len(), super::MAX_HYPERLINK_SPANS);
+    // Also place an adjacent span at col 1 that gets split/preserved so span count stays at cap.
+    parser.advance(&mut term, "\u{FE0F}".as_bytes());
+
+    let hit0 = term.url_at_screen_pos(127, 0).unwrap();
+    let hit1 = term.url_at_screen_pos(127, 1).unwrap();
+    assert_eq!(hit0.url, "https://heart-full.example");
+    assert_eq!(hit0, hit1);
+    assert_eq!(hit0.start, GridPoint { abs_row: 127, col: 0 });
+    assert_eq!(hit0.end, GridPoint { abs_row: 127, col: 1 });
+    assert_hyperlink_store_invariants(&term);
+}
+
+#[test]
+fn osc8_monotonic_scrollback_eviction_preserves_lookups_and_reclaims_urls() {
+    let mut term = Terminal::with_config(40, 4, DEFAULT_FG, DEFAULT_BG, 5);
+    let mut parser = vte::Parser::new();
+
+    // Emit 25 lines with links; max_scrollback=5 + rows=4 => 16 rows evicted monotonically.
+    for i in 0..25usize {
+        if i > 0 {
+            parser.advance(&mut term, b"\r\n");
+        }
+        let seq = format!("\x1b]8;;https://line.test/{i}\x07L{i:02}\x1b]8;;\x07 tail");
+        parser.advance(&mut term, seq.as_bytes());
+    }
+
+    assert_eq!(term.scrollback_len(), 5);
+    assert_eq!(term.scrollback_evicted_rows, 16);
+    assert_hyperlink_store_invariants(&term);
+
+    // Evicted URLs (0..16) must be reclaimed in O(1); surviving URLs (16..25) must remain.
+    let store = term.hyperlink_store.as_deref().unwrap();
+    assert_eq!(store.urls_by_id.len(), 9);
+    for old in 0..16usize {
+        assert!(!store.id_by_url.contains_key(format!("https://line.test/{old}").as_str()));
+    }
+
+    // Live rows (screen_row 0..4) correspond to lines 21, 22, 23, 24 (abs_row 5..9).
+    for r in 0..4usize {
+        let hit = term.url_at_screen_pos(r, 1).unwrap();
+        assert_eq!(hit.url, format!("https://line.test/{}", 21 + r));
+        assert_eq!(hit.start, GridPoint { abs_row: 5 + r, col: 0 });
+        assert_eq!(hit.end, GridPoint { abs_row: 5 + r, col: 2 });
+        // Trailing plain ASCII after the link must not be linked.
+        assert_eq!(term.url_at_screen_pos(r, 5), None);
+    }
+
+    // Scroll to top of scrollback: screen_row 0..4 shows lines 16, 17, 18, 19 (abs_row 0..4).
+    assert!(term.scroll_to_top());
+    for r in 0..4usize {
+        let hit = term.url_at_screen_pos(r, 0).unwrap();
+        assert_eq!(hit.url, format!("https://line.test/{}", 16 + r));
+        assert_eq!(hit.start, GridPoint { abs_row: r, col: 0 });
+        assert_eq!(hit.end, GridPoint { abs_row: r, col: 2 });
+    }
+    term.scroll_to_bottom();
+
+    // Enter alt screen, run `CSI 3 J` (clear scrollback), leave alt screen:
+    // primary scrollback links (16..21) evicted, primary live links (21..25) still at abs_row 0..4!
+    parser.advance(&mut term, b"\x1b[?1049h\x1b[3J\x1b[?1049l");
+    assert_eq!(term.scrollback_len(), 0);
+    assert_eq!(term.scrollback_evicted_rows, 21);
+    assert_hyperlink_store_invariants(&term);
+    for r in 0..4usize {
+        let hit = term.url_at_screen_pos(r, 1).unwrap();
+        assert_eq!(hit.url, format!("https://line.test/{}", 21 + r));
+        assert_eq!(hit.start, GridPoint { abs_row: r, col: 0 });
+        assert_eq!(hit.end, GridPoint { abs_row: r, col: 2 });
+    }
 }

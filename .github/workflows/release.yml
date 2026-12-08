@@ -20,8 +20,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
       - name: Verify release tag and version metadata
@@ -45,6 +47,15 @@ jobs:
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             TAG="v${CARGO_VERSION}"
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if ! TAG_SHA="$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}")"; then
+              echo "Tag verification failed: refs/tags/${TAG} does not exist locally" >&2
+              exit 1
+            fi
+            if [[ "$HEAD_SHA" != "$TAG_SHA" ]]; then
+              echo "Tag mismatch on workflow_dispatch: HEAD (${HEAD_SHA}) != refs/tags/${TAG} (${TAG_SHA})" >&2
+              exit 1
+            fi
           else
             TAG="$REF_NAME"
           fi
@@ -59,10 +70,7 @@ jobs:
           echo "Release tag verified: ${TAG}"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install system dependencies
         run: |

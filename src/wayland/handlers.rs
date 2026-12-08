@@ -298,6 +298,9 @@ impl KeyboardHandler for App {
     ) {
         if self.window.wl_surface() == surface {
             self.last_serial = serial;
+            if !self.url_open_children.is_empty() {
+                self.reap_url_open_children();
+            }
             if !self.focused && self.term.focus_reporting {
                 self.write_pty(b"\x1b[I");
             }
@@ -427,8 +430,10 @@ impl PointerHandler for App {
                     self.pointer_state.pointer_inside = false;
                     self.pointer_state.enter_serial = None;
                     self.pointer_state.current_shape = None;
+                    self.pointer_state.pressed_mouse_button = None;
                     self.pointer_state.last_reported_cell = None;
                     self.pointer_state.url_click_target = None;
+                    self.pointer_state.clear_tui_buttons();
                     self.refresh_hovered_url();
                     if self.pointer_state.clear_close_button_state() {
                         self.dirty_topbar = true;
@@ -521,8 +526,6 @@ impl PointerHandler for App {
                     if mouse_active {
                         if let Some(mb) = map_wayland_button(button) {
                             let (col, row) = self.pointer_grid_cell();
-                            self.pointer_state.pressed_mouse_button = Some(mb);
-                            self.pointer_state.last_reported_cell = Some((col, row));
                             let seq = encode_mouse_event(
                                 MouseEventKind::Press(mb),
                                 col,
@@ -531,6 +534,9 @@ impl PointerHandler for App {
                                 self.term.sgr_mouse,
                             );
                             if !seq.is_empty() {
+                                self.pointer_state.pressed_mouse_button = Some(mb);
+                                self.pointer_state.last_reported_cell = Some((col, row));
+                                self.pointer_state.mark_tui_button_pressed(button);
                                 self.write_pty(&seq);
                             }
                         }
@@ -642,17 +648,11 @@ impl PointerHandler for App {
                             SelectionEnd::None => {}
                         }
                     } else if let Some(mb) = map_wayland_button(button) {
-                        let was_pressed = self.pointer_state.pressed_mouse_button == Some(mb);
-                        if was_pressed {
+                        let was_tui_pressed = self.pointer_state.consume_tui_button_release(button);
+                        if self.pointer_state.pressed_mouse_button == Some(mb) {
                             self.pointer_state.pressed_mouse_button = None;
                         }
-                        let over_topbar = self
-                            .pointer_state
-                            .is_over_topbar(self.scale_120, self.show_topbar);
-                        if self.term.mouse_mode != MouseMode::None
-                            && (!self.modifiers.shift || was_pressed)
-                            && (was_pressed || !over_topbar)
-                        {
+                        if was_tui_pressed && self.term.mouse_mode != MouseMode::None {
                             let (col, row) = self.pointer_grid_cell();
                             self.pointer_state.last_reported_cell = None;
                             let seq = encode_mouse_event(

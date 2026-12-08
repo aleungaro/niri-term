@@ -10,7 +10,7 @@ use crate::clipboard::GridPoint;
 use crate::term::color::{
     CURSOR_COLOR, CURSOR_COLOR_DARK, DEFAULT_BG, DEFAULT_FG, Rgb, SELECTION_BG, SELECTION_FG,
 };
-use crate::term::{CursorShape, DirtyState, Terminal};
+use crate::term::{Cell, CursorShape, DirtyState, Terminal};
 
 use canvas::Canvas;
 use font::{FontRenderer, GlyphBatch, GlyphStyle};
@@ -324,6 +324,80 @@ const fn dim_color(fg: Rgb, bg: Rgb) -> Rgb {
     Rgb(r, g, b)
 }
 
+/// Resolves effective `(fg, bg)` colors for a cell, accounting for focused block cursor,
+/// active selection, and SGR dim blending.
+#[inline]
+const fn cell_effective_colors(
+    cell: Cell,
+    on_focused_block: bool,
+    is_selected: bool,
+    cursor_fg: Rgb,
+    cursor_bg: Rgb,
+) -> (Rgb, Rgb) {
+    let eff_bg = if on_focused_block {
+        cursor_bg
+    } else if is_selected {
+        SELECTION_BG
+    } else {
+        cell.bg
+    };
+    let mut fg = if on_focused_block {
+        cursor_fg
+    } else if is_selected {
+        SELECTION_FG
+    } else {
+        cell.fg
+    };
+    if cell.is_dim() && !on_focused_block {
+        fg = dim_color(fg, eff_bg);
+    }
+    (fg, eff_bg)
+}
+
+/// Paints hovered-URL underlines in a cold post-pass so the hot per-cell glyph loop carries
+/// zero branch or register-pressure overhead on frames without a hovered URL.
+#[cold]
+fn render_hovered_url_underline(
+    canvas: &mut Canvas<'_>,
+    ctx: &RowRenderContext<'_>,
+    visible_cells: &[Cell],
+    selected_cols: Option<(usize, usize)>,
+    focused_block_cursor_on_row: bool,
+    py: usize,
+    url_cols: (usize, usize),
+) {
+    let (url_start, url_end) = url_cols;
+    if url_start >= visible_cells.len() || url_start > url_end {
+        return;
+    }
+    let end_col = url_end.min(visible_cells.len() - 1);
+    let ul_y = py + ctx.cell_h.saturating_sub(ctx.stroke_px + 1);
+    for (offset, cell) in visible_cells[url_start..=end_col].iter().enumerate() {
+        if cell.is_wide_spacer() || cell.is_underline() || cell.is_undercurl() {
+            continue;
+        }
+        let col = url_start + offset;
+        let cell_x = ctx.grid_origin_x + col * ctx.cell_w;
+        let span_w = if cell.is_wide() {
+            ctx.cell_w
+                .saturating_mul(2)
+                .min(ctx.grid_right_x.saturating_sub(cell_x))
+        } else {
+            ctx.cell_w
+        };
+        let on_focused_block = focused_block_cursor_on_row && col == ctx.term.cursor_x;
+        let is_selected = selected_cols.is_some_and(|(c0, c1)| col >= c0 && col <= c1);
+        let (fg, _) = cell_effective_colors(
+            *cell,
+            on_focused_block,
+            is_selected,
+            ctx.cursor_text_fg,
+            ctx.cursor_bg,
+        );
+        canvas.fill_rect(cell_x, ul_y, span_w, ctx.stroke_px, fg);
+    }
+}
+
 /// Resolves an inclusive ordered `(start, end)` grid span into the column range covering `row`,
 /// returning `None` immediately when `bounds` is `None` or `row` falls outside the span.
 #[inline]
@@ -361,7 +435,6 @@ fn render_row(
     let row_cells = term.visible_row(row);
     let col_limit = ctx.max_visible_cols.min(row_cells.len());
     let selected_cols = row_span_cols(ctx.selection_bounds, term, row);
-    let hovered_url_cols = row_span_cols(ctx.hovered_url_bounds, term, row);
     let is_col_selected =
         |col: usize| -> bool { selected_cols.is_some_and(|(c0, c1)| col >= c0 && col <= c1) };
     let row_end_col = if selected_cols.is_some() {
@@ -433,9 +506,7 @@ fn render_row(
         if cell.is_wide_spacer() {
             continue;
         }
-        let is_hovered_url = hovered_url_cols.is_some_and(|(s, e)| col >= s && col <= e);
-        let has_decor =
-            cell.is_underline() || cell.is_undercurl() || cell.is_strikethrough() || is_hovered_url;
+        let has_decor = cell.is_underline() || cell.is_undercurl() || cell.is_strikethrough();
         let has_glyph = !cell.is_hidden() && cell.ch != ' ' && cell.ch != '\0';
         if !has_glyph && !has_decor {
             continue;
@@ -453,23 +524,13 @@ fn render_row(
         let on_block_cursor = block_cursor_on_row && col == term.cursor_x;
         let on_focused_block = focused_block_cursor_on_row && col == term.cursor_x;
         let is_selected = is_col_selected(col);
-        let eff_bg = if on_focused_block {
-            ctx.cursor_bg
-        } else if is_selected {
-            SELECTION_BG
-        } else {
-            cell.bg
-        };
-        let mut fg = if on_focused_block {
-            ctx.cursor_text_fg
-        } else if is_selected {
-            SELECTION_FG
-        } else {
-            cell.fg
-        };
-        if cell.is_dim() && !on_focused_block {
-            fg = dim_color(fg, eff_bg);
-        }
+        let (fg, eff_bg) = cell_effective_colors(
+            *cell,
+            on_focused_block,
+            is_selected,
+            ctx.cursor_text_fg,
+            ctx.cursor_bg,
+        );
 
         if has_glyph {
             if cell.ch < '\u{2500}'
@@ -523,7 +584,7 @@ fn render_row(
             let wave_h = ctx.stroke_px.saturating_mul(3);
             let base_y = py + ctx.cell_h.saturating_sub(wave_h);
             canvas.draw_undercurl(cell_x, base_y, span_w, ctx.stroke_px, ctx.stroke_px, fg);
-        } else if cell.is_underline() || is_hovered_url {
+        } else if cell.is_underline() {
             let ul_y = py + ctx.cell_h.saturating_sub(ctx.stroke_px + 1);
             canvas.fill_rect(cell_x, ul_y, span_w, ctx.stroke_px, fg);
         }
@@ -532,6 +593,18 @@ fn render_row(
             let st_y = py + ctx.cell_h / 2;
             canvas.fill_rect(cell_x, st_y, span_w, ctx.stroke_px, fg);
         }
+    }
+
+    if let Some(url_cols) = row_span_cols(ctx.hovered_url_bounds, term, row) {
+        render_hovered_url_underline(
+            canvas,
+            ctx,
+            &row_cells[..col_limit],
+            selected_cols,
+            focused_block_cursor_on_row,
+            py,
+            url_cols,
+        );
     }
 
     // Beam and Underline cursors paint after glyphs (and never invert glyph foreground color).
@@ -1182,5 +1255,91 @@ mod tests {
             count_color_in_rect(&canvas, cell_w * 3, row2_ul, cell_w * 5, 1, fg),
             0
         );
+    }
+
+    #[test]
+    fn hovered_url_post_pass_matches_selection_dim_cursor_and_wide_char() {
+        use crate::clipboard::Selection;
+
+        let mut font = FontRenderer::new(15.0).expect("load system font");
+        let cell_w = font.cell_width;
+        let cell_h = font.cell_height;
+        let cols = 8;
+        let rows = 2;
+        let width = cell_w * cols;
+        let height = cell_h * rows;
+
+        let fg = Rgb(0xE0, 0xE8, 0xFF);
+        let bg = Rgb(0x10, 0x12, 0x18);
+        let cursor = Rgb(0xFF, 0xFF, 0xFF); // light cursor -> DEFAULT_BG cursor_text_fg
+        let mut term = Terminal::with_config(cols, rows, fg, bg, 100);
+        term.set_cursor_color(Some(cursor));
+        term.cursor_shape = CursorShape::Block;
+        // Row 0: col 0 = 'A' (selected), col 1 = dim 'B', col 2 = dim 'C' (under focused block cursor),
+        // col 3..4 = wide '漢', col 5 = SGR underlined 'D'.
+        feed(
+            &mut term,
+            "A\x1b[2mBC\x1b[0m漢\x1b[4mD\x1b[0m\x1b[1;3H".as_bytes(),
+        );
+        term.set_selection(Some(Selection::range(
+            GridPoint { abs_row: 0, col: 0 },
+            GridPoint { abs_row: 0, col: 0 },
+        )));
+
+        let mut raw = vec![0u8; width * height * 4];
+        let mut canvas = Canvas::new(&mut raw, width, height);
+        let mut params = make_params(&term, DirtyState::all());
+        params.show_topbar = false;
+        params.padding_logical = 0;
+        params.focused = true;
+        // Intentionally past col_limit to verify clamping
+        params.hovered_url = Some((
+            GridPoint { abs_row: 0, col: 0 },
+            GridPoint { abs_row: 0, col: 99 },
+        ));
+        render_frame(&mut canvas, &mut font, params);
+
+        let ul_y = cell_h - 2;
+        // Col 0: selected -> SELECTION_FG
+        assert_eq!(
+            count_color_in_rect(&canvas, 0, ul_y, cell_w, 1, SELECTION_FG),
+            cell_w
+        );
+        // Col 1: dim -> dim_color(fg, bg)
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w, ul_y, cell_w, 1, dim_color(fg, bg)),
+            cell_w
+        );
+        // Col 2: focused block cursor overrides dim -> cursor_text_fg (DEFAULT_BG since cursor is light)
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 2, ul_y, cell_w, 1, DEFAULT_BG),
+            cell_w
+        );
+        // Col 3..5: wide char spans 2 cells in fg
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 3, ul_y, cell_w * 2, 1, fg),
+            cell_w * 2
+        );
+        // Col 5: already SGR underlined in fg
+        assert_eq!(
+            count_color_in_rect(&canvas, cell_w * 5, ul_y, cell_w, 1, fg),
+            cell_w
+        );
+
+        // Out-of-bounds url_start must be a safe no-op without panicking
+        let mut params_oob = make_params(&term, DirtyState::all());
+        params_oob.show_topbar = false;
+        params_oob.padding_logical = 0;
+        params_oob.hovered_url = Some((
+            GridPoint {
+                abs_row: 0,
+                col: cols + 5,
+            },
+            GridPoint {
+                abs_row: 0,
+                col: cols + 10,
+            },
+        ));
+        render_frame(&mut canvas, &mut font, params_oob);
     }
 }
