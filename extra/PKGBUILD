@@ -19,8 +19,7 @@ optdepends=(
 )
 options=(!lto)
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Temporarily SKIP until v1.13.0 tag is pushed; pin exact v1.13.0.tar.gz SHA-256 post-tag.
-sha256sums=('SKIP')
+sha256sums=('0bed229d1f71d632c759e586ef79f138c6f4e28a40aa7f28beab2f3e3aec09cd')
 
 prepare() {
   cd "$pkgname-$pkgver"

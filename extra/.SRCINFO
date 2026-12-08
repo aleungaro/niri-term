@@ -20,6 +20,6 @@ pkgbase = niri-term
 	optdepends = fontconfig: automatic monospace font lookup via fc-match
 	options = !lto
 	source = niri-term-1.13.0.tar.gz::https://github.com/aleungaro/niri-term/archive/refs/tags/v1.13.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 0bed229d1f71d632c759e586ef79f138c6f4e28a40aa7f28beab2f3e3aec09cd
 
 pkgname = niri-term
