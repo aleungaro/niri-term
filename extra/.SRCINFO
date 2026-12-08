@@ -21,6 +21,6 @@ pkgbase = niri-term
 	optdepends = xdg-utils: open clicked URLs with Ctrl+Click
 	options = !lto
 	source = niri-term-1.13.1.tar.gz::https://github.com/aleungaro/niri-term/archive/refs/tags/v1.13.1.tar.gz
-	sha256sums = SKIP
+	sha256sums = 875f73d8a72d5266a6af6d8e44a0e38f23244449d0bfd8649c294a7b01cdbf62
 
 pkgname = niri-term
