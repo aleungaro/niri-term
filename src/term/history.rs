@@ -935,17 +935,7 @@ impl Terminal {
         if self.grid_op_budget == 0 {
             return;
         }
-        let active = self.active_hyperlink;
-        let (mutated, work) = match self.hyperlink_store.as_deref_mut() {
-            Some(store) => store.clear_range(active, mono_row, col_start, col_end, None),
-            None => (false, 0),
-        };
-        if work > 0 {
-            self.grid_op_budget = self.grid_op_budget.saturating_sub(work);
-        }
-        if mutated {
-            self.sync_hyperlink_max_cell_key();
-        }
+        self.clear_hyperlink_range_mono(mono_row, col_start, col_end);
     }
 
     /// Removes or splits any `OSC 8` span overlapping `(mono_row, col_start..=col_end)`.

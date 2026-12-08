@@ -2418,8 +2418,8 @@ fn csi_0j_home_fast_path_and_alt_cells_cache_cleanup() {
 fn cell_size_is_12_bytes_and_hyperlinks_do_not_allocate_until_osc8() {
     assert_eq!(size_of::<Cell>(), 12);
     assert!(
-        size_of::<Terminal>() <= 700,
-        "boxed HyperlinkStore & SavedScreen should keep Terminal compact (was {})",
+        size_of::<Terminal>() <= 680,
+        "boxed HyperlinkStore, SavedScreen & packed Pen should keep Terminal <= 680 B (was {})",
         size_of::<Terminal>()
     );
 
@@ -3060,4 +3060,145 @@ fn osc8_monotonic_scrollback_eviction_preserves_lookups_and_reclaims_urls() {
         assert_eq!(hit.start, GridPoint { abs_row: r, col: 0 });
         assert_eq!(hit.end, GridPoint { abs_row: r, col: 2 });
     }
+}
+
+#[test]
+fn osc8_wide_overlap_rep_and_grapheme_respect_grid_op_budget() {
+    use std::time::Instant;
+
+    let mut term = Terminal::new(160, 128);
+    let mut parser = super::BoundedVteParser::new();
+
+    // 1) Fill 2,048 front spans on rows 0..32 (64 single-cell spans per row).
+    for r in 0..32usize {
+        term.reset_read_budget();
+        parser.advance(&mut term, format!("\x1b[{};1H", r + 1).as_bytes());
+        for _ in 0..64usize {
+            parser.advance(&mut term, b"\x1b]8;;https://front.example\x07x\x1b]8;;\x07 ");
+        }
+    }
+    assert_eq!(term.hyperlink_spans_len(), 2048);
+
+    // 2) Fill rows 32..96 with full-row wide chars covered by midpoint OSC 8 spans (64 spans).
+    for r in 32..96usize {
+        term.reset_read_budget();
+        parser.advance(
+            &mut term,
+            format!("\x1b[{};1H\x1b]8;;https://wide.example\x07中\x1b[79b\x1b]8;;\x07", r + 1)
+                .as_bytes(),
+        );
+    }
+    assert_eq!(term.hyperlink_spans_len(), 2048 + 64);
+
+    // 3) Fill trailing spans on rows 96..128 to hit exact MAX_HYPERLINK_SPANS (4096).
+    'fill_tail: for r in 96..128usize {
+        term.reset_read_budget();
+        parser.advance(&mut term, format!("\x1b[{};1H", r + 1).as_bytes());
+        for _ in 0..70usize {
+            if term.hyperlink_spans_len() >= super::MAX_HYPERLINK_SPANS {
+                break 'fill_tail;
+            }
+            parser.advance(&mut term, b"\x1b]8;;https://tail.example\x07y\x1b]8;;\x07 ");
+        }
+    }
+    assert_eq!(term.hyperlink_spans_len(), super::MAX_HYPERLINK_SPANS);
+    assert_hyperlink_store_invariants(&term);
+
+    // Attack: move to row 32 col 0 and emit `'a'` + `CSI 65535 b` (9 bytes).
+    // Once midpoint wide-char splits exhaust `grid_op_budget`, `CSI b` must break immediately
+    // and `clear_wide_overlap_at_cold` must not perform unbudgeted midpoint splits.
+    term.reset_read_budget();
+    parser.advance(&mut term, b"\x1b[33;1H");
+    let t0 = Instant::now();
+    parser.advance(&mut term, b"a\x1b[65535b");
+    assert!(
+        t0.elapsed().as_millis() < 250,
+        "wide-overlap REP storm took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        term.is_read_budget_exhausted(),
+        "midpoint wide-overlap splits must exhaust grid_op_budget"
+    );
+    assert!(
+        term.cursor_y < 60,
+        "CSI b must break immediately when grid_op_budget hits 0 (cursor_y={})",
+        term.cursor_y
+    );
+    // Later untouched wide rows still hold intact wide chars and hyperlinks.
+    assert_eq!(term.visible_row(90)[0].ch, '中');
+    assert_eq!(
+        term.url_at_screen_pos(90, 0).map(|d| d.url),
+        Some("https://wide.example".to_string())
+    );
+    assert_hyperlink_store_invariants(&term);
+
+    // With grid_op_budget == 0, overwriting a wide char must not split its hyperlink span.
+    let spans_before = term.hyperlink_store.as_deref().unwrap().spans.clone();
+    parser.advance(&mut term, b"\x1b[91;1Ha");
+    assert_eq!(
+        term.hyperlink_store.as_deref().unwrap().spans,
+        spans_before,
+        "clear_wide_overlap_at_cold must bail out when grid_op_budget == 0"
+    );
+
+    // With grid_op_budget == 0, `widen_last_grapheme` and `narrow_last_grapheme` must bail out
+    // of hyperlink clears without splitting/mutating spans.
+    let mut gterm = Terminal::new(12, 3);
+    let mut gparser = vte::Parser::new();
+
+    // Case A: widen_last_grapheme (VS16) on an existing midpoint span with budget == 0.
+    gparser.advance(
+        &mut gterm,
+        "\x1b[1;1H\x1b]8;;https://g.example\x07abcde\x1b]8;;\x07".as_bytes(),
+    );
+    gparser.advance(&mut gterm, "\x1b[1;2H\u{2764}".as_bytes());
+    let spans_before_widen = gterm.hyperlink_store.as_deref().unwrap().spans.clone();
+    gterm.grid_op_budget = 0;
+    gparser.advance(&mut gterm, "\u{FE0F}".as_bytes());
+    assert_eq!(
+        gterm.hyperlink_store.as_deref().unwrap().spans,
+        spans_before_widen,
+        "widen_last_grapheme must not mutate hyperlink spans when grid_op_budget == 0"
+    );
+    assert_hyperlink_store_invariants(&gterm);
+
+    // Case B: widen_last_grapheme wrap-to-next-row path at last column with budget == 0.
+    gterm.reset_read_budget();
+    gparser.advance(
+        &mut gterm,
+        "\x1b[2;10H\x1b]8;;https://wrap.example\x07xyz\x1b]8;;\x07\x1b[3;1H\x1b]8;;https://next.example\x07abcd\x1b]8;;\x07"
+            .as_bytes(),
+    );
+    gparser.advance(&mut gterm, "\x1b[2;12H\u{2764}".as_bytes());
+    let spans_before_wrap_widen = gterm.hyperlink_store.as_deref().unwrap().spans.clone();
+    gterm.grid_op_budget = 0;
+    gparser.advance(&mut gterm, "\u{FE0F}".as_bytes());
+    assert_eq!(
+        gterm.hyperlink_store.as_deref().unwrap().spans,
+        spans_before_wrap_widen,
+        "widen_last_grapheme wrap path must not mutate hyperlink spans when grid_op_budget == 0"
+    );
+    assert_hyperlink_store_invariants(&gterm);
+
+    // Case C: narrow_last_grapheme (VS15) on a wide grapheme inside a span with budget == 0.
+    gterm.reset_read_budget();
+    gparser.advance(
+        &mut gterm,
+        "\x1b[1;1H\x1b]8;;https://narrow.example\x07\u{2764}\u{FE0F}xy\x1b]8;;\x07".as_bytes(),
+    );
+    // Reset grapheme state to the wide heart at (0, 0) by reprinting it inside the link, then close link.
+    gparser.advance(
+        &mut gterm,
+        "\x1b[1;1H\x1b]8;;https://narrow.example\x07\u{2764}\u{FE0F}\x1b]8;;\x07".as_bytes(),
+    );
+    let spans_before_narrow = gterm.hyperlink_store.as_deref().unwrap().spans.clone();
+    gterm.grid_op_budget = 0;
+    gparser.advance(&mut gterm, "\u{FE0E}".as_bytes());
+    assert_eq!(
+        gterm.hyperlink_store.as_deref().unwrap().spans,
+        spans_before_narrow,
+        "narrow_last_grapheme must not mutate hyperlink spans when grid_op_budget == 0"
+    );
+    assert_hyperlink_store_invariants(&gterm);
 }

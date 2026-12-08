@@ -236,75 +236,125 @@ pub(crate) enum Charset {
     DecSpecialGraphics,
 }
 
+const PEN_FG_DEFAULT: u8 = 1 << 0;
+const PEN_BG_DEFAULT: u8 = 1 << 1;
+const PEN_INVERSE: u8 = 1 << 2;
+const PEN_NO_ANSI_IDX: u8 = u8::MAX;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Pen {
+    pub eff_cell: Cell,
     pub fg: Rgb,
     pub bg: Rgb,
-    pub eff_fg: Rgb,
-    pub eff_bg: Rgb,
     pub flags: u16,
-    pub eff_flags: u16,
-    pub fg_ansi_idx: Option<u8>,
-    pub fg_is_default: bool,
-    pub bg_is_default: bool,
-    pub inverse: bool,
+    pub fg_ansi_idx: u8,
+    pub mode_bits: u8,
 }
 
 impl Pen {
     pub const fn with_colors(fg: Rgb, bg: Rgb) -> Self {
         Self {
+            eff_cell: Cell {
+                ch: ' ',
+                fg,
+                bg,
+                flags: CELL_DEFAULT_FG | CELL_DEFAULT_BG,
+            },
             fg,
             bg,
-            eff_fg: fg,
-            eff_bg: bg,
             flags: 0,
-            eff_flags: CELL_DEFAULT_FG | CELL_DEFAULT_BG,
-            fg_ansi_idx: None,
-            fg_is_default: true,
-            bg_is_default: true,
-            inverse: false,
+            fg_ansi_idx: PEN_NO_ANSI_IDX,
+            mode_bits: PEN_FG_DEFAULT | PEN_BG_DEFAULT,
         }
     }
 
     #[inline]
-    pub fn refresh_effective(&mut self, default_fg: Rgb, default_bg: Rgb, palette: &[Rgb; 16]) {
-        let resolved_fg = if self.fg_is_default {
-            default_fg
+    pub const fn fg_is_default(&self) -> bool {
+        (self.mode_bits & PEN_FG_DEFAULT) != 0
+    }
+
+    #[inline]
+    pub const fn bg_is_default(&self) -> bool {
+        (self.mode_bits & PEN_BG_DEFAULT) != 0
+    }
+
+    #[inline]
+    pub const fn is_inverse(&self) -> bool {
+        (self.mode_bits & PEN_INVERSE) != 0
+    }
+
+    #[inline]
+    pub fn set_fg_default(&mut self, default: bool) {
+        if default {
+            self.mode_bits |= PEN_FG_DEFAULT;
         } else {
-            match self.fg_ansi_idx {
-                Some(idx) if idx < 8 => {
-                    let pal_idx = if (self.flags & CELL_BOLD) != 0 {
-                        (idx + 8) as usize
-                    } else {
-                        idx as usize
-                    };
-                    palette[pal_idx]
-                }
-                _ => self.fg,
-            }
+            self.mode_bits &= !PEN_FG_DEFAULT;
+        }
+    }
+
+    #[inline]
+    pub fn set_bg_default(&mut self, default: bool) {
+        if default {
+            self.mode_bits |= PEN_BG_DEFAULT;
+        } else {
+            self.mode_bits &= !PEN_BG_DEFAULT;
+        }
+    }
+
+    #[inline]
+    pub fn set_inverse(&mut self, inverse: bool) {
+        if inverse {
+            self.mode_bits |= PEN_INVERSE;
+        } else {
+            self.mode_bits &= !PEN_INVERSE;
+        }
+    }
+
+    #[inline]
+    pub fn set_fg_ansi_idx(&mut self, idx: Option<u8>) {
+        self.fg_ansi_idx = idx.unwrap_or(PEN_NO_ANSI_IDX);
+    }
+
+    #[inline]
+    pub fn refresh_effective(&mut self, default_fg: Rgb, default_bg: Rgb, palette: &[Rgb; 16]) {
+        let fg_is_default = self.fg_is_default();
+        let bg_is_default = self.bg_is_default();
+        let resolved_fg = if fg_is_default {
+            default_fg
+        } else if self.fg_ansi_idx < 8 {
+            let pal_idx = if (self.flags & CELL_BOLD) != 0 {
+                (self.fg_ansi_idx + 8) as usize
+            } else {
+                self.fg_ansi_idx as usize
+            };
+            palette[pal_idx]
+        } else {
+            self.fg
         };
-        let resolved_bg = if self.bg_is_default {
+        let resolved_bg = if bg_is_default {
             default_bg
         } else {
             self.bg
         };
 
-        if self.inverse {
-            self.eff_fg = resolved_bg;
-            self.eff_bg = resolved_fg;
-            self.eff_flags = self.flags;
+        let (eff_fg, eff_bg, eff_flags) = if self.is_inverse() {
+            (resolved_bg, resolved_fg, self.flags)
         } else {
             let mut flags = self.flags;
-            if self.fg_is_default {
+            if fg_is_default {
                 flags |= CELL_DEFAULT_FG;
             }
-            if self.bg_is_default {
+            if bg_is_default {
                 flags |= CELL_DEFAULT_BG;
             }
-            self.eff_fg = resolved_fg;
-            self.eff_bg = resolved_bg;
-            self.eff_flags = flags;
-        }
+            (resolved_fg, resolved_bg, flags)
+        };
+        self.eff_cell = Cell {
+            ch: ' ',
+            fg: eff_fg,
+            bg: eff_bg,
+            flags: eff_flags,
+        };
     }
 }
 
@@ -945,7 +995,11 @@ impl Terminal {
 
     #[inline(always)]
     pub(crate) fn effective_colors(&self) -> (Rgb, Rgb, u16) {
-        (self.pen.eff_fg, self.pen.eff_bg, self.pen.eff_flags)
+        (
+            self.pen.eff_cell.fg,
+            self.pen.eff_cell.bg,
+            self.pen.eff_cell.flags,
+        )
     }
 
     #[inline]
@@ -979,7 +1033,7 @@ impl Terminal {
     #[inline]
     pub(crate) fn blank_cell(&self) -> Cell {
         let mut flags = CELL_DEFAULT_FG;
-        if self.pen.bg_is_default {
+        if self.pen.bg_is_default() {
             flags |= CELL_DEFAULT_BG;
         }
         Cell {
@@ -1025,7 +1079,7 @@ impl Terminal {
             if self.hyperlink_max_cell_key != 0 {
                 let mono_row = self.abs_to_mono_row(self.scrollback.len() + live_row);
                 if self.hyperlink_max_cell_key > Self::pack_cell_key(mono_row, partner_col) {
-                    self.clear_hyperlink_range_mono(mono_row, partner_col, partner_col);
+                    self.clear_hyperlink_range_budgeted(mono_row, partner_col, partner_col);
                 }
             }
         }

@@ -140,55 +140,55 @@ impl Terminal {
                         _ => self.pen.flags |= CELL_UNDERLINE,
                     }
                 }
-                7 => self.pen.inverse = true,
+                7 => self.pen.set_inverse(true),
                 8 => self.pen.flags |= CELL_HIDDEN,
                 9 => self.pen.flags |= CELL_STRIKETHROUGH,
                 22 => self.pen.flags &= !(CELL_BOLD | CELL_DIM),
                 23 => self.pen.flags &= !CELL_ITALIC,
                 24 => self.pen.flags &= !(CELL_UNDERLINE | CELL_UNDERCURL),
-                27 => self.pen.inverse = false,
+                27 => self.pen.set_inverse(false),
                 28 => self.pen.flags &= !CELL_HIDDEN,
                 29 => self.pen.flags &= !CELL_STRIKETHROUGH,
                 30..=37 => {
                     let idx = (code - 30) as u8;
-                    self.pen.fg_ansi_idx = Some(idx);
-                    self.pen.fg_is_default = false;
+                    self.pen.set_fg_ansi_idx(Some(idx));
+                    self.pen.set_fg_default(false);
                     self.pen.fg = self.palette[idx as usize];
                 }
                 39 => {
-                    self.pen.fg_ansi_idx = None;
-                    self.pen.fg_is_default = true;
+                    self.pen.set_fg_ansi_idx(None);
+                    self.pen.set_fg_default(true);
                     self.pen.fg = self.default_fg;
                 }
                 40..=47 => {
                     let idx = (code - 40) as usize;
-                    self.pen.bg_is_default = false;
+                    self.pen.set_bg_default(false);
                     self.pen.bg = self.palette[idx];
                 }
                 49 => {
-                    self.pen.bg_is_default = true;
+                    self.pen.set_bg_default(true);
                     self.pen.bg = self.default_bg;
                 }
                 90..=97 => {
                     let idx = (code - 90 + 8) as usize;
-                    self.pen.fg_ansi_idx = None;
-                    self.pen.fg_is_default = false;
+                    self.pen.set_fg_ansi_idx(None);
+                    self.pen.set_fg_default(false);
                     self.pen.fg = self.palette[idx];
                 }
                 100..=107 => {
                     let idx = (code - 100 + 8) as usize;
-                    self.pen.bg_is_default = false;
+                    self.pen.set_bg_default(false);
                     self.pen.bg = self.palette[idx];
                 }
                 38 | 48 => {
                     let is_fg = code == 38;
                     if let Some(color) = parse_extended_color(sub, &mut iter, &self.palette) {
                         if is_fg {
-                            self.pen.fg_ansi_idx = None;
-                            self.pen.fg_is_default = false;
+                            self.pen.set_fg_ansi_idx(None);
+                            self.pen.set_fg_default(false);
                             self.pen.fg = color;
                         } else {
-                            self.pen.bg_is_default = false;
+                            self.pen.set_bg_default(false);
                             self.pen.bg = color;
                         }
                     }
@@ -572,13 +572,13 @@ impl Terminal {
             };
             if let Some(url) = existing_url {
                 if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col) {
-                    self.clear_hyperlink_range_mono(prev_mono, prev_col, prev_col + 1);
+                    self.clear_hyperlink_range_budgeted(prev_mono, prev_col, prev_col + 1);
                 }
                 if let Some(id) = self.intern_hyperlink(&url) {
                     self.record_hyperlink_span_mono(prev_mono, prev_col, prev_col + 1, id);
                 }
             } else if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
-                self.clear_hyperlink_range_mono(prev_mono, prev_col + 1, prev_col + 1);
+                self.clear_hyperlink_range_budgeted(prev_mono, prev_col + 1, prev_col + 1);
             }
             self.mark_live_row_dirty(prev_row);
             if prev_col + 2 < self.cols {
@@ -595,7 +595,7 @@ impl Terminal {
             wrap_blank.flags |= CELL_WIDE_SPACER | CELL_WRAP;
             self.row_cells_mut(prev_row)[prev_col] = wrap_blank;
             if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col) {
-                self.clear_hyperlink_range_mono(prev_mono, prev_col, prev_col);
+                self.clear_hyperlink_range_budgeted(prev_mono, prev_col, prev_col);
             }
             self.mark_live_row_dirty(prev_row);
 
@@ -629,13 +629,13 @@ impl Terminal {
             let next_mono = self.abs_to_mono_row(next_abs);
             if let Some(url) = existing_url {
                 if self.hyperlink_max_cell_key > Self::pack_cell_key(next_mono, 0) {
-                    self.clear_hyperlink_range_mono(next_mono, 0, 1);
+                    self.clear_hyperlink_range_budgeted(next_mono, 0, 1);
                 }
                 if let Some(id) = self.intern_hyperlink(&url) {
                     self.record_hyperlink_span_mono(next_mono, 0, 1, id);
                 }
             } else if self.hyperlink_max_cell_key > Self::pack_cell_key(next_mono, 0) {
-                self.clear_hyperlink_range_mono(next_mono, 0, 1);
+                self.clear_hyperlink_range_budgeted(next_mono, 0, 1);
             }
             self.mark_live_row_dirty(next_row);
             if self.cols > 2 {
@@ -686,7 +686,7 @@ impl Terminal {
         if cleared_spacer && self.hyperlink_max_cell_key != 0 {
             let prev_mono = self.abs_to_mono_row(self.scrollback.len() + prev_row);
             if self.hyperlink_max_cell_key > Self::pack_cell_key(prev_mono, prev_col + 1) {
-                self.clear_hyperlink_range_mono(prev_mono, prev_col + 1, prev_col + 1);
+                self.clear_hyperlink_range_budgeted(prev_mono, prev_col + 1, prev_col + 1);
             }
         }
         self.cursor_x = (prev_col + 1).min(self.cols - 1);
@@ -725,16 +725,12 @@ impl Terminal {
         let cy = self.cursor_y;
         let row_off = self.phys_row_offset(cy);
         let idx = row_off + cx;
-        let (fg, bg, base_flags) = self.effective_colors();
+        let mut c = self.pen.eff_cell;
+        c.ch = ch;
 
         if let Some(cell) = self.cells.get_mut(idx) {
             let old_flags = cell.flags;
-            *cell = Cell {
-                ch,
-                fg,
-                bg,
-                flags: base_flags,
-            };
+            *cell = c;
             if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
                 self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
             }
@@ -782,16 +778,12 @@ impl Terminal {
         let cy = self.cursor_y;
         let row_off = self.phys_row_offset(cy);
         let idx = row_off + cx;
-        let (fg, bg, base_flags) = self.effective_colors();
+        let mut c = self.pen.eff_cell;
+        c.ch = ch;
 
         if let Some(cell) = self.cells.get_mut(idx) {
             let old_flags = cell.flags;
-            *cell = Cell {
-                ch,
-                fg,
-                bg,
-                flags: base_flags,
-            };
+            *cell = c;
             if (old_flags & (CELL_WIDE | CELL_WIDE_SPACER)) != 0 {
                 self.clear_wide_overlap_at_cold(cy, row_off, cx, old_flags);
             }
@@ -1445,6 +1437,9 @@ impl Perform for Terminal {
                         self.rep_budget = self.rep_budget.saturating_sub(count);
                         for _ in 0..count {
                             self.print(ch);
+                            if self.grid_op_budget == 0 {
+                                break;
+                            }
                         }
                     }
                 }

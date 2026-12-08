@@ -92,53 +92,44 @@ impl<'a> GlyphBatch<'a> {
             if style.bold && !style.italic {
                 let dx = style.bold_dx.max(1);
                 if dx <= 4 {
-                    if *self.ascii_bold_dx != dx {
-                        *self.ascii_bold_cache = None;
-                        *self.ascii_bold_dx = dx;
+                    if *self.ascii_bold_dx != dx
+                        || self
+                            .ascii_bold_cache
+                            .as_deref()
+                            .and_then(|table| table[idx].as_ref())
+                            .is_none()
+                    {
+                        self.rasterize_ascii_bold_miss(idx, ch, dx);
                     }
-                    let bold_table = self
+                    if let Some(bold_glyph) = self
                         .ascii_bold_cache
-                        .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-                    let ascii_cache = &mut *self.ascii_cache;
-                    let primary_face = &mut self.primary_face;
-                    let primary_bytes = self.primary_bytes;
-                    let fallback = self.fallback;
-                    let fallback_face = &mut self.fallback_face;
-                    let px = self.px;
-                    let bold_glyph = bold_table[idx].get_or_insert_with(|| {
-                        let base = ascii_cache[idx].get_or_insert_with(|| {
-                            let face = ensure_primary_face(primary_face, primary_bytes);
-                            rasterize_with_face(face, fallback, fallback_face, ch, px)
-                        });
-                        dilate_glyph_horizontal(base, dx)
-                    });
-                    blit_glyph_clipped(
-                        canvas,
-                        cell_x,
-                        cell_y,
-                        baseline,
-                        bold_glyph,
-                        fg,
-                        solid_bg,
-                        GlyphStyle::default(),
-                        clip,
-                    );
+                        .as_deref()
+                        .and_then(|table| table[idx].as_ref())
+                    {
+                        blit_glyph_clipped(
+                            canvas,
+                            cell_x,
+                            cell_y,
+                            baseline,
+                            bold_glyph,
+                            fg,
+                            solid_bg,
+                            GlyphStyle::default(),
+                            clip,
+                        );
+                    }
                     return;
                 }
             }
 
-            let primary_face = &mut self.primary_face;
-            let primary_bytes = self.primary_bytes;
-            let fallback = self.fallback;
-            let fallback_face = &mut self.fallback_face;
-            let px = self.px;
-            let glyph = self.ascii_cache[idx].get_or_insert_with(|| {
-                let face = ensure_primary_face(primary_face, primary_bytes);
-                rasterize_with_face(face, fallback, fallback_face, ch, px)
-            });
-            blit_glyph_clipped(
-                canvas, cell_x, cell_y, baseline, glyph, fg, solid_bg, style, clip,
-            );
+            if self.ascii_cache[idx].is_none() {
+                self.rasterize_ascii_miss(idx, ch);
+            }
+            if let Some(glyph) = self.ascii_cache[idx].as_ref() {
+                blit_glyph_clipped(
+                    canvas, cell_x, cell_y, baseline, glyph, fg, solid_bg, style, clip,
+                );
+            }
             return;
         }
 
@@ -192,6 +183,54 @@ impl<'a> GlyphBatch<'a> {
         );
     }
 
+    #[cold]
+    #[inline(never)]
+    fn rasterize_ascii_miss(&mut self, idx: usize, ch: char) {
+        let Some(slot) = self.ascii_cache.get_mut(idx) else {
+            return;
+        };
+        let face = ensure_primary_face(&mut self.primary_face, self.primary_bytes);
+        *slot = Some(rasterize_with_face(
+            face,
+            self.fallback,
+            &mut self.fallback_face,
+            ch,
+            self.px,
+        ));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rasterize_ascii_bold_miss(&mut self, idx: usize, ch: char, dx: usize) {
+        if *self.ascii_bold_dx != dx {
+            *self.ascii_bold_cache = None;
+            *self.ascii_bold_dx = dx;
+        }
+        let bold_table = self
+            .ascii_bold_cache
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        let Some(bold_slot) = bold_table.get_mut(idx) else {
+            return;
+        };
+        let Some(base_slot) = self.ascii_cache.get_mut(idx) else {
+            return;
+        };
+        let primary_face = &mut self.primary_face;
+        let primary_bytes = self.primary_bytes;
+        let fallback = self.fallback;
+        let fallback_face = &mut self.fallback_face;
+        let px = self.px;
+        let _ = bold_slot.get_or_insert_with(|| {
+            let base = base_slot.get_or_insert_with(|| {
+                let face = ensure_primary_face(primary_face, primary_bytes);
+                rasterize_with_face(face, fallback, fallback_face, ch, px)
+            });
+            dilate_glyph_horizontal(base, dx)
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
     fn promote_or_rasterize_hot(
         &mut self,
         key: (char, u16),

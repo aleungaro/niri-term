@@ -32,6 +32,7 @@ struct Arms {
 /// and Braille Patterns (`U+2800..=U+28FF`) with exact integer pixel alignment.
 ///
 /// Returns `true` if `ch` was drawn procedurally, or `false` to fall back to font glyphs.
+#[inline(never)]
 pub fn draw_box_char(
     canvas: &mut Canvas<'_>,
     x: usize,
